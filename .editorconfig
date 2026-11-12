@@ -1,0 +1,16 @@
+# EditorConfig: https://EditorConfig.org
+
+[*]
+charset = utf-8
+# Type of newline is managed by git in .gitattributes
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = tab
+indent_size = 4
+
+[LICENSE]
+indent_style = space
+
+# YAML does not allow tab indentation
+[*.{md,yml,yaml}]
+indent_style = space

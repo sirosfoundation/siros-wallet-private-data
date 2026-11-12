@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core", 
+    "crates/web", 
+]
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+# Optimise for download size; "s" or 3 trade size for speed.
+opt-level = "z"
+panic = "abort"

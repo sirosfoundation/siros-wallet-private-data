@@ -1,0 +1,21 @@
+[package]
+name = "wallet-private-data"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ciborium = "0.2.2"
+serde_bytes = "0.11.19"
+sha2 = "0.10"
+
+[dev-dependencies]
+aes-gcm = "0.10"
+aes-kw = "0.2"
+flate2 = "1.1.11"
+hkdf = "0.12"
+p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
+pollster = "0.4"
+rand = "0.8"
