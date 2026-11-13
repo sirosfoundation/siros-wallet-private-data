@@ -18,6 +18,10 @@ type TrustedPasskeyChain struct {
 	storage TrustedPasskeyChainStorage
 }
 
+func NewTrustedPasskeyChain(storage TrustedPasskeyChainStorage) *TrustedPasskeyChain {
+	return &TrustedPasskeyChain{storage: storage}
+}
+
 func (c *TrustedPasskeyChain) Steps(ctx context.Context, account string) ([][]byte, error) {
 	return c.storage.Steps(ctx, account)
 }
