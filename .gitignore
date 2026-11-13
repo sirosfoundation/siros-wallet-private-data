@@ -1,6 +1,8 @@
 /*
+!/.github/
 !/client/
 !/server/
 !/.editorconfig
 !/.gitignore
+!/Makefile
 !/README.md
