@@ -95,6 +95,36 @@ pub async fn create_chain<C: Crypto>(
 	Ok((chain, step))
 }
 
+/// Finds my passkey in `steps` and unlocks it. Only an entry made with my PRF
+/// output unlocks, so an entry forged under my credential ID is skipped.
+pub async fn unlock_passkey<C: Crypto>(
+	crypto: &C,
+	steps: &[PackedStep],
+	credential_id: &[u8],
+	prf_output: &[u8],
+) -> Result<(Passkey, Signer, Vec<u8>)> {
+	for step in steps {
+		let Ok(parsed) = ParsedStep::parse(step.clone()) else {
+			continue;
+		};
+		let Some(passkey) = parsed
+			.body
+			.passkeys
+			.into_iter()
+			.find(|p| p.credential_id == credential_id)
+		else {
+			continue;
+		};
+		if let Ok((signer, ecdh_private_key)) =
+			passkey.unlock(crypto, prf_output).await
+		{
+			return Ok((passkey, signer, ecdh_private_key));
+		}
+	}
+
+	bail!("no passkey in the chain unlocks with this PRF output")
+}
+
 /// Walks `steps` from the step my passkey signed when joining, and stops at the
 /// first step that fails the checks.
 pub async fn load_chain<C: Crypto>(
@@ -132,6 +162,15 @@ pub async fn load_chain<C: Crypto>(
 		if step_with_remembered.is_none() {
 			bail!("remembered step not found");
 		}
+	}
+
+	// 5. am I still trusted?
+	if !chain
+		.trusted_passkeys()?
+		.iter()
+		.any(|p| p.credential_id == current_id)
+	{
+		bail!("this passkey was removed from the chain");
 	}
 
 	Ok(chain)

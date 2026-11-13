@@ -681,6 +681,19 @@ mod load_chain {
 			assert!(result.is_err());
 		});
 	}
+
+	#[test]
+	fn rejects_a_passkey_that_was_removed() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, _, b, _) = proposal_example(&crypto).await;
+
+			let result =
+				load_chain(&crypto, steps, &b.id(), &b.keys.public, None).await;
+
+			assert!(result.is_err());
+		});
+	}
 }
 
 mod chain_trusted_passkeys {
@@ -990,6 +1003,83 @@ mod passkey_unlock {
 	}
 }
 
+mod unlock_passkey {
+	use super::*;
+
+	#[test]
+	fn finds_my_passkey_in_the_chain() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = real_member(&crypto, 1).await;
+			let b = real_member(&crypto, 2).await;
+			let s1 = raw_step(&crypto, None, &[&a], &[&a]).await;
+			let s2 = raw_step(&crypto, Some(hash(&s1)), &[&a, &b], &[&a, &b]).await;
+
+			let (passkey, signer, _) =
+				unlock_passkey(&crypto, &[s1, s2], &b.id(), &PRF_OUTPUT)
+					.await
+					.unwrap();
+
+			assert_eq!(passkey.credential_id, b.id());
+			assert_eq!(signer.key, b.keys.private);
+		});
+	}
+
+	#[test]
+	fn fails_with_a_wrong_prf_output() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = real_member(&crypto, 1).await;
+			let s1 = raw_step(&crypto, None, &[&a], &[&a]).await;
+
+			let result = unlock_passkey(&crypto, &[s1], &a.id(), &[6; 32]).await;
+
+			assert!(result.is_err());
+		});
+	}
+
+	#[test]
+	fn fails_if_my_passkey_isnt_listed() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = real_member(&crypto, 1).await;
+			let s1 = raw_step(&crypto, None, &[&a], &[&a]).await;
+
+			let result = unlock_passkey(&crypto, &[s1], &[7; 16], &PRF_OUTPUT).await;
+
+			assert!(result.is_err());
+		});
+	}
+
+	#[test]
+	fn skips_an_entry_with_my_id_that_isnt_mine() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let c = real_member(&crypto, 3).await;
+			let stranger = real_member(&crypto, 9).await;
+			let fake_c = Member {
+				entry: Passkey {
+					credential_id: c.id(),
+					..stranger.entry()
+				},
+				keys: KeyPair {
+					private: stranger.keys.private.clone(),
+					public: stranger.keys.public.clone(),
+				},
+			};
+			let s1 = raw_step(&crypto, None, &[&fake_c], &[&fake_c]).await;
+			let s2 = raw_step(&crypto, Some(hash(&s1)), &[&c], &[&c]).await;
+
+			let (_, signer, _) =
+				unlock_passkey(&crypto, &[s1, s2], &c.id(), &PRF_OUTPUT)
+					.await
+					.unwrap();
+
+			assert_eq!(signer.key, c.keys.private);
+		});
+	}
+}
+
 // ==================================================================
 // Helpers
 // ==================================================================
@@ -1238,4 +1328,20 @@ async fn new_passkey(crypto: &RustCrypto) -> (Passkey, Signer, Vec<u8>) {
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 	haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Like `member(id)`, but made with `Passkey::new`, so it unlocks with `PRF_OUTPUT`.
+async fn real_member(crypto: &RustCrypto, id: u8) -> Member {
+	let (entry, signer, _) =
+		Passkey::new(crypto, vec![id; 16], PRF_INPUT.to_vec(), &PRF_OUTPUT)
+			.await
+			.unwrap();
+	let public = entry.signing_public_key.clone();
+	Member {
+		entry,
+		keys: KeyPair {
+			private: signer.key,
+			public,
+		},
+	}
 }

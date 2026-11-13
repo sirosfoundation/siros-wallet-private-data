@@ -133,6 +133,7 @@ impl Passkey {
 	}
 }
 
+#[derive(Clone)]
 pub struct Signer {
 	pub(super) id: Vec<u8>,
 	pub(super) key: Vec<u8>,
