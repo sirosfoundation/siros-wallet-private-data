@@ -123,6 +123,14 @@ impl Passkey {
 			private_ecdh_key,
 		))
 	}
+
+	pub fn credential_id(&self) -> &Vec<u8> {
+		&self.credential_id
+	}
+
+	pub fn signing_public_key(&self) -> &[u8] {
+		&self.signing_public_key
+	}
 }
 
 pub struct Signer {
@@ -133,6 +141,10 @@ pub struct Signer {
 impl Signer {
 	pub fn new(id: Vec<u8>, key: Vec<u8>) -> Self {
 		Self { id, key }
+	}
+
+	pub fn key(&self) -> &[u8] {
+		&self.key
 	}
 }
 

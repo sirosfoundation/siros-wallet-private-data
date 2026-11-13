@@ -478,7 +478,7 @@ mod chain_append {
 
 	#[test]
 	fn rejects_a_step_changing_an_existing_passkeys_keys_even_if_the_new_key_signs()
-	{
+	 {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
@@ -679,6 +679,99 @@ mod load_chain {
 				load_chain(&crypto, steps, &c.id(), &c.keys.public, remembered).await;
 
 			assert!(result.is_err());
+		});
+	}
+}
+
+mod chain_trusted_passkeys {
+	use super::*;
+
+	#[test]
+	fn lists_the_passkeys_in_the_last_step() {
+		pollster::block_on(async {
+			let (steps, a, _, c) = proposal_example(&crypto()).await;
+			let chain = chain_from(steps);
+
+			let ids: Vec<Vec<u8>> = chain
+				.trusted_passkeys()
+				.unwrap()
+				.iter()
+				.map(|p| p.credential_id.clone())
+				.collect();
+
+			assert_eq!(ids, vec![a.id(), c.id()]);
+		});
+	}
+
+	#[test]
+	fn fails_on_an_empty_chain() {
+		let empty = Chain { steps: vec![] };
+		assert!(empty.trusted_passkeys().is_err());
+	}
+}
+
+mod chain_head_hash {
+	use super::*;
+
+	#[test]
+	fn is_the_hash_of_the_last_step() {
+		pollster::block_on(async {
+			let (steps, _, _, _) = proposal_example(&crypto()).await;
+			let expected = hash(&steps[3]);
+			let chain = chain_from(steps);
+
+			assert_eq!(chain.head_hash().unwrap(), expected);
+		});
+	}
+
+	#[test]
+	fn fails_on_an_empty_chain() {
+		let empty = Chain { steps: vec![] };
+		assert!(empty.head_hash().is_err());
+	}
+}
+
+mod chain_packed_steps {
+	use super::*;
+
+	#[test]
+	fn returns_every_step_in_order() {
+		pollster::block_on(async {
+			let (steps, _, _, _) = proposal_example(&crypto()).await;
+			let bodies: Vec<Vec<u8>> = steps.iter().map(|s| s.body.clone()).collect();
+			let chain = chain_from(steps);
+
+			let packed: Vec<Vec<u8>> = chain
+				.packed_steps()
+				.iter()
+				.map(|s| s.body.clone())
+				.collect();
+
+			assert_eq!(packed, bodies);
+		});
+	}
+
+	#[test]
+	fn can_be_loaded_again() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, _, _, c) = proposal_example(&crypto).await;
+			let first = load_chain(&crypto, steps, &c.id(), &c.keys.public, None)
+				.await
+				.unwrap();
+			let head = first.head_hash().unwrap();
+
+			let second = load_chain(
+				&crypto,
+				first.packed_steps(),
+				&c.id(),
+				&c.keys.public,
+				Some(head),
+			)
+			.await
+			.unwrap();
+
+			assert_eq!(second.head_hash().unwrap(), head);
 		});
 	}
 }
@@ -998,8 +1091,7 @@ async fn adding_step(
 /// A chain with passkeys 1 and 2, and passkey 1's keys.
 async fn two_passkey_chain(crypto: &RustCrypto) -> (Chain, KeyPair) {
 	let (mut chain, step, first_keys, _) = adding_step(crypto).await;
-	// Chain::append isn't written yet.
-	chain.steps.push(step);
+	chain.append(crypto, step.packed).await.unwrap();
 	(chain, first_keys)
 }
 

@@ -51,6 +51,23 @@ impl Chain {
 
 		Ok(())
 	}
+
+	/// The passkeys in the last step of the chain
+	pub fn trusted_passkeys(&self) -> Result<&[Passkey]> {
+		let step = self.steps.last().context("no steps")?;
+		Ok(&step.body.passkeys)
+	}
+
+	/// The hash of the last step
+	pub fn head_hash(&self) -> Result<[u8; 32]> {
+		let step = self.steps.last().context("no steps")?;
+		Ok(step.hash)
+	}
+
+	/// The packed steps for storage
+	pub fn packed_steps(&self) -> Vec<PackedStep> {
+		self.steps.iter().map(|s| s.packed.clone()).collect()
+	}
 }
 
 /// Create a new chain with the first passkey
