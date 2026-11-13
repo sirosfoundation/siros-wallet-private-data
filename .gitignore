@@ -3,4 +3,4 @@
 !/server/
 !/.editorconfig
 !/.gitignore
-
+!/README.md
