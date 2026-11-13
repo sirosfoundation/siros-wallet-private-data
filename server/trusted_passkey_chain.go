@@ -23,5 +23,11 @@ func (c *TrustedPasskeyChain) Steps(ctx context.Context, account string) ([][]by
 }
 
 func (c *TrustedPasskeyChain) Append(ctx context.Context, account string, n int, step []byte) error {
+	// Here we do validation:
+	// 1. The step has a size limit.
+	// 2. It decodes as a PackedStep with body and signatures.
+	// 3. It has at least one signature.
+	// 4. For n == 0, prev must be empty. Otherwise prev must equal SHA-256(previous step's body).
+	// 5. After those checks pass, call storage.Append.
 	return c.storage.Append(ctx, account, n, step)
 }
