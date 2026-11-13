@@ -789,6 +789,155 @@ mod chain_packed_steps {
 	}
 }
 
+mod chain_verify {
+	use super::*;
+
+	#[test]
+	fn accepts_a_signature_from_a_trusted_passkey() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, _, _, c) = proposal_example(&crypto).await;
+			let chain = chain_from(steps);
+			let sig = c.signer().sign(&crypto, b"wallet").await.unwrap();
+
+			assert!(
+				chain
+					.verify(&crypto, b"wallet", &sig, &c.id())
+					.await
+					.unwrap()
+			);
+		});
+	}
+
+	#[test]
+	fn rejects_a_signature_from_a_removed_passkey() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, _, b, _) = proposal_example(&crypto).await;
+			let chain = chain_from(steps);
+			let sig = b.signer().sign(&crypto, b"wallet").await.unwrap();
+
+			assert!(
+				!chain
+					.verify(&crypto, b"wallet", &sig, &b.id())
+					.await
+					.unwrap()
+			);
+		});
+	}
+
+	#[test]
+	fn rejects_a_signature_from_an_unknown_passkey() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, _, _, _) = proposal_example(&crypto).await;
+			let stranger = member(&crypto, 9).await;
+			let chain = chain_from(steps);
+			let sig = stranger.signer().sign(&crypto, b"wallet").await.unwrap();
+
+			assert!(
+				!chain
+					.verify(&crypto, b"wallet", &sig, &stranger.id())
+					.await
+					.unwrap()
+			);
+		});
+	}
+
+	#[test]
+	fn rejects_a_signature_claimed_by_another_passkey() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, a, _, c) = proposal_example(&crypto).await;
+			let chain = chain_from(steps);
+			let sig = c.signer().sign(&crypto, b"wallet").await.unwrap();
+
+			assert!(
+				!chain
+					.verify(&crypto, b"wallet", &sig, &a.id())
+					.await
+					.unwrap()
+			);
+		});
+	}
+
+	#[test]
+	fn rejects_a_signature_over_different_data() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, _, _, c) = proposal_example(&crypto).await;
+			let chain = chain_from(steps);
+			let sig = c.signer().sign(&crypto, b"wallet").await.unwrap();
+
+			assert!(
+				!chain
+					.verify(&crypto, b"forged", &sig, &c.id())
+					.await
+					.unwrap()
+			);
+		});
+	}
+
+	#[test]
+	fn rejects_a_signature_without_the_label() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, _, _, c) = proposal_example(&crypto).await;
+			let chain = chain_from(steps);
+			let sig = crypto.sign(&c.keys.private, b"wallet").await.unwrap();
+
+			assert!(
+				!chain
+					.verify(&crypto, b"wallet", &sig, &c.id())
+					.await
+					.unwrap()
+			);
+		});
+	}
+
+	#[test]
+	fn rejects_a_step_signature_reused_as_a_data_signature() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, _, _, c) = proposal_example(&crypto).await;
+			let last = steps[3].clone();
+			let chain = chain_from(steps);
+
+			// Step 4 is signed by C alone.
+			let sig = &last.signatures[0].sig;
+
+			assert!(
+				!chain
+					.verify(&crypto, &last.body, sig, &c.id())
+					.await
+					.unwrap()
+			);
+		});
+	}
+}
+
+mod signer_sign {
+	use super::*;
+
+	#[test]
+	fn signs_the_data_with_the_label_in_front() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let c = member(&crypto, 3).await;
+
+			let sig = c.signer().sign(&crypto, b"wallet").await.unwrap();
+
+			let labelled = [SIGN_DATA_LABEL, b"wallet"].concat();
+			assert!(
+				crypto
+					.verify(&c.keys.public, &labelled, &sig)
+					.await
+					.unwrap()
+			);
+		});
+	}
+}
+
 mod passkey_new {
 	use super::*;
 

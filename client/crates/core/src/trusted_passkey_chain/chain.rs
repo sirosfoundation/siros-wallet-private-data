@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use super::passkey::{Passkey, Signer};
 use super::step::{PackedStep, ParsedStep, StepBody, build_step};
 use crate::deps::crypto::Crypto;
+use crate::trusted_passkey_chain::passkey::SIGN_DATA_LABEL;
 
 pub struct Chain {
 	pub(super) steps: Vec<ParsedStep>,
@@ -67,6 +68,30 @@ impl Chain {
 	/// The packed steps for storage
 	pub fn packed_steps(&self) -> Vec<PackedStep> {
 		self.steps.iter().map(|s| s.packed.clone()).collect()
+	}
+
+	/// Checks `signature` for `data` with the trusted passkey in the
+	/// last step of the chain
+	pub async fn verify<C: Crypto>(
+		&self,
+		crypto: &C,
+		data: &[u8],
+		signature: &[u8],
+		credential_id: &[u8],
+	) -> Result<bool> {
+		let Some(passkey) = self
+			.trusted_passkeys()?
+			.iter()
+			.find(|p| p.credential_id == credential_id)
+		else {
+			return Ok(false);
+		};
+
+		let data = [SIGN_DATA_LABEL, data].concat();
+
+		crypto
+			.verify(&passkey.signing_public_key, &data, signature)
+			.await
 	}
 }
 

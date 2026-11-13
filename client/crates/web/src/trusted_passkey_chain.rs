@@ -9,6 +9,14 @@ use wasm_bindgen::prelude::*;
 use crate::crypto::WebCrypto;
 use crate::utils::{byte_arrays, js_error};
 
+#[wasm_bindgen(getter_with_clone)]
+pub struct TrustedPasskey {
+	#[wasm_bindgen(js_name = credentialId)]
+	pub credential_id: Vec<u8>,
+	#[wasm_bindgen(js_name = ecdhPublicKey)]
+	pub ecdh_public_key: Vec<u8>,
+}
+
 #[wasm_bindgen]
 pub struct TrustedPasskeyChain {
 	inner: Chain,
@@ -103,18 +111,20 @@ impl TrustedPasskeyChain {
 
 	/// Returns the trusted passkeys in the last step
 	#[wasm_bindgen(js_name = trustedPasskeys)]
-	pub fn trusted_passkeys(&self) -> Result<Vec<Uint8Array>, JsError> {
+	pub fn trusted_passkeys(&self) -> Result<Vec<TrustedPasskey>, JsError> {
 		let trusted_passkeys = self
 			.inner
 			.trusted_passkeys()
 			.map_err(js_error)?
 			.iter()
-			.map(|p| Uint8Array::from(p.credential_id().as_slice()))
-			.collect::<Vec<_>>();
+			.map(|p| TrustedPasskey {
+				credential_id: p.credential_id().to_vec(),
+				ecdh_public_key: p.ecdh_public_key().to_vec(),
+			})
+			.collect();
 
 		Ok(trusted_passkeys)
 	}
-
 	/// Returns the hash of the last step
 	#[wasm_bindgen(js_name = headHash)]
 	pub fn head_hash(&self) -> Result<Uint8Array, JsError> {
@@ -136,6 +146,29 @@ impl TrustedPasskeyChain {
 			.map_err(js_error)?;
 
 		Ok(steps)
+	}
+
+	/// Signs data with this device's passkey
+	pub async fn sign(&self, data: Vec<u8>) -> Result<Vec<u8>, JsError> {
+		self
+			.signer
+			.sign(&self.crypto, &data)
+			.await
+			.map_err(js_error)
+	}
+
+	/// Verifies a signature with the last step's trusted passkey
+	pub async fn verify(
+		&self,
+		data: Vec<u8>,
+		signature: Vec<u8>,
+		#[wasm_bindgen(js_name = credentialId)] credential_id: Vec<u8>,
+	) -> Result<bool, JsError> {
+		self
+			.inner
+			.verify(&self.crypto, &data, &signature, &credential_id)
+			.await
+			.map_err(js_error)
 	}
 
 	/// Creates the next step with a new passkey.

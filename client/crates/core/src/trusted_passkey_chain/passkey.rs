@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::deps::crypto::Crypto;
 
+pub(super) const SIGN_DATA_LABEL: &[u8] = b"wallet-data-v1";
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Passkey {
 	#[serde(with = "serde_bytes")]
@@ -128,8 +130,12 @@ impl Passkey {
 		&self.credential_id
 	}
 
-	pub fn signing_public_key(&self) -> &[u8] {
+	pub fn signing_public_key(&self) -> &Vec<u8> {
 		&self.signing_public_key
+	}
+
+	pub fn ecdh_public_key(&self) -> &Vec<u8> {
+		&self.ecdh_public_key
 	}
 }
 
@@ -146,6 +152,15 @@ impl Signer {
 
 	pub fn key(&self) -> &[u8] {
 		&self.key
+	}
+
+	pub async fn sign<C: Crypto>(
+		&self,
+		crypto: &C,
+		data: &[u8],
+	) -> Result<Vec<u8>> {
+		let data = [SIGN_DATA_LABEL, data].concat();
+		crypto.sign(&self.key, &data).await
 	}
 }
 
