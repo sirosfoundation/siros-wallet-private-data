@@ -139,7 +139,8 @@ impl TrustedPasskeyChain {
 		Ok(steps)
 	}
 
-	/// Creates the next step with a new passkey
+	/// Creates the next step with a new passkey.
+	/// Does not append it to the chain.
 	#[wasm_bindgen(js_name = createNextStepAddingPasskey)]
 	pub async fn create_next_step_adding_passkey(
 		&self,
@@ -167,7 +168,8 @@ impl TrustedPasskeyChain {
 		))
 	}
 
-	/// Creates the next step removing a passkey
+	/// Creates the next step removing a passkey.
+	/// Does not append the step to the chain.
 	#[wasm_bindgen(js_name = createNextStepRemovingPasskey)]
 	pub async fn create_next_step_removing_passkey(
 		&self,
