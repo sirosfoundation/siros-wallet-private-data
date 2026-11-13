@@ -1,5 +1,5 @@
 use js_sys::Uint8Array;
-use wallet_private_data::trusted_passkey_chain::{self as chain};
+use siros_wallet_private_data::trusted_passkey_chain::{self as chain};
 use wasm_bindgen::prelude::*;
 
 use crate::crypto::WebCrypto;

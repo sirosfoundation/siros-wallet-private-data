@@ -1,5 +1,5 @@
 [package]
-name = "wallet-private-data"
+name = "siros-wallet-private-data"
 version = "0.0.0"
 edition = "2024"
 

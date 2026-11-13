@@ -2,7 +2,7 @@ use anyhow::{Result, anyhow};
 use js_sys::Array;
 use js_sys::Reflect;
 use js_sys::{Promise, Uint8Array};
-use wallet_private_data::deps::crypto::KeyPair;
+use siros_wallet_private_data::deps::crypto::KeyPair;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 

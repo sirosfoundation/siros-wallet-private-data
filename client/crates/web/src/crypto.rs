@@ -1,8 +1,8 @@
 use anyhow::Result;
 use js_sys::Promise;
 use js_sys::Uint8Array;
-use wallet_private_data::deps::crypto::Crypto;
-use wallet_private_data::deps::crypto::KeyPair;
+use siros_wallet_private_data::deps::crypto::Crypto;
+use siros_wallet_private_data::deps::crypto::KeyPair;
 use wasm_bindgen::prelude::*;
 
 use crate::utils::bytes;
