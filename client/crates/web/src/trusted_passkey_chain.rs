@@ -1,5 +1,9 @@
 use js_sys::Uint8Array;
-use siros_wallet_private_data::trusted_passkey_chain::{self as chain};
+use siros_wallet_private_data::trusted_passkey_chain::{
+	Chain, PackedStep, Passkey, Signer, create_chain,
+	create_next_step_adding_passkey, create_next_step_removing_passkey,
+	load_chain, unlock_passkey,
+};
 use wasm_bindgen::prelude::*;
 
 use crate::crypto::WebCrypto;
@@ -7,9 +11,9 @@ use crate::utils::{byte_arrays, js_error};
 
 #[wasm_bindgen]
 pub struct TrustedPasskeyChain {
-	inner: chain::Chain,
+	inner: Chain,
 	crypto: WebCrypto,
-	signer: chain::Signer,
+	signer: Signer,
 }
 
 #[wasm_bindgen]
@@ -22,12 +26,12 @@ impl TrustedPasskeyChain {
 		#[wasm_bindgen(js_name = prfOutput)] prf_output: Vec<u8>,
 	) -> Result<Self, JsError> {
 		let (passkey, signer, _) =
-			chain::Passkey::new(&crypto, credential_id, prf_input, &prf_output)
+			Passkey::new(&crypto, credential_id, prf_input, &prf_output)
 				.await
 				.map_err(js_error)?;
 		// let public_key = ByteBuf::from(passkey.signing_public_key().to_vec());
 
-		let (chain, _) = chain::create_chain(&crypto, passkey, signer.key())
+		let (chain, _) = create_chain(&crypto, passkey, signer.key())
 			.await
 			.map_err(js_error)?;
 
@@ -51,7 +55,7 @@ impl TrustedPasskeyChain {
 		let byte_steps = byte_arrays(&steps);
 		let packed_steps = byte_steps
 			.iter()
-			.map(|b| chain::PackedStep::from_bytes(b))
+			.map(|b| PackedStep::from_bytes(b))
 			.collect::<anyhow::Result<Vec<_>>>()
 			.map_err(js_error)?;
 
@@ -64,16 +68,11 @@ impl TrustedPasskeyChain {
 		};
 
 		let (current_passkey, current_signer, _current_ecdh_private_key) =
-			chain::unlock_passkey(
-				&crypto,
-				&packed_steps,
-				&credential_id,
-				&prf_output,
-			)
-			.await
-			.map_err(js_error)?;
+			unlock_passkey(&crypto, &packed_steps, &credential_id, &prf_output)
+				.await
+				.map_err(js_error)?;
 
-		let chain = chain::load_chain(
+		let chain = load_chain(
 			&crypto,
 			packed_steps,
 			&credential_id,
@@ -94,7 +93,7 @@ impl TrustedPasskeyChain {
 
 	/// Appends a new step to the chain
 	pub async fn append(&mut self, step: Vec<u8>) -> Result<(), JsError> {
-		let packed_step = chain::PackedStep::from_bytes(&step).map_err(js_error)?;
+		let packed_step = PackedStep::from_bytes(&step).map_err(js_error)?;
 		self
 			.inner
 			.append(&self.crypto, packed_step)
@@ -149,11 +148,11 @@ impl TrustedPasskeyChain {
 		#[wasm_bindgen(js_name = prfOutput)] prf_output: Vec<u8>,
 	) -> Result<Uint8Array, JsError> {
 		let (passkey, signer, _) =
-			chain::Passkey::new(&self.crypto, credential_id, prf_input, &prf_output)
+			Passkey::new(&self.crypto, credential_id, prf_input, &prf_output)
 				.await
 				.map_err(js_error)?;
 
-		let step = chain::create_next_step_adding_passkey(
+		let step = create_next_step_adding_passkey(
 			&self.crypto,
 			&self.inner,
 			passkey,
@@ -175,7 +174,7 @@ impl TrustedPasskeyChain {
 		&self,
 		#[wasm_bindgen(js_name = credentialId)] credential_id: Vec<u8>,
 	) -> Result<Uint8Array, JsError> {
-		let step = chain::create_next_step_removing_passkey(
+		let step = create_next_step_removing_passkey(
 			&self.crypto,
 			&self.inner,
 			&credential_id,
