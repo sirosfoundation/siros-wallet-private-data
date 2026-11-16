@@ -1,4 +1,6 @@
-.PHONY: build-web test
+.PHONY: build build-web test
+
+build: build-web
 
 # Browser build: only the core crate and its JS bindings.
 build-web:

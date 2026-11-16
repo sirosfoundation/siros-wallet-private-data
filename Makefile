@@ -1,4 +1,4 @@
-.PHONY: test test-client test-server test-fuzz
+.PHONY: test test-client test-server test-fuzz build-client
 
 test: test-client test-server
 
@@ -10,3 +10,6 @@ test-server:
 
 test-server-fuzz:
 	$(MAKE) -C server test-fuzz
+
+build-client:
+	$(MAKE) -C client build
