@@ -5,13 +5,14 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"log"
+	"log/slog"
 	"net/http"
-	"strconv"
+	"os"
 	"sync"
 
+	"github.com/fxamacker/cbor/v2"
 	privatedata "github.com/sirosfoundation/wallet-private-data/server"
 )
 
@@ -20,62 +21,85 @@ const maxStepSize = 64 << 10
 func main() {
 	chain := privatedata.NewTrustedPasskeyChain(
 		&memoryStorage{steps: map[string][][]byte{}},
+		slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	)
 
 	mux := http.NewServeMux()
 
-	mux.HandleFunc("GET /private-data/chain", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/private-data/chain", func(w http.ResponseWriter, r *http.Request) {
+		method := r.Method
 		account, ok := accountFrom(w, r)
 		if !ok {
 			return
 		}
-		steps, err := chain.Steps(r.Context(), account)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(steps)
-	})
 
-	mux.HandleFunc("PUT /private-data/chain/{n}", func(w http.ResponseWriter, r *http.Request) {
-		account, ok := accountFrom(w, r)
-		if !ok {
-			return
-		}
-		n, err := strconv.Atoi(r.PathValue("n"))
-		if err != nil {
-			http.Error(w, "invalid step number", http.StatusBadRequest)
-			return
-		}
-		step, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxStepSize))
-		if err != nil {
-			http.Error(w, "step too large", http.StatusRequestEntityTooLarge)
-			return
-		}
-		err = chain.Append(r.Context(), account, n, step)
-		switch {
-		case errors.Is(err, privatedata.ErrStepNotNext):
-			http.Error(w, err.Error(), http.StatusConflict)
-		case err != nil:
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-		default:
+		switch method {
+		case "GET":
+			steps, err := chain.Steps(r.Context(), account)
+			if err != nil {
+				http.Error(w, err.Error(), privatedata.MapErrorToStatus(err))
+				return
+			}
+
+			writeRes(w, r, steps)
+		case "PUT":
+			step, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxStepSize))
+			if err != nil {
+				http.Error(w, "step too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+
+			err = chain.Append(r.Context(), account, step)
+			if err != nil {
+				http.Error(w, err.Error(), privatedata.MapErrorToStatus(err))
+				return
+			}
+
 			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
 	})
 
-	log.Println("listening on http://localhost:8080")
-	log.Fatal(http.ListenAndServe("localhost:8080", cors(mux)))
+	log.Println("listening on http://localhost:1337")
+	log.Fatal(http.ListenAndServe("localhost:1337", cors(mux)))
+}
+
+func writeRes(w http.ResponseWriter, r *http.Request, value any) {
+	switch r.Header.Get("Accept") {
+	case "application/cbor":
+		writeCBOR(w, value)
+	default:
+		writeJSON(w, value)
+	}
+}
+
+func writeCBOR(w http.ResponseWriter, value any) {
+	w.Header().Set("Content-Type", "application/cbor")
+	data, _ := cbor.Marshal(value)
+	w.Write(data)
+}
+
+func writeJSON(w http.ResponseWriter, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	data, _ := json.Marshal(value)
+	w.Write(data)
 }
 
 // fake auth: the account is whatever the X-Account header says.
 func accountFrom(w http.ResponseWriter, r *http.Request) (string, bool) {
-	account := r.Header.Get("X-Account")
-	if account == "" {
-		http.Error(w, "missing X-Account header", http.StatusUnauthorized)
+	accountHeader := r.Header.Get("X-Account")
+	accountParam := r.URL.Query().Get("account")
+	if accountHeader == "" && accountParam == "" {
+		http.Error(w, "missing account header or param", http.StatusUnauthorized)
 		return "", false
 	}
-	return account, true
+
+	if accountHeader != "" {
+		return accountHeader, true
+	}
+
+	return accountParam, true
 }
 
 // Lets the demo page on another localhost port call this server.
