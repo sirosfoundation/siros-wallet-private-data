@@ -142,18 +142,22 @@ impl TrustedPasskeyChain {
 		Ok(pollster::block_on(self.signer.sign(&self.crypto, &data))?)
 	}
 
-	/// Verifies a signature with the last step's trusted passkey
+	/// Verifies a signature with the signer's key from the named step
 	pub fn verify(
 		&self,
 		data: Vec<u8>,
 		signature: Vec<u8>,
 		credential_id: Vec<u8>,
+		step_hash: Vec<u8>,
 	) -> Result<bool, UniffiError> {
+		let step_hash = <[u8; 32]>::try_from(step_hash.as_slice())
+			.context("step hash must be 32 bytes")?;
 		Ok(pollster::block_on(self.chain()?.verify(
 			&self.crypto,
 			&data,
 			&signature,
 			&credential_id,
+			&step_hash,
 		))?)
 	}
 
@@ -327,18 +331,34 @@ mod tests {
 	#[test]
 	fn a_signature_verifies_against_the_chain() {
 		let chain = alice_chain();
+		let step = chain.head_hash().unwrap();
 		let signature = chain.sign(b"wallet".to_vec()).unwrap();
 
 		assert!(
 			chain
-				.verify(b"wallet".to_vec(), signature.clone(), ALICE.to_vec())
+				.verify(
+					b"wallet".to_vec(),
+					signature.clone(),
+					ALICE.to_vec(),
+					step.clone()
+				)
 				.unwrap()
 		);
 		assert!(
 			!chain
-				.verify(b"tampered".to_vec(), signature, ALICE.to_vec())
+				.verify(b"tampered".to_vec(), signature, ALICE.to_vec(), step)
 				.unwrap()
 		);
+	}
+
+	#[test]
+	fn verify_rejects_a_step_hash_of_the_wrong_length() {
+		let chain = alice_chain();
+		let signature = chain.sign(b"wallet".to_vec()).unwrap();
+
+		let result =
+			chain.verify(b"wallet".to_vec(), signature, ALICE.to_vec(), vec![0; 31]);
+		assert!(result.is_err());
 	}
 
 	#[test]

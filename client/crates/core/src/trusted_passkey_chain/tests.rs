@@ -797,12 +797,13 @@ mod chain_verify {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let (steps, _, _, c) = proposal_example(&crypto).await;
+			let step_4 = hash(&steps[3]);
 			let chain = chain_from(steps);
 			let sig = c.signer().sign(&crypto, b"wallet").await.unwrap();
 
 			assert!(
 				chain
-					.verify(&crypto, b"wallet", &sig, &c.id())
+					.verify(&crypto, b"wallet", &sig, &c.id(), &step_4)
 					.await
 					.unwrap()
 			);
@@ -810,16 +811,70 @@ mod chain_verify {
 	}
 
 	#[test]
-	fn rejects_a_signature_from_a_removed_passkey() {
+	fn accepts_a_removed_passkeys_signature_under_a_step_it_was_in() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let (steps, _, b, _) = proposal_example(&crypto).await;
+			let step_2 = hash(&steps[1]);
+			let chain = chain_from(steps);
+			let sig = b.signer().sign(&crypto, b"wallet").await.unwrap();
+
+			assert!(
+				chain
+					.verify(&crypto, b"wallet", &sig, &b.id(), &step_2)
+					.await
+					.unwrap()
+			);
+		});
+	}
+
+	#[test]
+	fn rejects_a_removed_passkeys_signature_under_a_later_step() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, _, b, _) = proposal_example(&crypto).await;
+			let step_4 = hash(&steps[3]);
 			let chain = chain_from(steps);
 			let sig = b.signer().sign(&crypto, b"wallet").await.unwrap();
 
 			assert!(
 				!chain
-					.verify(&crypto, b"wallet", &sig, &b.id())
+					.verify(&crypto, b"wallet", &sig, &b.id(), &step_4)
+					.await
+					.unwrap()
+			);
+		});
+	}
+
+	#[test]
+	fn rejects_a_signer_named_under_a_step_before_it_joined() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, _, _, c) = proposal_example(&crypto).await;
+			let step_2 = hash(&steps[1]);
+			let chain = chain_from(steps);
+			let sig = c.signer().sign(&crypto, b"wallet").await.unwrap();
+
+			assert!(
+				!chain
+					.verify(&crypto, b"wallet", &sig, &c.id(), &step_2)
+					.await
+					.unwrap()
+			);
+		});
+	}
+
+	#[test]
+	fn rejects_a_step_that_is_not_in_the_chain() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, _, _, c) = proposal_example(&crypto).await;
+			let chain = chain_from(steps);
+			let sig = c.signer().sign(&crypto, b"wallet").await.unwrap();
+
+			assert!(
+				!chain
+					.verify(&crypto, b"wallet", &sig, &c.id(), &[0; 32])
 					.await
 					.unwrap()
 			);
@@ -831,13 +886,14 @@ mod chain_verify {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let (steps, _, _, _) = proposal_example(&crypto).await;
+			let step_4 = hash(&steps[3]);
 			let stranger = member(&crypto, 9).await;
 			let chain = chain_from(steps);
 			let sig = stranger.signer().sign(&crypto, b"wallet").await.unwrap();
 
 			assert!(
 				!chain
-					.verify(&crypto, b"wallet", &sig, &stranger.id())
+					.verify(&crypto, b"wallet", &sig, &stranger.id(), &step_4)
 					.await
 					.unwrap()
 			);
@@ -849,12 +905,13 @@ mod chain_verify {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let (steps, a, _, c) = proposal_example(&crypto).await;
+			let step_4 = hash(&steps[3]);
 			let chain = chain_from(steps);
 			let sig = c.signer().sign(&crypto, b"wallet").await.unwrap();
 
 			assert!(
 				!chain
-					.verify(&crypto, b"wallet", &sig, &a.id())
+					.verify(&crypto, b"wallet", &sig, &a.id(), &step_4)
 					.await
 					.unwrap()
 			);
@@ -866,12 +923,13 @@ mod chain_verify {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let (steps, _, _, c) = proposal_example(&crypto).await;
+			let step_4 = hash(&steps[3]);
 			let chain = chain_from(steps);
 			let sig = c.signer().sign(&crypto, b"wallet").await.unwrap();
 
 			assert!(
 				!chain
-					.verify(&crypto, b"forged", &sig, &c.id())
+					.verify(&crypto, b"forged", &sig, &c.id(), &step_4)
 					.await
 					.unwrap()
 			);
@@ -883,12 +941,13 @@ mod chain_verify {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let (steps, _, _, c) = proposal_example(&crypto).await;
+			let step_4 = hash(&steps[3]);
 			let chain = chain_from(steps);
 			let sig = crypto.sign(&c.keys.private, b"wallet").await.unwrap();
 
 			assert!(
 				!chain
-					.verify(&crypto, b"wallet", &sig, &c.id())
+					.verify(&crypto, b"wallet", &sig, &c.id(), &step_4)
 					.await
 					.unwrap()
 			);
@@ -901,6 +960,7 @@ mod chain_verify {
 			let crypto = crypto();
 			let (steps, _, _, c) = proposal_example(&crypto).await;
 			let last = steps[3].clone();
+			let step_4 = hash(&last);
 			let chain = chain_from(steps);
 
 			// Step 4 is signed by C alone.
@@ -908,7 +968,7 @@ mod chain_verify {
 
 			assert!(
 				!chain
-					.verify(&crypto, &last.body, sig, &c.id())
+					.verify(&crypto, &last.body, sig, &c.id(), &step_4)
 					.await
 					.unwrap()
 			);

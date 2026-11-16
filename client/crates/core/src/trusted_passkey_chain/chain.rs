@@ -70,17 +70,25 @@ impl Chain {
 		self.steps.iter().map(|s| s.packed.clone()).collect()
 	}
 
-	/// Checks `signature` for `data` with the trusted passkey in the
-	/// last step of the chain
+	/// Checks `signature` for `data` with the signer's key from the step
+	/// `step_hash` names. Callers must still reject objects naming a step older
+	/// than one they've already accepted.
 	pub async fn verify<C: Crypto>(
 		&self,
 		crypto: &C,
 		data: &[u8],
 		signature: &[u8],
 		credential_id: &[u8],
+		step_hash: &[u8; 32],
 	) -> Result<bool> {
-		let Some(passkey) = self
-			.trusted_passkeys()?
+		let Some(step) = self.steps.iter().find(|step| step.hash == *step_hash)
+		else {
+			return Ok(false);
+		};
+
+		let Some(passkey) = step
+			.body
+			.passkeys
 			.iter()
 			.find(|p| p.credential_id == credential_id)
 		else {

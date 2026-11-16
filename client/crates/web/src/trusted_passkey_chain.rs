@@ -161,16 +161,19 @@ impl TrustedPasskeyChain {
 			.map_err(js_error)
 	}
 
-	/// Verifies a signature with the last step's trusted passkey
+	/// Verifies a signature with the signer's key from the named step
 	pub async fn verify(
 		&self,
 		data: Vec<u8>,
 		signature: Vec<u8>,
 		#[wasm_bindgen(js_name = credentialId)] credential_id: Vec<u8>,
+		#[wasm_bindgen(js_name = stepHash)] step_hash: Vec<u8>,
 	) -> Result<bool, JsError> {
+		let step_hash = <[u8; 32]>::try_from(step_hash.as_slice())
+			.map_err(|_| JsError::new("step hash must be 32 bytes"))?;
 		self
 			.inner
-			.verify(&self.crypto, &data, &signature, &credential_id)
+			.verify(&self.crypto, &data, &signature, &credential_id, &step_hash)
 			.await
 			.map_err(js_error)
 	}
