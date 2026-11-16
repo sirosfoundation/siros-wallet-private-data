@@ -3,17 +3,16 @@
 	"version": "0.0.0",
 	"license": "BSD-2-Clause",
 	"private": false,
-	"main": "./dist/web/siros_wallet_private_data.js",
-	"types": "./dist/web/siros_wallet_private_data.d.ts",
+	"type": "module",
+	"main": "./dist/siros_wallet_private_data_web.js",
+	"types": "./dist/siros_wallet_private_data_web.d.ts",
 	"exports": {
 		".": {
-			"import": "./dist/web/siros_wallet_private_data.js",
-			"default": "./dist/web/siros_wallet_private_data.js",
-			"types": "./dist/web/siros_wallet_private_data.d.ts"
+			"types": "./dist/siros_wallet_private_data_web.d.ts",
+			"default": "./dist/siros_wallet_private_data_web.js"
 		}
 	},
 	"files": [
-		"dist/web/siros_wallet_private_data_bg.wasm",
-		"dist/web/siros_wallet_private_data.d.ts"
+		"dist/"
 	]
 }

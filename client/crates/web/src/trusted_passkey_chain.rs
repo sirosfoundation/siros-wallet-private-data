@@ -7,7 +7,7 @@ use siros_wallet_private_data::trusted_passkey_chain::{
 use wasm_bindgen::prelude::*;
 
 use crate::crypto::WebCrypto;
-use crate::utils::{byte_arrays, js_error};
+use crate::utils::{byte_arrays, js_error, message};
 
 #[wasm_bindgen(getter_with_clone)]
 pub struct TrustedPasskey {
@@ -24,15 +24,19 @@ pub struct TrustedPasskeyChain {
 	signer: Signer,
 }
 
+fn web_crypto() -> Result<WebCrypto, JsError> {
+	WebCrypto::new().map_err(|err| JsError::new(&message(&err)))
+}
+
 #[wasm_bindgen]
 impl TrustedPasskeyChain {
 	/// Creates a new trusted passkey chain with the given passkey
 	pub async fn create(
-		crypto: WebCrypto,
 		#[wasm_bindgen(js_name = credentialId)] credential_id: Vec<u8>,
 		#[wasm_bindgen(js_name = prfInput)] prf_input: Vec<u8>,
 		#[wasm_bindgen(js_name = prfOutput)] prf_output: Vec<u8>,
 	) -> Result<Self, JsError> {
+		let crypto = web_crypto()?;
 		let (passkey, signer, _) =
 			Passkey::new(&crypto, credential_id, prf_input, &prf_output)
 				.await
@@ -54,12 +58,12 @@ impl TrustedPasskeyChain {
 
 	/// Loads a passkey trust chain from steps and keys
 	pub async fn load(
-		crypto: WebCrypto,
 		steps: JsValue,
 		#[wasm_bindgen(js_name = credentialId)] credential_id: Vec<u8>,
 		#[wasm_bindgen(js_name = prfOutput)] prf_output: Vec<u8>,
 		remembered: Option<Vec<u8>>,
 	) -> Result<Self, JsError> {
+		let crypto = web_crypto()?;
 		let byte_steps = byte_arrays(&steps);
 		let packed_steps = byte_steps
 			.iter()
