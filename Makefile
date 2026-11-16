@@ -1,4 +1,4 @@
-.PHONY: test test-client test-server test-fuzz build-client
+.PHONY: test test-client test-server test-fuzz build-client changeset prerelease-enter prerelease-exit version tag
 
 test: test-client test-server
 
@@ -13,3 +13,20 @@ test-server-fuzz:
 
 build-client:
 	$(MAKE) -C client build
+
+changeset:
+	pnpm exec changeset add
+
+# make prerelease-enter PRE=beta (or rc, alpha, ...)
+prerelease-enter:
+	pnpm exec changeset pre enter $(PRE)
+
+prerelease-exit:
+	pnpm exec changeset pre exit
+
+version:
+	pnpm exec dotenv -e .changeset/.env -- changeset version
+	bash utils/version_crates.sh
+
+tag:
+	bash utils/tag.sh
