@@ -5,7 +5,7 @@ use super::chain::*;
 use super::passkey::*;
 use super::step::*;
 use crate::deps::crypto::{Crypto, KeyPair};
-use crate::deps::rust_crypto::RustCrypto;
+use crate::deps::test_crypto::TestCrypto;
 
 /// =======================================================================
 /// Since we have a bunch of test helpers that are shared in this module,
@@ -1237,8 +1237,8 @@ const CREDENTIAL_ID: [u8; 16] = [1; 16];
 const PRF_INPUT: [u8; 32] = [4; 32];
 const PRF_OUTPUT: [u8; 32] = [5; 32];
 
-fn crypto() -> RustCrypto {
-	RustCrypto::new(&[0; 32])
+fn crypto() -> TestCrypto {
+	TestCrypto::new(&[0; 32])
 }
 
 fn pack<T: Serialize>(value: &T) -> Vec<u8> {
@@ -1283,7 +1283,7 @@ fn signature(id: u8) -> Signature {
 }
 
 /// Like `passkey(id)`, but with a real signing key pair.
-async fn passkey_with_keys(crypto: &RustCrypto, id: u8) -> (Passkey, KeyPair) {
+async fn passkey_with_keys(crypto: &TestCrypto, id: u8) -> (Passkey, KeyPair) {
 	let keys = crypto.sign_generate().await.unwrap();
 	let mut entry = passkey(id);
 	entry.signing_public_key = keys.public.clone();
@@ -1296,7 +1296,7 @@ fn signer(id: u8, keys: &KeyPair) -> Signer {
 
 /// A new chain with passkey 1, the step it returned, and passkey 1's keys.
 async fn one_passkey_chain(
-	crypto: &RustCrypto,
+	crypto: &TestCrypto,
 ) -> (Chain, PackedStep, KeyPair) {
 	let (first, keys) = passkey_with_keys(crypto, 1).await;
 	let (chain, packed) =
@@ -1306,7 +1306,7 @@ async fn one_passkey_chain(
 
 /// A one-passkey chain and the parsed step adding passkey 2 to it.
 async fn adding_step(
-	crypto: &RustCrypto,
+	crypto: &TestCrypto,
 ) -> (Chain, ParsedStep, KeyPair, KeyPair) {
 	let (chain, _, first_keys) = one_passkey_chain(crypto).await;
 	let (second, second_keys) = passkey_with_keys(crypto, 2).await;
@@ -1328,14 +1328,14 @@ async fn adding_step(
 }
 
 /// A chain with passkeys 1 and 2, and passkey 1's keys.
-async fn two_passkey_chain(crypto: &RustCrypto) -> (Chain, KeyPair) {
+async fn two_passkey_chain(crypto: &TestCrypto) -> (Chain, KeyPair) {
 	let (mut chain, step, first_keys, _) = adding_step(crypto).await;
 	chain.append(crypto, step.packed).await.unwrap();
 	(chain, first_keys)
 }
 
 /// A two-passkey chain and the parsed step where passkey 1 removes passkey 2.
-async fn removing_step(crypto: &RustCrypto) -> (Chain, ParsedStep, KeyPair) {
+async fn removing_step(crypto: &TestCrypto) -> (Chain, ParsedStep, KeyPair) {
 	let (chain, first_keys) = two_passkey_chain(crypto).await;
 	let packed = create_next_step_removing_passkey(
 		crypto,
@@ -1367,7 +1367,7 @@ fn signer_ids(step: &ParsedStep) -> Vec<Vec<u8>> {
 }
 
 async fn verifies(
-	crypto: &RustCrypto,
+	crypto: &TestCrypto,
 	keys: &KeyPair,
 	step: &ParsedStep,
 	signature: usize,
@@ -1399,12 +1399,12 @@ impl Member {
 	}
 }
 
-async fn member(crypto: &RustCrypto, id: u8) -> Member {
+async fn member(crypto: &TestCrypto, id: u8) -> Member {
 	let (entry, keys) = passkey_with_keys(crypto, id).await;
 	Member { entry, keys }
 }
 
-async fn chain_started_by(crypto: &RustCrypto, id: u8) -> (Chain, Member) {
+async fn chain_started_by(crypto: &TestCrypto, id: u8) -> (Chain, Member) {
 	let first = member(crypto, id).await;
 	let (chain, _) = create_chain(crypto, first.entry(), &first.keys.private)
 		.await
@@ -1414,7 +1414,7 @@ async fn chain_started_by(crypto: &RustCrypto, id: u8) -> (Chain, Member) {
 
 /// Any step, valid or not, the way a malicious backend could make one.
 async fn raw_step(
-	crypto: &RustCrypto,
+	crypto: &TestCrypto,
 	prev: Option<[u8; 32]>,
 	listed: &[&Member],
 	signed_by: &[&Member],
@@ -1429,7 +1429,7 @@ async fn raw_step(
 
 /// The proposal's example: A starts, B joins, C joins, B is removed.
 async fn proposal_example(
-	crypto: &RustCrypto,
+	crypto: &TestCrypto,
 ) -> (Vec<PackedStep>, Member, Member, Member) {
 	let a = member(crypto, 1).await;
 	let b = member(crypto, 2).await;
@@ -1464,7 +1464,7 @@ fn trusted_ids(chain: &Chain) -> Vec<Vec<u8>> {
 }
 
 /// A real passkey made with `Passkey::new` from the fixed test inputs.
-async fn new_passkey(crypto: &RustCrypto) -> (Passkey, Signer, Vec<u8>) {
+async fn new_passkey(crypto: &TestCrypto) -> (Passkey, Signer, Vec<u8>) {
 	Passkey::new(
 		crypto,
 		CREDENTIAL_ID.to_vec(),
@@ -1480,7 +1480,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Like `member(id)`, but made with `Passkey::new`, so it unlocks with `PRF_OUTPUT`.
-async fn real_member(crypto: &RustCrypto, id: u8) -> Member {
+async fn real_member(crypto: &TestCrypto, id: u8) -> Member {
 	let (entry, signer, _) =
 		Passkey::new(crypto, vec![id; 16], PRF_INPUT.to_vec(), &PRF_OUTPUT)
 			.await

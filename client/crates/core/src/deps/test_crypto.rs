@@ -22,12 +22,12 @@ const NONCE_LEN: usize = 12;
 const CEK_LEN: usize = 32;
 const WRAPPED_LEN: usize = CEK_LEN + 8;
 
-pub struct RustCrypto {
+pub struct TestCrypto {
 	/// Encrypts what the device keeps for itself.
 	device_key: [u8; 32],
 }
 
-impl RustCrypto {
+impl TestCrypto {
 	pub fn new(device_key: &[u8; 32]) -> Self {
 		Self {
 			device_key: *device_key,
@@ -35,7 +35,7 @@ impl RustCrypto {
 	}
 }
 
-impl Crypto for RustCrypto {
+impl Crypto for TestCrypto {
 	async fn random(&self, len: usize) -> Result<Vec<u8>> {
 		let mut bytes = vec![0u8; len];
 		OsRng.fill_bytes(&mut bytes);
