@@ -3,6 +3,9 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -373,6 +376,139 @@ func TestAppendHandlesManyAccountsConcurrently(t *testing.T) {
 	}
 }
 
+func TestAppendChecksSignaturesAgainstPreviousStep(t *testing.T) {
+	alice := newTestPasskey("alice")
+	bob := newTestPasskey("bob")
+	stranger := newTestPasskey("stranger")
+
+	aliceOnly := signed(t, passkeysBody(t, nil, alice), alice)
+	aliceAndBob := signed(t, passkeysBody(t, nil, alice, bob), alice)
+	garbageKey := firstStepWithKey(t, alice.id, []byte("not a key"))
+	offCurveKey := firstStepWithKey(t, alice.id, append([]byte{4}, make([]byte, 64)...))
+
+	toAlice := linkedBody(t, aliceOnly, alice)
+	toStranger := linkedBody(t, aliceOnly, stranger)
+	fromBoth := linkedBody(t, aliceAndBob, alice, bob)
+
+	cases := []struct {
+		name string
+		prev []byte
+		step []byte
+		want error
+	}{
+		{
+			name: "first step is not checked",
+			step: packWithSignatures(t, passkeysBody(t, nil, stranger), []Signature{
+				{CredentialId: stranger.id, Sig: make([]byte, 64)},
+			}),
+		},
+		{
+			name: "signed by a passkey from the previous step",
+			prev: aliceOnly,
+			step: signed(t, toAlice, alice),
+		},
+		{
+			name: "adding a passkey, signed by the old and the new one",
+			prev: aliceOnly,
+			step: signed(t, linkedBody(t, aliceOnly, alice, bob), alice, bob),
+		},
+		{
+			name: "signed by one of several trusted passkeys",
+			prev: aliceAndBob,
+			step: signed(t, fromBoth, bob),
+		},
+		{
+			name: "extra signature from an unknown passkey",
+			prev: aliceOnly,
+			step: signed(t, toAlice, alice, stranger),
+		},
+		{
+			name: "signed only by a stranger",
+			prev: aliceOnly,
+			step: signed(t, toStranger, stranger),
+			want: ErrStepNotSignedByPrev,
+		},
+		{
+			name: "stranger signing under a trusted credential ID",
+			prev: aliceOnly,
+			step: packWithSignatures(t, toStranger, []Signature{
+				{CredentialId: alice.id, Sig: stranger.sign(toStranger).Sig},
+			}),
+			want: ErrStepBadSignature,
+		},
+		{
+			name: "trusted signature copied from another step",
+			prev: aliceOnly,
+			step: packWithSignatures(t, toStranger, []Signature{alice.sign(toAlice)}),
+			want: ErrStepBadSignature,
+		},
+		{
+			name: "signature in DER instead of r and s",
+			prev: aliceOnly,
+			step: packWithSignatures(t, toAlice, []Signature{alice.signDER(toAlice)}),
+			want: ErrStepBadSignature,
+		},
+		{
+			name: "signature one byte short",
+			prev: aliceOnly,
+			step: packWithSignatures(t, toAlice, []Signature{
+				{CredentialId: alice.id, Sig: alice.sign(toAlice).Sig[:63]},
+			}),
+			want: ErrStepBadSignature,
+		},
+		{
+			name: "empty signature",
+			prev: aliceOnly,
+			step: packWithSignatures(t, toAlice, []Signature{{CredentialId: alice.id}}),
+			want: ErrStepBadSignature,
+		},
+		{
+			name: "one good and one bad signature from trusted passkeys",
+			prev: aliceAndBob,
+			step: packWithSignatures(t, fromBoth, []Signature{
+				alice.sign(fromBoth),
+				{CredentialId: bob.id, Sig: make([]byte, 64)},
+			}),
+			want: ErrStepBadSignature,
+		},
+		{
+			name: "previous step lists a key that isn't a key",
+			prev: garbageKey,
+			step: signed(t, linkedBody(t, garbageKey, alice), alice),
+			want: ErrStepBadSignature,
+		},
+		{
+			name: "previous step lists a key that isn't on the curve",
+			prev: offCurveKey,
+			step: signed(t, linkedBody(t, offCurveKey, alice), alice),
+			want: ErrStepBadSignature,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var existing [][]byte
+			if tc.prev != nil {
+				existing = [][]byte{tc.prev}
+			}
+			chain, storage := chainWith(existing...)
+
+			err := chain.Append(t.Context(), account, tc.step)
+			if tc.want == nil {
+				if err != nil {
+					t.Fatalf("Append: %v", err)
+				}
+				assertStored(t, storage, account, append(existing, tc.step)...)
+				return
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			assertStored(t, storage, account, existing...)
+		})
+	}
+}
+
 func TestMapErrorToStatus(t *testing.T) {
 	cases := []struct {
 		err  error
@@ -386,6 +522,8 @@ func TestMapErrorToStatus(t *testing.T) {
 		{ErrStepNotEnoughSigs, http.StatusBadRequest},
 		{ErrStepIsFirstWithPrev, http.StatusBadRequest},
 		{ErrStepMissingPrev, http.StatusBadRequest},
+		{ErrStepNotSignedByPrev, http.StatusBadRequest},
+		{ErrStepBadSignature, http.StatusBadRequest},
 		{ErrStoredStepCorrupt, http.StatusInternalServerError},
 		{ErrCouldntGetSteps, http.StatusInternalServerError},
 		{errors.New("something unexpected"), http.StatusInternalServerError},
@@ -575,7 +713,10 @@ func buildNext(prev []byte, label string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return cbor.Marshal(PackedStep{Body: nextBody, Signatures: fakeSignatures()})
+	return cbor.Marshal(PackedStep{
+		Body:       nextBody,
+		Signatures: []Signature{owner().sign(nextBody)},
+	})
 }
 
 func stepOfSize(t testing.TB, size int) []byte {
@@ -620,6 +761,7 @@ func bodyMap(prev any, label string) map[string]any {
 	return map[string]any{
 		"prev": prev,
 		"passkeys": []any{
+			owner().entry(),
 			map[string]any{"credential_id": []byte(label)},
 		},
 	}
@@ -627,16 +769,12 @@ func bodyMap(prev any, label string) map[string]any {
 
 func pack(t testing.TB, body []byte) []byte {
 	t.Helper()
-	return packWithSignatures(t, body, fakeSignatures())
+	return packWithSignatures(t, body, []Signature{owner().sign(body)})
 }
 
 func packWithSignatures(t testing.TB, body []byte, sigs []Signature) []byte {
 	t.Helper()
 	return marshal(t, PackedStep{Body: body, Signatures: sigs})
-}
-
-func fakeSignatures() []Signature {
-	return []Signature{{CredentialId: []byte("cred"), Sig: []byte("sig")}}
 }
 
 func marshal(t testing.TB, v any) []byte {
@@ -646,4 +784,87 @@ func marshal(t testing.TB, v any) []byte {
 		t.Fatalf("marshal: %v", err)
 	}
 	return data
+}
+
+type testPasskey struct {
+	id     []byte
+	key    *ecdsa.PrivateKey
+	public []byte
+}
+
+// Every step built by the generic helpers lists and is signed by this passkey.
+var owner = sync.OnceValue(func() *testPasskey { return newTestPasskey("owner") })
+
+// Panics instead of taking a testing.TB, so goroutines can use it too.
+func newTestPasskey(name string) *testPasskey {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	public, err := key.PublicKey.ECDH()
+	if err != nil {
+		panic(err)
+	}
+	return &testPasskey{id: []byte(name), key: key, public: public.Bytes()}
+}
+
+func (p *testPasskey) entry() map[string]any {
+	return map[string]any{"credential_id": p.id, "signing_public_key": p.public}
+}
+
+// Signs in the r‖s format that Rust and WebCrypto produce.
+func (p *testPasskey) sign(body []byte) Signature {
+	hash := sha256.Sum256(body)
+	r, s, err := ecdsa.Sign(rand.Reader, p.key, hash[:])
+	if err != nil {
+		panic(err)
+	}
+	sig := make([]byte, 64)
+	r.FillBytes(sig[:32])
+	s.FillBytes(sig[32:])
+	return Signature{CredentialId: p.id, Sig: sig}
+}
+
+func (p *testPasskey) signDER(body []byte) Signature {
+	hash := sha256.Sum256(body)
+	sig, err := ecdsa.SignASN1(rand.Reader, p.key, hash[:])
+	if err != nil {
+		panic(err)
+	}
+	return Signature{CredentialId: p.id, Sig: sig}
+}
+
+func passkeysBody(t testing.TB, prev any, listed ...*testPasskey) []byte {
+	t.Helper()
+	entries := make([]any, len(listed))
+	for i, p := range listed {
+		entries[i] = p.entry()
+	}
+	return marshal(t, map[string]any{"prev": prev, "passkeys": entries})
+}
+
+func linkedBody(t testing.TB, prev []byte, listed ...*testPasskey) []byte {
+	t.Helper()
+	return passkeysBody(t, rustPrev(bodyHash(t, prev)), listed...)
+}
+
+func signed(t testing.TB, body []byte, signers ...*testPasskey) []byte {
+	t.Helper()
+	sigs := make([]Signature, len(signers))
+	for i, p := range signers {
+		sigs[i] = p.sign(body)
+	}
+	return packWithSignatures(t, body, sigs)
+}
+
+// First steps aren't checked, so this can store any key.
+func firstStepWithKey(t testing.TB, id, key []byte) []byte {
+	t.Helper()
+	b := marshal(t, map[string]any{
+		"prev": nil,
+		"passkeys": []any{
+			map[string]any{"credential_id": id, "signing_public_key": key},
+		},
+	})
+	return packWithSignatures(t, b, []Signature{{CredentialId: id, Sig: make([]byte, 64)}})
 }

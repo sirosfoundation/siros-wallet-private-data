@@ -1,11 +1,15 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"net/http"
 
 	cbor "github.com/fxamacker/cbor/v2"
@@ -23,6 +27,8 @@ var (
 	ErrStepIsFirstWithPrev = errors.New("step is first but has prev")
 	ErrPrevMismatch        = errors.New("prev doesn't match")
 	ErrStepMissingPrev     = errors.New("step missing prev")
+	ErrStepNotSignedByPrev = errors.New("step not signed by a passkey from the previous step")
+	ErrStepBadSignature    = errors.New("step has an invalid signature")
 )
 
 // Server errors
@@ -138,6 +144,45 @@ func (c *TrustedPasskeyChain) Append(
 			c.logger.Debug("prev mismatch")
 			return ErrPrevMismatch
 		}
+
+		var prevBody ParsedStepBody
+		err = cbor.Unmarshal(prevStep.Body, &prevBody)
+		if err != nil {
+			c.logger.Debug("prev body unmarshal failed", "err", err)
+			return ErrStoredStepCorrupt
+		}
+
+		// it must also be signed by a key from prev step
+		prevKeys := prevBody.Passkeys
+		sigs := packedStep.Signatures
+
+		trustedSigners := 0
+		for _, sig := range sigs {
+			found := false
+			var passkey Passkey
+			for _, key := range prevKeys {
+				if bytes.Equal(sig.CredentialId, key.CredentialId) {
+					found = true
+					passkey = key
+					break
+				}
+			}
+
+			if !found {
+				c.logger.Debug("sig not from prev key")
+				continue
+			}
+
+			// also verify the signatures
+			err = verifyBodySignature(passkey, sig, packedStep.Body)
+			if err != nil {
+				return ErrStepBadSignature
+			}
+			trustedSigners++
+		}
+		if trustedSigners == 0 {
+			return ErrStepNotSignedByPrev
+		}
 	}
 
 	c.logger.Debug("step validated, saving...")
@@ -146,8 +191,36 @@ func (c *TrustedPasskeyChain) Append(
 	return c.storage.Append(ctx, account, n, step)
 }
 
+func verifyBodySignature(key Passkey, sig Signature, body []byte) error {
+	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), key.SigningPublicKey)
+	if err != nil {
+		return err
+	}
+
+	hash := sha256.Sum256(body)
+
+	if len(sig.Sig) != 64 {
+		return ErrStepBadSignature
+	}
+
+	r := new(big.Int).SetBytes(sig.Sig[:len(sig.Sig)/2])
+	s := new(big.Int).SetBytes(sig.Sig[len(sig.Sig)/2:])
+
+	ok := ecdsa.Verify(pub, hash[:], r, s)
+	if !ok {
+		return ErrStepBadSignature
+	}
+	return nil
+}
+
 type ParsedStepBody struct {
-	Prev *[32]byte `cbor:"prev" json:"prev"`
+	Prev     *[32]byte `cbor:"prev" json:"prev"`
+	Passkeys []Passkey `cbor:"passkeys" json:"passkeys"`
+}
+
+type Passkey struct {
+	CredentialId     []byte `cbor:"credential_id" json:"credential_id"`
+	SigningPublicKey []byte `cbor:"signing_public_key" json:"signing_public_key"`
 }
 
 type PackedStep struct {
@@ -171,7 +244,9 @@ func MapErrorToStatus(err error) int {
 		errors.Is(err, ErrStepBodyUnmarshal),
 		errors.Is(err, ErrStepNotEnoughSigs),
 		errors.Is(err, ErrStepIsFirstWithPrev),
-		errors.Is(err, ErrStepMissingPrev):
+		errors.Is(err, ErrStepMissingPrev),
+		errors.Is(err, ErrStepNotSignedByPrev),
+		errors.Is(err, ErrStepBadSignature):
 		return http.StatusBadRequest
 	case
 		errors.Is(err, ErrStoredStepCorrupt),

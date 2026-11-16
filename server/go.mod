@@ -1,6 +1,6 @@
 module github.com/sirosfoundation/wallet-private-data/server
 
-go 1.24
+go 1.25
 
 require github.com/fxamacker/cbor/v2 v2.10.0
 
