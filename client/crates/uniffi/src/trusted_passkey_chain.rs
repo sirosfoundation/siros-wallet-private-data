@@ -1,0 +1,384 @@
+use std::sync::{Mutex, MutexGuard};
+
+use anyhow::Context;
+
+use siros_wallet_private_data::trusted_passkey_chain::{
+	Chain, PackedStep, Passkey, Signer, create_chain,
+	create_next_step_adding_passkey, create_next_step_removing_passkey,
+	load_chain, unlock_passkey,
+};
+
+use siros_wallet_private_data_crypto::RustCrypto;
+
+#[derive(uniffi::Record)]
+pub struct TrustedPasskey {
+	pub credential_id: Vec<u8>,
+	pub ecdh_public_key: Vec<u8>,
+}
+
+#[derive(uniffi::Object)]
+pub struct TrustedPasskeyChain {
+	inner: Mutex<Chain>,
+	crypto: RustCrypto,
+	signer: Signer,
+}
+
+#[uniffi::export]
+impl TrustedPasskeyChain {
+	/// Creates a new trusted passkey chain with the given passkey
+	#[uniffi::constructor]
+	pub fn create(
+		credential_id: Vec<u8>,
+		prf_input: Vec<u8>,
+		prf_output: Vec<u8>,
+	) -> Result<Self, UniffiError> {
+		let crypto = RustCrypto;
+
+		pollster::block_on(async {
+			let (passkey, signer, _) =
+				Passkey::new(&crypto, credential_id, prf_input, &prf_output).await?;
+
+			let (chain, _) = create_chain(&crypto, passkey, signer.key()).await?;
+
+			let created = Self {
+				inner: Mutex::new(chain),
+				crypto,
+				signer,
+			};
+
+			Ok(created)
+		})
+	}
+
+	/// Loads a passkey trust chain from steps and keys
+	#[uniffi::constructor]
+	pub fn load(
+		steps: Vec<Vec<u8>>,
+		credential_id: Vec<u8>,
+		prf_output: Vec<u8>,
+		remembered: Option<Vec<u8>>,
+	) -> Result<Self, UniffiError> {
+		let crypto = RustCrypto;
+
+		pollster::block_on(async {
+			let packed_steps = steps
+				.iter()
+				.map(|b| PackedStep::from_bytes(b))
+				.collect::<anyhow::Result<Vec<_>>>()?;
+
+			let remembered: Option<[u8; 32]> = match remembered {
+				None => None,
+				Some(bytes) => Some(
+					<[u8; 32]>::try_from(bytes.as_slice())
+						.context("remembered hash must be 32 bytes")?,
+				),
+			};
+
+			let (current_passkey, current_signer, _current_ecdh_private_key) =
+				unlock_passkey(&crypto, &packed_steps, &credential_id, &prf_output)
+					.await?;
+
+			let chain = load_chain(
+				&crypto,
+				packed_steps,
+				&credential_id,
+				current_passkey.signing_public_key(),
+				remembered,
+			)
+			.await?;
+
+			let created = Self {
+				inner: Mutex::new(chain),
+				crypto,
+				signer: current_signer,
+			};
+
+			Ok(created)
+		})
+	}
+
+	/// Appends a new step to the chain
+	pub fn append(&self, step: Vec<u8>) -> Result<(), UniffiError> {
+		let packed_step = PackedStep::from_bytes(&step)?;
+		pollster::block_on(self.chain()?.append(&self.crypto, packed_step))?;
+
+		Ok(())
+	}
+
+	/// Returns the trusted passkeys in the last step
+	pub fn trusted_passkeys(&self) -> Result<Vec<TrustedPasskey>, UniffiError> {
+		let trusted_passkeys = self
+			.chain()?
+			.trusted_passkeys()?
+			.iter()
+			.map(|p| TrustedPasskey {
+				credential_id: p.credential_id().to_vec(),
+				ecdh_public_key: p.ecdh_public_key().to_vec(),
+			})
+			.collect();
+
+		Ok(trusted_passkeys)
+	}
+
+	/// Returns the hash of the last step
+	pub fn head_hash(&self) -> Result<Vec<u8>, UniffiError> {
+		Ok(self.chain()?.head_hash()?.to_vec())
+	}
+
+	/// Returns all steps in the chain
+	pub fn steps(&self) -> Result<Vec<Vec<u8>>, UniffiError> {
+		let steps = self
+			.chain()?
+			.packed_steps()
+			.iter()
+			.map(|s| s.to_bytes())
+			.collect::<anyhow::Result<Vec<_>>>()?;
+
+		Ok(steps)
+	}
+
+	/// Signs data with this device's passkey
+	pub fn sign(&self, data: Vec<u8>) -> Result<Vec<u8>, UniffiError> {
+		Ok(pollster::block_on(self.signer.sign(&self.crypto, &data))?)
+	}
+
+	/// Verifies a signature with the last step's trusted passkey
+	pub fn verify(
+		&self,
+		data: Vec<u8>,
+		signature: Vec<u8>,
+		credential_id: Vec<u8>,
+	) -> Result<bool, UniffiError> {
+		Ok(pollster::block_on(self.chain()?.verify(
+			&self.crypto,
+			&data,
+			&signature,
+			&credential_id,
+		))?)
+	}
+
+	/// Creates the next step with a new passkey.
+	/// Does not append it to the chain.
+	pub fn create_next_step_adding_passkey(
+		&self,
+		credential_id: Vec<u8>,
+		prf_input: Vec<u8>,
+		prf_output: Vec<u8>,
+	) -> Result<Vec<u8>, UniffiError> {
+		pollster::block_on(async {
+			let (passkey, signer, _) =
+				Passkey::new(&self.crypto, credential_id, prf_input, &prf_output)
+					.await?;
+
+			let step = create_next_step_adding_passkey(
+				&self.crypto,
+				&*self.chain()?,
+				passkey,
+				self.signer.clone(),
+				signer.key(),
+			)
+			.await?;
+
+			Ok(step.to_bytes()?)
+		})
+	}
+
+	/// Creates the next step removing a passkey.
+	/// Does not append the step to the chain.
+	pub fn create_next_step_removing_passkey(
+		&self,
+		credential_id: Vec<u8>,
+	) -> Result<Vec<u8>, UniffiError> {
+		let step = pollster::block_on(create_next_step_removing_passkey(
+			&self.crypto,
+			&*self.chain()?,
+			&credential_id,
+			self.signer.clone(),
+		))?;
+
+		Ok(step.to_bytes()?)
+	}
+}
+
+// Kept out of the exported impl, so UniFFI doesn't try to expose it.
+impl TrustedPasskeyChain {
+	fn chain(&self) -> anyhow::Result<MutexGuard<'_, Chain>> {
+		self
+			.inner
+			.lock()
+			.map_err(|_| anyhow::anyhow!("chain lock poisoned"))
+	}
+}
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum UniffiError {
+	#[error("{message}")]
+	Failed { message: String },
+}
+
+impl From<anyhow::Error> for UniffiError {
+	fn from(error: anyhow::Error) -> Self {
+		// {:#} keeps the core's error context chain.
+		Self::Failed {
+			message: format!("{error:#}"),
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	const ALICE: &[u8] = b"alice-credential";
+	const BOB: &[u8] = b"bob-credential";
+	const PRF_INPUT: &[u8] = &[1; 32];
+	const ALICE_PRF_OUTPUT: &[u8] = &[2; 32];
+	const BOB_PRF_OUTPUT: &[u8] = &[3; 32];
+
+	#[test]
+	fn create_trusts_only_the_new_passkey() {
+		assert_eq!(trusted_ids(&alice_chain()), vec![ALICE.to_vec()]);
+	}
+
+	#[test]
+	fn a_created_chain_loads_again() {
+		let chain = alice_chain();
+		let loaded = TrustedPasskeyChain::load(
+			chain.steps().unwrap(),
+			ALICE.to_vec(),
+			ALICE_PRF_OUTPUT.to_vec(),
+			Some(chain.head_hash().unwrap()),
+		)
+		.unwrap();
+
+		assert_eq!(trusted_ids(&loaded), vec![ALICE.to_vec()]);
+		assert_eq!(loaded.head_hash().unwrap(), chain.head_hash().unwrap());
+	}
+
+	#[test]
+	fn load_fails_with_the_wrong_prf_output() {
+		let chain = alice_chain();
+		let result = TrustedPasskeyChain::load(
+			chain.steps().unwrap(),
+			ALICE.to_vec(),
+			BOB_PRF_OUTPUT.to_vec(),
+			None,
+		);
+
+		assert!(result.is_err());
+	}
+
+	#[test]
+	fn load_rejects_a_rolled_back_chain() {
+		let chain = alice_and_bob_chain();
+		let steps = chain.steps().unwrap();
+		let result = TrustedPasskeyChain::load(
+			steps[..1].to_vec(),
+			ALICE.to_vec(),
+			ALICE_PRF_OUTPUT.to_vec(),
+			Some(chain.head_hash().unwrap()),
+		);
+
+		assert!(result.is_err());
+	}
+
+	#[test]
+	fn load_explains_a_remembered_hash_of_the_wrong_length() {
+		let chain = alice_chain();
+		let error = TrustedPasskeyChain::load(
+			chain.steps().unwrap(),
+			ALICE.to_vec(),
+			ALICE_PRF_OUTPUT.to_vec(),
+			Some(vec![0; 31]),
+		)
+		.err()
+		.expect("load should fail");
+
+		let UniffiError::Failed { message } = error;
+		assert!(message.contains("remembered hash must be 32 bytes"));
+	}
+
+	#[test]
+	fn an_added_passkey_is_trusted_and_can_load() {
+		let chain = alice_and_bob_chain();
+		assert_eq!(trusted_ids(&chain), vec![ALICE.to_vec(), BOB.to_vec()]);
+
+		let as_bob = TrustedPasskeyChain::load(
+			chain.steps().unwrap(),
+			BOB.to_vec(),
+			BOB_PRF_OUTPUT.to_vec(),
+			None,
+		)
+		.unwrap();
+		assert_eq!(trusted_ids(&as_bob), vec![ALICE.to_vec(), BOB.to_vec()]);
+	}
+
+	#[test]
+	fn a_removed_passkey_is_no_longer_trusted() {
+		let chain = alice_and_bob_chain();
+		let step = chain
+			.create_next_step_removing_passkey(BOB.to_vec())
+			.unwrap();
+		chain.append(step).unwrap();
+
+		assert_eq!(trusted_ids(&chain), vec![ALICE.to_vec()]);
+	}
+
+	#[test]
+	fn a_signature_verifies_against_the_chain() {
+		let chain = alice_chain();
+		let signature = chain.sign(b"wallet".to_vec()).unwrap();
+
+		assert!(
+			chain
+				.verify(b"wallet".to_vec(), signature.clone(), ALICE.to_vec())
+				.unwrap()
+		);
+		assert!(
+			!chain
+				.verify(b"tampered".to_vec(), signature, ALICE.to_vec())
+				.unwrap()
+		);
+	}
+
+	#[test]
+	fn append_rejects_bytes_that_are_not_a_step() {
+		let chain = alice_chain();
+
+		assert!(chain.append(b"not a step".to_vec()).is_err());
+		assert_eq!(chain.steps().unwrap().len(), 1);
+	}
+
+	fn alice_chain() -> TrustedPasskeyChain {
+		TrustedPasskeyChain::create(
+			ALICE.to_vec(),
+			PRF_INPUT.to_vec(),
+			ALICE_PRF_OUTPUT.to_vec(),
+		)
+		.unwrap()
+	}
+
+	fn alice_and_bob_chain() -> TrustedPasskeyChain {
+		let chain = alice_chain();
+		let step = chain
+			.create_next_step_adding_passkey(
+				BOB.to_vec(),
+				PRF_INPUT.to_vec(),
+				BOB_PRF_OUTPUT.to_vec(),
+			)
+			.unwrap();
+		chain.append(step).unwrap();
+		chain
+	}
+
+	fn trusted_ids(chain: &TrustedPasskeyChain) -> Vec<Vec<u8>> {
+		let mut ids: Vec<_> = chain
+			.trusted_passkeys()
+			.unwrap()
+			.into_iter()
+			.map(|p| p.credential_id)
+			.collect();
+		ids.sort();
+		ids
+	}
+}

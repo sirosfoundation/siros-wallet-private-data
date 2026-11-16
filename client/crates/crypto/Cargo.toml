@@ -1,0 +1,16 @@
+[package]
+name = "siros-wallet-private-data-crypto"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+aes-gcm = "0.10"
+anyhow = "1.0"
+hkdf = "0.12"
+p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
+rand = "0.8"
+siros-wallet-private-data = { path = "../core" }
+sha2 = "0.10"
+
+[dev-dependencies]
+pollster = "0.4"

@@ -1,8 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/core", 
-    "crates/web", 
+    "crates/core",
+	"crates/crypto",
+    "crates/uniffi",
+    "crates/web",
 ]
 
 [profile.release]
