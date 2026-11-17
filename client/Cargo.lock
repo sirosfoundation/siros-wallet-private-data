@@ -966,7 +966,6 @@ version = "0.0.0"
 dependencies = [
  "aes-gcm",
  "aes-kw",
- "anyhow",
  "ciborium",
  "flate2",
  "hkdf",
@@ -977,6 +976,7 @@ dependencies = [
  "serde_bytes",
  "serde_json",
  "sha2",
+ "thiserror",
 ]
 
 [[package]]
@@ -984,7 +984,6 @@ name = "siros-wallet-private-data-crypto"
 version = "0.0.0"
 dependencies = [
  "aes-gcm",
- "anyhow",
  "hkdf",
  "p256",
  "pollster",
@@ -997,7 +996,6 @@ dependencies = [
 name = "siros-wallet-private-data-uniffi"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "pollster",
  "siros-wallet-private-data",
  "siros-wallet-private-data-crypto",
