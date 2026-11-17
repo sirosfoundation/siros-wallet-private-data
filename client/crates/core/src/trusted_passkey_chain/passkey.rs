@@ -154,7 +154,7 @@ impl Signer {
 		&self.key
 	}
 
-	pub async fn sign<C: Crypto>(
+	pub(super) async fn sign<C: Crypto>(
 		&self,
 		crypto: &C,
 		data: &[u8],

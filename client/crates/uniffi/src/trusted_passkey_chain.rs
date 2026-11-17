@@ -10,12 +10,6 @@ use siros_wallet_private_data::trusted_passkey_chain::{
 
 use siros_wallet_private_data_crypto::RustCrypto;
 
-#[derive(uniffi::Record)]
-pub struct TrustedPasskey {
-	pub credential_id: Vec<u8>,
-	pub ecdh_public_key: Vec<u8>,
-}
-
 #[derive(uniffi::Object)]
 pub struct TrustedPasskeyChain {
 	inner: Mutex<Chain>,
@@ -148,14 +142,18 @@ impl TrustedPasskeyChain {
 		Ok(steps)
 	}
 
-	/// Signs data with this device's passkey
-	pub fn sign(&self, data: Vec<u8>) -> Result<Vec<u8>, UniffiError> {
-		pollster::block_on(async {
-			self.chain()?.check_writable().map_err(|e| UniffiError::from(e))?;
+	/// Signs data with this device's passkey under the last step
+	pub fn sign(&self, data: Vec<u8>) -> Result<DataSignature, UniffiError> {
+		let signed = pollster::block_on(self.chain()?.sign(
+			&self.crypto,
+			&self.signer,
+			&data,
+		))?;
 
-			let res = self.signer.sign(&self.crypto, &data).await?;
-
-			Ok(res)
+		Ok(DataSignature {
+			signature: signed.signature,
+			credential_id: signed.credential_id,
+			step_hash: signed.step_hash.to_vec(),
 		})
 	}
 
@@ -244,6 +242,19 @@ impl From<anyhow::Error> for UniffiError {
 			message: format!("{error:#}"),
 		}
 	}
+}
+
+#[derive(uniffi::Record)]
+pub struct TrustedPasskey {
+	pub credential_id: Vec<u8>,
+	pub ecdh_public_key: Vec<u8>,
+}
+
+#[derive(uniffi::Record)]
+pub struct DataSignature {
+	pub signature: Vec<u8>,
+	pub credential_id: Vec<u8>,
+	pub step_hash: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -348,22 +359,28 @@ mod tests {
 	#[test]
 	fn a_signature_verifies_against_the_chain() {
 		let chain = alice_chain();
-		let step = chain.head_hash().unwrap();
-		let signature = chain.sign(b"wallet".to_vec()).unwrap();
+		let signed = chain.sign(b"wallet".to_vec()).unwrap();
 
+		assert_eq!(signed.credential_id, ALICE.to_vec());
+		assert_eq!(signed.step_hash, chain.head_hash().unwrap());
 		assert!(
 			chain
 				.verify(
 					b"wallet".to_vec(),
-					signature.clone(),
-					ALICE.to_vec(),
-					step.clone()
+					signed.signature.clone(),
+					signed.credential_id.clone(),
+					signed.step_hash.clone()
 				)
 				.unwrap()
 		);
 		assert!(
 			!chain
-				.verify(b"tampered".to_vec(), signature, ALICE.to_vec(), step)
+				.verify(
+					b"tampered".to_vec(),
+					signed.signature,
+					signed.credential_id,
+					signed.step_hash
+				)
 				.unwrap()
 		);
 	}
@@ -371,7 +388,7 @@ mod tests {
 	#[test]
 	fn verify_rejects_a_step_hash_of_the_wrong_length() {
 		let chain = alice_chain();
-		let signature = chain.sign(b"wallet".to_vec()).unwrap();
+		let signature = chain.sign(b"wallet".to_vec()).unwrap().signature;
 
 		let result =
 			chain.verify(b"wallet".to_vec(), signature, ALICE.to_vec(), vec![0; 31]);

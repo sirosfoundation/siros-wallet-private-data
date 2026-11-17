@@ -70,7 +70,36 @@ impl Chain {
 		self.steps.iter().map(|s| s.packed.clone()).collect()
 	}
 
-	/// Checks `signature` for `data` with the signer's key from the step
+	/// Signs `data` under the last step. The step's hash is part of the signed
+	/// bytes, so the signature can't be moved to another step.
+	pub async fn sign<C: Crypto>(
+		&self,
+		crypto: &C,
+		signer: &Signer,
+		data: &[u8],
+	) -> Result<DataSignature> {
+		self.check_writable()?;
+
+		let step_hash = self.head_hash()?;
+		if !self
+			.trusted_passkeys()?
+			.iter()
+			.any(|p| p.credential_id == signer.id)
+		{
+			bail!("this passkey is no longer trusted");
+		}
+
+		let signed = [&step_hash[..], data].concat();
+		let signature = signer.sign(crypto, &signed).await?;
+
+		Ok(DataSignature {
+			signature,
+			credential_id: signer.id.clone(),
+			step_hash,
+		})
+	}
+
+	/// Checks a signature made by `sign` with the signer's key from the step
 	/// `step_hash` names. Callers must still reject objects naming a step older
 	/// than one they've already accepted.
 	pub async fn verify<C: Crypto>(
@@ -95,7 +124,7 @@ impl Chain {
 			return Ok(false);
 		};
 
-		let data = [SIGN_DATA_LABEL, data].concat();
+		let data = [SIGN_DATA_LABEL, &step_hash[..], data].concat();
 
 		crypto
 			.verify(&passkey.signing_public_key, &data, signature)
@@ -519,4 +548,11 @@ async fn append_join_step<C: Crypto>(
 	chain.steps.push(parsed);
 
 	Ok(())
+}
+
+/// A signature over data, with the step it was made under.
+pub struct DataSignature {
+	pub signature: Vec<u8>,
+	pub credential_id: Vec<u8>,
+	pub step_hash: [u8; 32],
 }

@@ -936,6 +936,58 @@ mod chain_packed_steps {
 	}
 }
 
+mod chain_sign {
+	use super::*;
+
+	#[test]
+	fn signs_under_the_last_step() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, _, _, c) = proposal_example(&crypto).await;
+			let step_4 = hash(&steps[3]);
+			let chain = chain_from(steps);
+
+			let signed = chain.sign(&crypto, &c.signer(), b"wallet").await.unwrap();
+
+			assert_eq!(signed.step_hash, step_4);
+			assert_eq!(signed.credential_id, c.id());
+			assert!(
+				chain
+					.verify(
+						&crypto,
+						b"wallet",
+						&signed.signature,
+						&signed.credential_id,
+						&signed.step_hash
+					)
+					.await
+					.unwrap()
+			);
+		});
+	}
+
+	#[test]
+	fn refuses_a_passkey_that_is_no_longer_trusted() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, _, b, _) = proposal_example(&crypto).await;
+			let chain = chain_from(steps);
+
+			assert!(chain.sign(&crypto, &b.signer(), b"wallet").await.is_err());
+		});
+	}
+
+	#[test]
+	fn refuses_when_steps_were_rejected() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (chain, _, c) = loaded_with_forged_steps(&crypto, 1).await;
+
+			assert!(chain.sign(&crypto, &c.signer(), b"wallet").await.is_err());
+		});
+	}
+}
+
 mod chain_verify {
 	use super::*;
 
@@ -946,7 +998,7 @@ mod chain_verify {
 			let (steps, _, _, c) = proposal_example(&crypto).await;
 			let step_4 = hash(&steps[3]);
 			let chain = chain_from(steps);
-			let sig = c.signer().sign(&crypto, b"wallet").await.unwrap();
+			let sig = sign_under(&crypto, &c, &step_4, b"wallet").await;
 
 			assert!(
 				chain
@@ -964,7 +1016,7 @@ mod chain_verify {
 			let (steps, _, b, _) = proposal_example(&crypto).await;
 			let step_2 = hash(&steps[1]);
 			let chain = chain_from(steps);
-			let sig = b.signer().sign(&crypto, b"wallet").await.unwrap();
+			let sig = sign_under(&crypto, &b, &step_2, b"wallet").await;
 
 			assert!(
 				chain
@@ -982,7 +1034,7 @@ mod chain_verify {
 			let (steps, _, b, _) = proposal_example(&crypto).await;
 			let step_4 = hash(&steps[3]);
 			let chain = chain_from(steps);
-			let sig = b.signer().sign(&crypto, b"wallet").await.unwrap();
+			let sig = sign_under(&crypto, &b, &step_4, b"wallet").await;
 
 			assert!(
 				!chain
@@ -1000,11 +1052,30 @@ mod chain_verify {
 			let (steps, _, _, c) = proposal_example(&crypto).await;
 			let step_2 = hash(&steps[1]);
 			let chain = chain_from(steps);
-			let sig = c.signer().sign(&crypto, b"wallet").await.unwrap();
+			let sig = sign_under(&crypto, &c, &step_2, b"wallet").await;
 
 			assert!(
 				!chain
 					.verify(&crypto, b"wallet", &sig, &c.id(), &step_2)
+					.await
+					.unwrap()
+			);
+		});
+	}
+
+	#[test]
+	fn rejects_a_signature_moved_to_another_step() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, a, _, _) = proposal_example(&crypto).await;
+			let step_2 = hash(&steps[1]);
+			let step_4 = hash(&steps[3]);
+			let chain = chain_from(steps);
+			let sig = sign_under(&crypto, &a, &step_2, b"wallet").await;
+
+			assert!(
+				!chain
+					.verify(&crypto, b"wallet", &sig, &a.id(), &step_4)
 					.await
 					.unwrap()
 			);
@@ -1017,11 +1088,12 @@ mod chain_verify {
 			let crypto = crypto();
 			let (steps, _, _, c) = proposal_example(&crypto).await;
 			let chain = chain_from(steps);
-			let sig = c.signer().sign(&crypto, b"wallet").await.unwrap();
+			let unknown = [0; 32];
+			let sig = sign_under(&crypto, &c, &unknown, b"wallet").await;
 
 			assert!(
 				!chain
-					.verify(&crypto, b"wallet", &sig, &c.id(), &[0; 32])
+					.verify(&crypto, b"wallet", &sig, &c.id(), &unknown)
 					.await
 					.unwrap()
 			);
@@ -1036,7 +1108,7 @@ mod chain_verify {
 			let step_4 = hash(&steps[3]);
 			let stranger = member(&crypto, 9).await;
 			let chain = chain_from(steps);
-			let sig = stranger.signer().sign(&crypto, b"wallet").await.unwrap();
+			let sig = sign_under(&crypto, &stranger, &step_4, b"wallet").await;
 
 			assert!(
 				!chain
@@ -1054,7 +1126,7 @@ mod chain_verify {
 			let (steps, a, _, c) = proposal_example(&crypto).await;
 			let step_4 = hash(&steps[3]);
 			let chain = chain_from(steps);
-			let sig = c.signer().sign(&crypto, b"wallet").await.unwrap();
+			let sig = sign_under(&crypto, &c, &step_4, b"wallet").await;
 
 			assert!(
 				!chain
@@ -1072,7 +1144,7 @@ mod chain_verify {
 			let (steps, _, _, c) = proposal_example(&crypto).await;
 			let step_4 = hash(&steps[3]);
 			let chain = chain_from(steps);
-			let sig = c.signer().sign(&crypto, b"wallet").await.unwrap();
+			let sig = sign_under(&crypto, &c, &step_4, b"wallet").await;
 
 			assert!(
 				!chain
@@ -1090,7 +1162,8 @@ mod chain_verify {
 			let (steps, _, _, c) = proposal_example(&crypto).await;
 			let step_4 = hash(&steps[3]);
 			let chain = chain_from(steps);
-			let sig = crypto.sign(&c.keys.private, b"wallet").await.unwrap();
+			let unlabelled = [&step_4[..], b"wallet"].concat();
+			let sig = crypto.sign(&c.keys.private, &unlabelled).await.unwrap();
 
 			assert!(
 				!chain
@@ -1711,6 +1784,17 @@ async fn removing_a(
 	c: &Member,
 ) -> PackedStep {
 	raw_step(crypto, Some(chain.head_hash().unwrap()), &[c], &[c]).await
+}
+
+/// Signs `data` the way `Chain::sign` does, but under any step.
+async fn sign_under(
+	crypto: &TestCrypto,
+	member: &Member,
+	step: &[u8; 32],
+	data: &[u8],
+) -> Vec<u8> {
+	let signed = [&step[..], data].concat();
+	member.signer().sign(crypto, &signed).await.unwrap()
 }
 
 /// Like `member(id)`, but made with `Passkey::new`, so it unlocks with `PRF_OUTPUT`.

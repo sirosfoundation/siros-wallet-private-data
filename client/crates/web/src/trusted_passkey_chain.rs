@@ -9,14 +9,6 @@ use wasm_bindgen::prelude::*;
 use crate::crypto::WebCrypto;
 use crate::utils::{byte_arrays, js_error, message};
 
-#[wasm_bindgen(getter_with_clone)]
-pub struct TrustedPasskey {
-	#[wasm_bindgen(js_name = credentialId)]
-	pub credential_id: Vec<u8>,
-	#[wasm_bindgen(js_name = ecdhPublicKey)]
-	pub ecdh_public_key: Vec<u8>,
-}
-
 #[wasm_bindgen]
 pub struct TrustedPasskeyChain {
 	inner: Chain,
@@ -164,15 +156,19 @@ impl TrustedPasskeyChain {
 		Ok(steps)
 	}
 
-	/// Signs data with this device's passkey
-	pub async fn sign(&self, data: Vec<u8>) -> Result<Vec<u8>, JsError> {
-		self.inner.check_writable().map_err(js_error)?;
-
-		self
-			.signer
-			.sign(&self.crypto, &data)
+	/// Signs data with this device's passkey under the last step
+	pub async fn sign(&self, data: Vec<u8>) -> Result<DataSignature, JsError> {
+		let signed = self
+			.inner
+			.sign(&self.crypto, &self.signer, &data)
 			.await
-			.map_err(js_error)
+			.map_err(js_error)?;
+
+		Ok(DataSignature {
+			signature: signed.signature,
+			credential_id: signed.credential_id,
+			step_hash: signed.step_hash.to_vec(),
+		})
 	}
 
 	/// Verifies a signature with the signer's key from the named step
@@ -240,4 +236,21 @@ impl TrustedPasskeyChain {
 			step.to_bytes().map_err(js_error)?.as_slice(),
 		))
 	}
+}
+
+#[wasm_bindgen(getter_with_clone)]
+pub struct TrustedPasskey {
+	#[wasm_bindgen(js_name = credentialId)]
+	pub credential_id: Vec<u8>,
+	#[wasm_bindgen(js_name = ecdhPublicKey)]
+	pub ecdh_public_key: Vec<u8>,
+}
+
+#[wasm_bindgen(getter_with_clone)]
+pub struct DataSignature {
+	pub signature: Vec<u8>,
+	#[wasm_bindgen(js_name = credentialId)]
+	pub credential_id: Vec<u8>,
+	#[wasm_bindgen(js_name = stepHash)]
+	pub step_hash: Vec<u8>,
 }
