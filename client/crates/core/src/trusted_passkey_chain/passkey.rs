@@ -92,7 +92,8 @@ impl Passkey {
 				&self.signing_private_key_encrypted,
 				&signing_aad,
 			)
-			.await?;
+			.await
+			.map_err(|_| Error::UnlockFailed("can't decrypt the signing key"))?;
 
 		// make sure private signing key matches public signing key
 		let input = derive_aad(&self.credential_id, b"sign-test");
@@ -101,14 +102,15 @@ impl Passkey {
 			.verify(&self.signing_public_key, &input, &signature)
 			.await?;
 		if !sign_result {
-			return Err(Error::Internal("signing mismatch".into()));
+			return Err(Error::UnlockFailed("signing key doesn't match"));
 		}
 
 		// decrypt ECDH key
 		let ecdh_aad = derive_aad(&self.credential_id, b"ecdh");
 		let private_ecdh_key = crypto
 			.decrypt(&wrapping_key, &self.ecdh_private_key_encrypted, &ecdh_aad)
-			.await?;
+			.await
+			.map_err(|_| Error::UnlockFailed("can't decrypt the ECDH key"))?;
 
 		// make sure private ECDH key matches public ECDH key with a key exchange
 		let throwaway_keypair = crypto.ecdh_generate().await?;
@@ -119,7 +121,7 @@ impl Passkey {
 			.ecdh(&throwaway_keypair.private, &self.ecdh_public_key)
 			.await?;
 		if a != b {
-			return Err(Error::Internal("ECDH mismatch".into()));
+			return Err(Error::UnlockFailed("ECDH key doesn't match"));
 		}
 
 		Ok((

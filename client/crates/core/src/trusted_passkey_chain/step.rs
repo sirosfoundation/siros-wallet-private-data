@@ -45,7 +45,7 @@ impl ParsedStep {
 	/// Parse a packed step into a parsed step
 	pub fn parse(packed: PackedStep) -> Result<ParsedStep> {
 		let body = ciborium::from_reader(packed.body.as_slice())
-			.map_err(|e| Error::Internal(e.to_string()))?;
+			.map_err(|_| Error::InvalidStep("can't read step body"))?;
 		let hash = Sha256::digest(&packed.body);
 
 		Ok(ParsedStep {
@@ -72,7 +72,7 @@ impl PackedStep {
 	/// Deserialize from bytes
 	pub fn from_bytes(bytes: &[u8]) -> Result<PackedStep> {
 		let result = ciborium::from_reader(bytes)
-			.map_err(|e| Error::Internal(e.to_string()))?;
+			.map_err(|_| Error::InvalidStep("can't read step"))?;
 		Ok(result)
 	}
 

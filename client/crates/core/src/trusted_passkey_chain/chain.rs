@@ -54,13 +54,19 @@ impl Chain {
 
 	/// The passkeys in the last step of the chain
 	pub fn trusted_passkeys(&self) -> Result<&[Passkey]> {
-		let step = self.steps.last().ok_or(Error::InvalidStep("no steps"))?;
+		let step = self
+			.steps
+			.last()
+			.ok_or_else(|| Error::Internal("no steps".into()))?;
 		Ok(&step.body.passkeys)
 	}
 
 	/// The hash of the last step
 	pub fn head_hash(&self) -> Result<[u8; 32]> {
-		let step = self.steps.last().ok_or(Error::InvalidStep("no steps"))?;
+		let step = self
+			.steps
+			.last()
+			.ok_or_else(|| Error::Internal("no steps".into()))?;
 		Ok(step.hash)
 	}
 
