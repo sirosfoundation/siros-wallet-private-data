@@ -7,4 +7,4 @@ build-web:
 	wasm-pack build crates/web --release --no-pack --target web --out-dir ./dist
 
 test:
-	cargo test -p siros-wallet-private-data -p siros-wallet-private-data-uniffi
+	cargo test -p siros-wallet-private-data -p siros-wallet-private-data-web -p siros-wallet-private-data-uniffi

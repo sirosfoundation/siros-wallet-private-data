@@ -257,3 +257,66 @@ pub struct DataSignature {
 	#[wasm_bindgen(js_name = stepHash)]
 	pub step_hash: Vec<u8>,
 }
+
+const ERROR_CODES_TS: &'static str = r#"
+/**
+ * The `code` on errors thrown by `TrustedPasskeyChain`.
+ */
+export type TrustedPasskeyChainErrorCode =
+	| "rollback_detected"
+	| "passkey_not_trusted"
+	| "steps_rejected"
+	| "invalid_step"
+	| "unlock_failed"
+	| "invalid_input"
+	| "internal";
+"#;
+
+#[wasm_bindgen(typescript_custom_section)]
+const ERROR_CODES: &'static str = ERROR_CODES_TS;
+
+#[cfg(test)]
+mod tests {
+	use siros_wallet_private_data::resources::CoreError;
+
+	use super::*;
+
+	#[test]
+	fn the_typescript_type_lists_every_error_code() {
+		let errors = one_of_each_error();
+
+		for error in &errors {
+			let code = format!("\"{}\"", error.code());
+			assert!(ERROR_CODES_TS.contains(&code), "{code} is missing");
+		}
+		assert_eq!(ERROR_CODES_TS.matches("| \"").count(), errors.len());
+	}
+
+	fn one_of_each_error() -> Vec<Error> {
+		let errors = vec![
+			Error::RollbackDetected,
+			Error::PasskeyNotTrusted(""),
+			Error::StepsRejected {
+				rejected: 1,
+				reason: Box::new(Error::InvalidStep("")),
+			},
+			Error::InvalidStep(""),
+			Error::UnlockFailed(""),
+			Error::InvalidInput(""),
+			Error::Internal(String::new()),
+		];
+		for error in &errors {
+			// No `_` arm: a new variant won't compile until it's added above.
+			match error {
+				Error::RollbackDetected
+				| Error::PasskeyNotTrusted(_)
+				| Error::StepsRejected { .. }
+				| Error::InvalidStep(_)
+				| Error::UnlockFailed(_)
+				| Error::InvalidInput(_)
+				| Error::Internal(_) => {}
+			}
+		}
+		errors
+	}
+}
