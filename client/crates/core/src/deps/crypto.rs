@@ -1,4 +1,4 @@
-use anyhow::Result;
+type Result<T> = std::result::Result<T, CryptoError>;
 
 /// A P-256 key pair: PKCS#8 private key, uncompressed SEC1 public key.
 pub struct KeyPair {
@@ -71,4 +71,13 @@ pub trait Crypto {
 
 	/// Must fail rather than produce more than `max` bytes.
 	async fn decompress(&self, data: &[u8], max: usize) -> Result<Vec<u8>>;
+}
+
+/// Errors from a crypto backend.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum CryptoError {
+	#[error("not implemented")]
+	NotImplemented,
+	#[error("{0}")]
+	Failed(String),
 }

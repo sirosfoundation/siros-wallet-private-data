@@ -1,11 +1,10 @@
 use std::collections::HashSet;
 
-use anyhow::{Context, Error, Result, bail};
-
 use super::passkey::{Passkey, Signer};
 use super::step::{PackedStep, ParsedStep, StepBody, build_step};
 use crate::deps::crypto::Crypto;
 use crate::trusted_passkey_chain::passkey::SIGN_DATA_LABEL;
+use crate::trusted_passkey_chain::resources::{Error, Result};
 
 #[derive(Default)]
 pub struct Chain {
@@ -39,7 +38,7 @@ impl Chain {
 		step: PackedStep,
 	) -> Result<()> {
 		let Some(last_step) = self.steps.last() else {
-			bail!("no last step")
+			return Err(Error::Internal("no last step".into()));
 		};
 
 		self.check_writable()?;
@@ -55,13 +54,13 @@ impl Chain {
 
 	/// The passkeys in the last step of the chain
 	pub fn trusted_passkeys(&self) -> Result<&[Passkey]> {
-		let step = self.steps.last().context("no steps")?;
+		let step = self.steps.last().ok_or(Error::InvalidStep("no steps"))?;
 		Ok(&step.body.passkeys)
 	}
 
 	/// The hash of the last step
 	pub fn head_hash(&self) -> Result<[u8; 32]> {
-		let step = self.steps.last().context("no steps")?;
+		let step = self.steps.last().ok_or(Error::InvalidStep("no steps"))?;
 		Ok(step.hash)
 	}
 
@@ -86,7 +85,9 @@ impl Chain {
 			.iter()
 			.any(|p| p.credential_id == signer.id)
 		{
-			bail!("this passkey is no longer trusted");
+			return Err(Error::PasskeyNotTrusted(
+				"this passkey is no longer trusted",
+			));
 		}
 
 		let signed = [&step_hash[..], data].concat();
@@ -126,17 +127,19 @@ impl Chain {
 
 		let data = [SIGN_DATA_LABEL, &step_hash[..], data].concat();
 
-		crypto
-			.verify(&passkey.signing_public_key, &data, signature)
-			.await
+		Ok(
+			crypto
+				.verify(&passkey.signing_public_key, &data, signature)
+				.await?,
+		)
 	}
 
 	pub fn check_writable(&self) -> Result<()> {
 		if let Some(err) = &self.rejected_err {
-			bail!(
-				"{} steps after the last good one were rejected: {err:#}",
-				self.rejected
-			);
+			return Err(Error::StepsRejected {
+				rejected: self.rejected,
+				reason: Box::new(err.clone()),
+			});
 		}
 		Ok(())
 	}
@@ -207,7 +210,7 @@ pub async fn unlock_passkey<C: Crypto>(
 		}
 	}
 
-	bail!("no passkey in the chain unlocks with this PRF output")
+	return Err(Error::UnlockFailed("no passkey found"));
 }
 
 /// Walks `steps` from the step my passkey signed when joining, and stops at the
@@ -246,7 +249,7 @@ pub async fn load_chain<C: Crypto>(
 			chain.steps.iter().find(|step| step.hash == remembered);
 
 		if step_with_remembered.is_none() {
-			bail!("remembered step not found");
+			return Err(Error::RollbackDetected);
 		}
 	}
 
@@ -256,7 +259,9 @@ pub async fn load_chain<C: Crypto>(
 		.iter()
 		.any(|p| p.credential_id == current_id)
 	{
-		bail!("this passkey was removed from the chain");
+		return Err(Error::PasskeyNotTrusted(
+			"this passkey was removed from the chain",
+		));
 	}
 
 	Ok(chain)
@@ -272,7 +277,10 @@ pub async fn create_next_step_adding_passkey<C: Crypto>(
 ) -> Result<PackedStep> {
 	chain.check_writable()?;
 
-	let last_step = chain.steps.last().context("chain has no steps")?;
+	let last_step = chain
+		.steps
+		.last()
+		.ok_or(Error::Internal("chain has no steps".into()))?;
 
 	let last_hash = last_step.hash;
 
@@ -305,7 +313,10 @@ pub async fn create_next_step_removing_passkey<C: Crypto>(
 ) -> Result<PackedStep> {
 	chain.check_writable()?;
 
-	let last_step = chain.steps.last().context("chain has no steps")?;
+	let last_step = chain
+		.steps
+		.last()
+		.ok_or(Error::Internal("chain has no steps".into()))?;
 
 	let last_hash = last_step.hash;
 
@@ -314,10 +325,10 @@ pub async fn create_next_step_removing_passkey<C: Crypto>(
 	passkeys.retain(|p| p.credential_id != id);
 
 	if passkeys.len() == last_step.body.passkeys.len() {
-		bail!("passkey not found");
+		return Err(Error::InvalidInput("passkey not found"));
 	}
 	if passkeys.is_empty() {
-		bail!("cant remove the last passkey");
+		return Err(Error::InvalidInput("cant remove the last passkey"));
 	}
 
 	let step_body = StepBody {
@@ -353,13 +364,13 @@ async fn check_new_step<C: Crypto>(
 
 fn check_passkey_list(step: &ParsedStep) -> Result<()> {
 	if step.body.passkeys.is_empty() {
-		bail!("no passkeys in step body, at least one required");
+		return Err(Error::InvalidStep("no passkeys in step body"));
 	}
 
 	let mut seen = HashSet::new();
 	for p in &step.body.passkeys {
 		if !seen.insert(&p.credential_id) {
-			bail!("duplicate passkeys are not allowed in step body");
+			return Err(Error::InvalidStep("duplicate passkeys"));
 		}
 	}
 
@@ -369,12 +380,12 @@ fn check_passkey_list(step: &ParsedStep) -> Result<()> {
 fn check_link(prev: &ParsedStep, next: &ParsedStep) -> Result<()> {
 	// reject if prev is missing for non-first step
 	if next.body.prev.is_none() {
-		bail!("missing prev hash in step body");
+		return Err(Error::InvalidStep("missing prev hash"));
 	}
 
 	// reject a mismatched prev hash
 	if next.body.prev != Some(prev.hash) {
-		bail!("invalid prev hash in step body");
+		return Err(Error::InvalidStep("invalid prev hash"));
 	}
 	Ok(())
 }
@@ -390,7 +401,7 @@ fn new_passkey(
 			.iter()
 			.find(|p| p.credential_id == passkey.credential_id);
 		if same_id.is_some_and(|p| p != passkey) {
-			bail!("existing passkey changed");
+			return Err(Error::InvalidStep("existing passkey changed"));
 		}
 	}
 
@@ -403,7 +414,9 @@ fn new_passkey(
 
 	// reject if morethan one new passkey
 	if new_passkeys.clone().len() > 1 {
-		bail!("only one new passkey may be added at a time");
+		return Err(Error::InvalidStep(
+			"only one new passkey may be added at a time",
+		));
 	}
 
 	let Some(new_passkey) = new_passkeys.get(0) else {
@@ -426,7 +439,7 @@ async fn check_new_passkey_signed<C: Crypto>(
 		.find(|s| s.credential_id == new_passkey.credential_id);
 
 	if new_key_signing_key.is_empty() {
-		bail!("new key missing");
+		return Err(Error::InvalidStep("new key missing"));
 	}
 
 	match new_key_signature {
@@ -436,10 +449,10 @@ async fn check_new_passkey_signed<C: Crypto>(
 				.await?;
 
 			if verified == false {
-				bail!("new passkey did not sign");
+				return Err(Error::InvalidStep("new passkey did not sign"));
 			}
 		}
-		None => bail!("new key not signed"),
+		None => return Err(Error::InvalidStep("new key not signed")),
 	}
 
 	Ok(())
@@ -465,7 +478,7 @@ async fn check_signed_by_last_step<C: Crypto>(
 			.iter()
 			.find(|p| p.credential_id == signature.credential_id)
 		else {
-			bail!("unknown signer");
+			return Err(Error::InvalidStep("unknown signer"));
 		};
 
 		let current_public_key = &passkey.signing_public_key;
@@ -474,14 +487,14 @@ async fn check_signed_by_last_step<C: Crypto>(
 			.verify(&current_public_key, &next.packed.body, &signature.sig)
 			.await?;
 		if !verified {
-			bail!("signed by wrong key");
+			return Err(Error::InvalidStep("signed by wrong key"));
 		}
 
 		signed_by_last_step += 1;
 	}
 
 	if signed_by_last_step == 0 {
-		bail!("no valid signatures");
+		return Err(Error::InvalidStep("no valid signatures"));
 	}
 
 	Ok(())
@@ -510,7 +523,7 @@ async fn find_join_step<C: Crypto>(
 						let verified =
 							crypto.verify(public_key, &step.body, &sig.sig).await?;
 						if !verified {
-							bail!("invalid signature");
+							return Err(Error::InvalidStep("invalid signature"));
 						}
 						return Ok(index);
 					}
@@ -521,7 +534,7 @@ async fn find_join_step<C: Crypto>(
 		}
 	}
 
-	bail!("join step not found")
+	Err(Error::InvalidStep("join step not found"))
 }
 
 async fn append_join_step<C: Crypto>(
@@ -540,7 +553,7 @@ async fn append_join_step<C: Crypto>(
 
 	// is first step in chain.
 	if !parsed.body.prev.is_none() {
-		bail!("chain is empty but step has prev");
+		return Err(Error::InvalidStep("chain is empty but step has prev"));
 	}
 
 	check_passkey_list(&parsed)?;

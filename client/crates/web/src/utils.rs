@@ -1,26 +1,28 @@
-use anyhow::{Result, anyhow};
 use js_sys::Array;
 use js_sys::Reflect;
 use js_sys::{Promise, Uint8Array};
-use siros_wallet_private_data::deps::crypto::KeyPair;
+use siros_wallet_private_data::deps::crypto::{CryptoError, KeyPair};
+use siros_wallet_private_data::resources::CoreError;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
-pub async fn resolve(promise: Promise) -> Result<JsValue> {
+type CryptoResult<T> = std::result::Result<T, CryptoError>;
+
+pub async fn resolve(promise: Promise) -> CryptoResult<JsValue> {
 	JsFuture::from(promise)
 		.await
-		.map_err(|err| anyhow!(message(&err)))
+		.map_err(|err| CryptoError::Failed(message(&err)))
 }
 
-pub async fn bytes(promise: Promise) -> Result<Vec<u8>> {
+pub async fn bytes(promise: Promise) -> CryptoResult<Vec<u8>> {
 	Ok(Uint8Array::new(&resolve(promise).await?).to_vec())
 }
 
-pub async fn key_pair(promise: Promise) -> Result<KeyPair> {
+pub async fn key_pair(promise: Promise) -> CryptoResult<KeyPair> {
 	let value = resolve(promise).await?;
-	let field = |name: &str| -> Result<Vec<u8>> {
+	let field = |name: &str| -> CryptoResult<Vec<u8>> {
 		let field = Reflect::get(&value, &name.into())
-			.map_err(|err| anyhow!(message(&err)))?;
+			.map_err(|err| CryptoError::Failed(message(&err)))?;
 		Ok(Uint8Array::new(&field).to_vec())
 	};
 	Ok(KeyPair {
@@ -47,6 +49,10 @@ pub fn message(err: &JsValue) -> String {
 		.unwrap_or_else(|| "crypto call failed".into())
 }
 
-pub fn js_error(err: anyhow::Error) -> JsError {
-	JsError::new(&format!("{err:#}"))
+/// A JS `Error` with the message, and the code as `error.code`.
+pub fn js_error(err: impl CoreError) -> JsValue {
+	let error = js_sys::Error::new(&err.to_string());
+	// Can't fail: `error` is a plain extensible object.
+	let _ = Reflect::set(&error, &"code".into(), &err.code().into());
+	error.into()
 }

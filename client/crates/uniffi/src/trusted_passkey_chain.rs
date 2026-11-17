@@ -1,9 +1,8 @@
 use std::sync::{Mutex, MutexGuard};
 
-use anyhow::Context;
-
+use siros_wallet_private_data::resources::CoreError;
 use siros_wallet_private_data::trusted_passkey_chain::{
-	Chain, PackedStep, Passkey, Signer, create_chain,
+	Chain, Error, PackedStep, Passkey, Signer, create_chain,
 	create_next_step_adding_passkey, create_next_step_removing_passkey,
 	load_chain, unlock_passkey,
 };
@@ -58,14 +57,15 @@ impl TrustedPasskeyChain {
 			let packed_steps = steps
 				.iter()
 				.map(|b| PackedStep::from_bytes(b))
-				.collect::<anyhow::Result<Vec<_>>>()?;
+				.collect::<Result<Vec<_>, _>>()?;
 
 			let remembered: Option<[u8; 32]> = match remembered {
 				None => None,
-				Some(bytes) => Some(
-					<[u8; 32]>::try_from(bytes.as_slice())
-						.context("remembered hash must be 32 bytes")?,
-				),
+				Some(bytes) => {
+					Some(<[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
+						Error::InvalidInput("remembered hash must be 32 bytes")
+					})?)
+				}
 			};
 
 			let (current_passkey, current_signer, _current_ecdh_private_key) =
@@ -137,7 +137,7 @@ impl TrustedPasskeyChain {
 			.packed_steps()
 			.iter()
 			.map(|s| s.to_bytes())
-			.collect::<anyhow::Result<Vec<_>>>()?;
+			.collect::<Result<Vec<_>, _>>()?;
 
 		Ok(steps)
 	}
@@ -166,7 +166,7 @@ impl TrustedPasskeyChain {
 		step_hash: Vec<u8>,
 	) -> Result<bool, UniffiError> {
 		let step_hash = <[u8; 32]>::try_from(step_hash.as_slice())
-			.context("step hash must be 32 bytes")?;
+			.map_err(|_| Error::InvalidInput("step hash must be 32 bytes"))?;
 		Ok(pollster::block_on(self.chain()?.verify(
 			&self.crypto,
 			&data,
@@ -221,25 +221,25 @@ impl TrustedPasskeyChain {
 
 // Kept out of the exported impl, so UniFFI doesn't try to expose it.
 impl TrustedPasskeyChain {
-	fn chain(&self) -> anyhow::Result<MutexGuard<'_, Chain>> {
+	fn chain(&self) -> Result<MutexGuard<'_, Chain>, Error> {
 		self
 			.inner
 			.lock()
-			.map_err(|_| anyhow::anyhow!("chain lock poisoned"))
+			.map_err(|_| Error::Internal("chain lock poisoned".into()))
 	}
 }
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum UniffiError {
 	#[error("{message}")]
-	Failed { message: String },
+	Failed { code: String, message: String },
 }
 
-impl From<anyhow::Error> for UniffiError {
-	fn from(error: anyhow::Error) -> Self {
-		// {:#} keeps the core's error context chain.
+impl From<Error> for UniffiError {
+	fn from(error: Error) -> Self {
 		Self::Failed {
-			message: format!("{error:#}"),
+			code: error.code().into(),
+			message: error.to_string(),
 		}
 	}
 }
@@ -326,7 +326,8 @@ mod tests {
 		.err()
 		.expect("load should fail");
 
-		let UniffiError::Failed { message } = error;
+		let UniffiError::Failed { code, message } = error;
+		assert_eq!(code, "invalid_input");
 		assert!(message.contains("remembered hash must be 32 bytes"));
 	}
 

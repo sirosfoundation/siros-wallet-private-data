@@ -8,7 +8,6 @@ crate-type = ["cdylib", "lib"]
 
 
 [dependencies]
-anyhow = "1"
 siros-wallet-private-data = { path = "../core" }
 siros-wallet-private-data-crypto = { path = "../crypto" }
 thiserror = "2"

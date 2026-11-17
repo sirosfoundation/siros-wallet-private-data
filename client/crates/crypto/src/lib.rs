@@ -1,6 +1,5 @@
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
-use anyhow::{Context, Result, anyhow, bail, ensure};
 use hkdf::Hkdf;
 use p256::ecdsa::signature::{Signer as _, Verifier as _};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
@@ -10,7 +9,9 @@ use p256::{PublicKey, SecretKey};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use sha2::Sha256;
-use siros_wallet_private_data::deps::crypto::{Crypto, KeyPair};
+use siros_wallet_private_data::deps::crypto::{Crypto, CryptoError, KeyPair};
+
+type Result<T> = std::result::Result<T, CryptoError>;
 
 const KEY_LENGTH: usize = 32;
 const NONCE_LENGTH: usize = 12;
@@ -29,7 +30,7 @@ impl Crypto for RustCrypto {
 	}
 
 	async fn sha256(&self, _data: &[u8]) -> Result<Vec<u8>> {
-		bail!("not implemented")
+		Err(CryptoError::NotImplemented)
 	}
 
 	async fn hkdf(
@@ -41,7 +42,7 @@ impl Crypto for RustCrypto {
 		let mut okm = vec![0u8; KEY_LENGTH];
 		Hkdf::<Sha256>::new(Some(salt), ikm)
 			.expand(info, &mut okm)
-			.map_err(|_| anyhow!("hkdf failed"))?;
+			.map_err(|_| failed("hkdf failed"))?;
 		Ok(okm)
 	}
 
@@ -62,7 +63,7 @@ impl Crypto for RustCrypto {
 					aad,
 				},
 			)
-			.map_err(|_| anyhow!("encryption failed"))?;
+			.map_err(|_| failed("encryption failed"))?;
 		Ok([nonce.as_slice(), &ciphertext].concat())
 	}
 
@@ -73,14 +74,16 @@ impl Crypto for RustCrypto {
 		aad: &[u8],
 	) -> Result<Vec<u8>> {
 		let cipher = aes_gcm_key(key)?;
-		ensure!(
-			sealed.len() >= NONCE_LENGTH + TAG_LENGTH,
-			"sealed must be at least {} bytes (nonce and tag), got {}",
-			NONCE_LENGTH + TAG_LENGTH,
-			sealed.len()
-		);
+		if sealed.len() < NONCE_LENGTH + TAG_LENGTH {
+			return Err(failed(format!(
+				"sealed must be at least {} bytes (nonce and tag), got {}",
+				NONCE_LENGTH + TAG_LENGTH,
+				sealed.len()
+			)));
+		}
 		let (nonce, ciphertext) = sealed.split_at(NONCE_LENGTH);
-		let nonce: [u8; NONCE_LENGTH] = nonce.try_into()?;
+		let nonce: [u8; NONCE_LENGTH] =
+			nonce.try_into().map_err(|_| failed("bad nonce"))?;
 		cipher
 			.decrypt(
 				&Nonce::from(nonce),
@@ -90,16 +93,16 @@ impl Crypto for RustCrypto {
 				},
 			)
 			.map_err(|_| {
-				anyhow!("decryption failed: wrong key, wrong aad or tampered data")
+				failed("decryption failed: wrong key, wrong aad or tampered data")
 			})
 	}
 
 	async fn wrap_key(&self, _kek: &[u8], _key: &[u8]) -> Result<Vec<u8>> {
-		bail!("not implemented")
+		Err(CryptoError::NotImplemented)
 	}
 
 	async fn unwrap_key(&self, _kek: &[u8], _wrapped: &[u8]) -> Result<Vec<u8>> {
-		bail!("not implemented")
+		Err(CryptoError::NotImplemented)
 	}
 
 	async fn ecdh_generate(&self) -> Result<KeyPair> {
@@ -122,7 +125,8 @@ impl Crypto for RustCrypto {
 
 	async fn sign(&self, private: &[u8], data: &[u8]) -> Result<Vec<u8>> {
 		let key = SigningKey::from(private_key(private)?);
-		let signature: Signature = key.try_sign(data).context("signing failed")?;
+		let signature: Signature =
+			key.try_sign(data).map_err(|_| failed("signing failed"))?;
 		Ok(signature.to_bytes().to_vec())
 	}
 
@@ -147,7 +151,7 @@ impl Crypto for RustCrypto {
 		_plaintext: &[u8],
 		_aad: &[u8],
 	) -> Result<Vec<u8>> {
-		bail!("not implemented")
+		Err(CryptoError::NotImplemented)
 	}
 
 	async fn local_decrypt(
@@ -155,15 +159,15 @@ impl Crypto for RustCrypto {
 		_sealed: &[u8],
 		_aad: &[u8],
 	) -> Result<Vec<u8>> {
-		bail!("not implemented")
+		Err(CryptoError::NotImplemented)
 	}
 
 	async fn compress(&self, _data: &[u8]) -> Result<Vec<u8>> {
-		bail!("not implemented")
+		Err(CryptoError::NotImplemented)
 	}
 
 	async fn decompress(&self, _data: &[u8], _max: usize) -> Result<Vec<u8>> {
-		bail!("not implemented")
+		Err(CryptoError::NotImplemented)
 	}
 }
 
@@ -172,7 +176,7 @@ fn generate() -> Result<KeyPair> {
 	let secret = SecretKey::random(&mut OsRng);
 	let private = secret
 		.to_pkcs8_der()
-		.map_err(|_| anyhow!("can't encode private key"))?;
+		.map_err(|_| failed("can't encode private key"))?;
 	Ok(KeyPair {
 		private: private.as_bytes().to_vec(),
 		public: secret
@@ -187,30 +191,36 @@ fn generate() -> Result<KeyPair> {
 fn fill_random(bytes: &mut [u8]) -> Result<()> {
 	OsRng
 		.try_fill_bytes(bytes)
-		.context("the OS gave no randomness")
+		.map_err(|_| failed("the OS gave no randomness"))
 }
 
 fn aes_gcm_key(key: &[u8]) -> Result<Aes256Gcm> {
-	ensure!(
-		key.len() == KEY_LENGTH,
-		"key must be {KEY_LENGTH} bytes, got {}",
-		key.len()
-	);
-	Aes256Gcm::new_from_slice(key).map_err(|_| anyhow!("bad AES-256 key"))
+	if key.len() != KEY_LENGTH {
+		return Err(failed(format!(
+			"key must be {KEY_LENGTH} bytes, got {}",
+			key.len()
+		)));
+	}
+	Aes256Gcm::new_from_slice(key).map_err(|_| failed("bad AES-256 key"))
 }
 
 fn private_key(der: &[u8]) -> Result<SecretKey> {
 	SecretKey::from_pkcs8_der(der)
-		.map_err(|_| anyhow!("private key is not a PKCS#8 P-256 key"))
+		.map_err(|_| failed("private key is not a PKCS#8 P-256 key"))
 }
 
 fn public_key(bytes: &[u8]) -> Result<PublicKey> {
-	ensure!(
-		bytes.len() == PUBLIC_KEY_LENGTH && bytes[0] == 0x04,
-		"public key must be an uncompressed P-256 point: {PUBLIC_KEY_LENGTH} bytes starting with 0x04"
-	);
+	if bytes.len() != PUBLIC_KEY_LENGTH || bytes[0] != 0x04 {
+		return Err(failed(format!(
+			"public key must be an uncompressed P-256 point: {PUBLIC_KEY_LENGTH} bytes starting with 0x04"
+		)));
+	}
 	PublicKey::from_sec1_bytes(bytes)
-		.map_err(|_| anyhow!("public key is not a point on P-256"))
+		.map_err(|_| failed("public key is not a point on P-256"))
+}
+
+fn failed(message: impl Into<String>) -> CryptoError {
+	CryptoError::Failed(message.into())
 }
 
 #[cfg(test)]

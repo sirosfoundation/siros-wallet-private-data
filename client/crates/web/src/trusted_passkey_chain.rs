@@ -1,6 +1,6 @@
 use js_sys::Uint8Array;
 use siros_wallet_private_data::trusted_passkey_chain::{
-	Chain, PackedStep, Passkey, Signer, create_chain,
+	Chain, Error, PackedStep, Passkey, Signer, create_chain,
 	create_next_step_adding_passkey, create_next_step_removing_passkey,
 	load_chain, unlock_passkey,
 };
@@ -16,8 +16,8 @@ pub struct TrustedPasskeyChain {
 	signer: Signer,
 }
 
-fn web_crypto() -> Result<WebCrypto, JsError> {
-	WebCrypto::new().map_err(|err| JsError::new(&message(&err)))
+fn web_crypto() -> Result<WebCrypto, JsValue> {
+	WebCrypto::new().map_err(|err| js_error(Error::Internal(message(&err))))
 }
 
 #[wasm_bindgen]
@@ -27,7 +27,7 @@ impl TrustedPasskeyChain {
 		#[wasm_bindgen(js_name = credentialId)] credential_id: Vec<u8>,
 		#[wasm_bindgen(js_name = prfInput)] prf_input: Vec<u8>,
 		#[wasm_bindgen(js_name = prfOutput)] prf_output: Vec<u8>,
-	) -> Result<Self, JsError> {
+	) -> Result<Self, JsValue> {
 		let crypto = web_crypto()?;
 		let (passkey, signer, _) =
 			Passkey::new(&crypto, credential_id, prf_input, &prf_output)
@@ -54,21 +54,22 @@ impl TrustedPasskeyChain {
 		#[wasm_bindgen(js_name = credentialId)] credential_id: Vec<u8>,
 		#[wasm_bindgen(js_name = prfOutput)] prf_output: Vec<u8>,
 		remembered: Option<Vec<u8>>,
-	) -> Result<Self, JsError> {
+	) -> Result<Self, JsValue> {
 		let crypto = web_crypto()?;
 		let byte_steps = byte_arrays(&steps);
 		let packed_steps = byte_steps
 			.iter()
 			.map(|b| PackedStep::from_bytes(b))
-			.collect::<anyhow::Result<Vec<_>>>()
+			.collect::<Result<Vec<_>, _>>()
 			.map_err(js_error)?;
 
 		let remembered: Option<[u8; 32]> = match remembered {
 			None => None,
-			Some(bytes) => Some(
-				<[u8; 32]>::try_from(bytes.as_slice())
-					.map_err(|_| JsError::new("remembered hash must be 32 bytes"))?,
-			),
+			Some(bytes) => {
+				Some(<[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
+					js_error(Error::InvalidInput("remembered hash must be 32 bytes"))
+				})?)
+			}
 		};
 
 		let (current_passkey, current_signer, _current_ecdh_private_key) =
@@ -108,7 +109,7 @@ impl TrustedPasskeyChain {
 	}
 
 	/// Appends a new step to the chain
-	pub async fn append(&mut self, step: Vec<u8>) -> Result<(), JsError> {
+	pub async fn append(&mut self, step: Vec<u8>) -> Result<(), JsValue> {
 		let packed_step = PackedStep::from_bytes(&step).map_err(js_error)?;
 		self
 			.inner
@@ -119,7 +120,7 @@ impl TrustedPasskeyChain {
 
 	/// Returns the trusted passkeys in the last step
 	#[wasm_bindgen(js_name = trustedPasskeys)]
-	pub fn trusted_passkeys(&self) -> Result<Vec<TrustedPasskey>, JsError> {
+	pub fn trusted_passkeys(&self) -> Result<Vec<TrustedPasskey>, JsValue> {
 		let trusted_passkeys = self
 			.inner
 			.trusted_passkeys()
@@ -135,7 +136,7 @@ impl TrustedPasskeyChain {
 	}
 	/// Returns the hash of the last step
 	#[wasm_bindgen(js_name = headHash)]
-	pub fn head_hash(&self) -> Result<Uint8Array, JsError> {
+	pub fn head_hash(&self) -> Result<Uint8Array, JsValue> {
 		let head_hash =
 			Uint8Array::from(self.inner.head_hash().map_err(js_error)?.as_slice());
 
@@ -144,20 +145,20 @@ impl TrustedPasskeyChain {
 
 	/// Returns all steps in the chain
 	#[wasm_bindgen(js_name = steps)]
-	pub fn steps(&self) -> Result<Vec<Uint8Array>, JsError> {
+	pub fn steps(&self) -> Result<Vec<Uint8Array>, JsValue> {
 		let steps = self
 			.inner
 			.packed_steps()
 			.iter()
 			.map(|s| s.to_bytes().map(|bytes| Uint8Array::from(bytes.as_slice())))
-			.collect::<anyhow::Result<Vec<_>>>()
+			.collect::<Result<Vec<_>, _>>()
 			.map_err(js_error)?;
 
 		Ok(steps)
 	}
 
 	/// Signs data with this device's passkey under the last step
-	pub async fn sign(&self, data: Vec<u8>) -> Result<DataSignature, JsError> {
+	pub async fn sign(&self, data: Vec<u8>) -> Result<DataSignature, JsValue> {
 		let signed = self
 			.inner
 			.sign(&self.crypto, &self.signer, &data)
@@ -178,9 +179,11 @@ impl TrustedPasskeyChain {
 		signature: Vec<u8>,
 		#[wasm_bindgen(js_name = credentialId)] credential_id: Vec<u8>,
 		#[wasm_bindgen(js_name = stepHash)] step_hash: Vec<u8>,
-	) -> Result<bool, JsError> {
-		let step_hash = <[u8; 32]>::try_from(step_hash.as_slice())
-			.map_err(|_| JsError::new("step hash must be 32 bytes"))?;
+	) -> Result<bool, JsValue> {
+		let step_hash =
+			<[u8; 32]>::try_from(step_hash.as_slice()).map_err(|_| {
+				js_error(Error::InvalidInput("step hash must be 32 bytes"))
+			})?;
 		self
 			.inner
 			.verify(&self.crypto, &data, &signature, &credential_id, &step_hash)
@@ -196,7 +199,7 @@ impl TrustedPasskeyChain {
 		#[wasm_bindgen(js_name = credentialId)] credential_id: Vec<u8>,
 		#[wasm_bindgen(js_name = prfInput)] prf_input: Vec<u8>,
 		#[wasm_bindgen(js_name = prfOutput)] prf_output: Vec<u8>,
-	) -> Result<Uint8Array, JsError> {
+	) -> Result<Uint8Array, JsValue> {
 		let (passkey, signer, _) =
 			Passkey::new(&self.crypto, credential_id, prf_input, &prf_output)
 				.await
@@ -223,7 +226,7 @@ impl TrustedPasskeyChain {
 	pub async fn create_next_step_removing_passkey(
 		&self,
 		#[wasm_bindgen(js_name = credentialId)] credential_id: Vec<u8>,
-	) -> Result<Uint8Array, JsError> {
+	) -> Result<Uint8Array, JsValue> {
 		let step = create_next_step_removing_passkey(
 			&self.crypto,
 			&self.inner,

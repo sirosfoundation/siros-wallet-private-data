@@ -1,9 +1,12 @@
 mod chain;
 mod passkey;
+mod resources;
 mod step;
 
 #[cfg(test)]
 mod tests;
+
+pub use resources::Error;
 
 pub use chain::{
 	Chain, DataSignature, create_chain, create_next_step_adding_passkey,

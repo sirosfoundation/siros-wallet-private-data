@@ -1,7 +1,7 @@
-use anyhow::Result;
 use js_sys::Promise;
 use js_sys::Uint8Array;
 use siros_wallet_private_data::deps::crypto::Crypto;
+use siros_wallet_private_data::deps::crypto::CryptoError;
 use siros_wallet_private_data::deps::crypto::KeyPair;
 use wasm_bindgen::prelude::*;
 
@@ -9,12 +9,14 @@ use crate::utils::bytes;
 use crate::utils::key_pair;
 use crate::utils::resolve;
 
+type Result<T> = std::result::Result<T, CryptoError>;
+
 #[wasm_bindgen(module = "/js/web-crypto.js")]
 extern "C" {
 	pub type WebCrypto;
 
 	#[wasm_bindgen(constructor, catch)]
-	pub(crate) fn new() -> Result<WebCrypto, JsValue>;
+	pub(crate) fn new() -> std::result::Result<WebCrypto, JsValue>;
 
 	#[wasm_bindgen(method, js_name = random)]
 	fn js_random(this: &WebCrypto, length: f64) -> Promise;

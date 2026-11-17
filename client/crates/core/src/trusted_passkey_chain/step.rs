@@ -1,11 +1,13 @@
 use std::collections::HashSet;
 
-use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::passkey::{Passkey, Signer};
-use crate::deps::crypto::Crypto;
+use crate::{
+	deps::crypto::Crypto,
+	trusted_passkey_chain::resources::{Error, Result},
+};
 
 /// Construct a chain step
 pub(super) async fn build_step<C: Crypto>(
@@ -14,7 +16,8 @@ pub(super) async fn build_step<C: Crypto>(
 	signers: &[Signer],
 ) -> Result<PackedStep> {
 	let mut body_bytes = Vec::new();
-	ciborium::ser::into_writer(body, &mut body_bytes)?;
+	ciborium::ser::into_writer(body, &mut body_bytes)
+		.map_err(|e| Error::Internal(e.to_string()))?;
 
 	let mut signatures = Vec::new();
 	for signer in signers {
@@ -41,7 +44,8 @@ pub struct ParsedStep {
 impl ParsedStep {
 	/// Parse a packed step into a parsed step
 	pub fn parse(packed: PackedStep) -> Result<ParsedStep> {
-		let body = ciborium::from_reader(packed.body.as_slice())?;
+		let body = ciborium::from_reader(packed.body.as_slice())
+			.map_err(|e| Error::Internal(e.to_string()))?;
 		let hash = Sha256::digest(&packed.body);
 
 		Ok(ParsedStep {
@@ -67,14 +71,16 @@ pub struct PackedStep {
 impl PackedStep {
 	/// Deserialize from bytes
 	pub fn from_bytes(bytes: &[u8]) -> Result<PackedStep> {
-		let result = ciborium::from_reader(bytes)?;
+		let result = ciborium::from_reader(bytes)
+			.map_err(|e| Error::Internal(e.to_string()))?;
 		Ok(result)
 	}
 
 	/// Serialize to bytes
 	pub fn to_bytes(&self) -> Result<Vec<u8>> {
 		let mut bytes = Vec::new();
-		ciborium::into_writer(self, &mut bytes)?;
+		ciborium::into_writer(self, &mut bytes)
+			.map_err(|e| Error::Internal(e.to_string()))?;
 
 		Ok(bytes)
 	}

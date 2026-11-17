@@ -1769,7 +1769,8 @@ async fn loaded_with_forged_steps(
 	let stranger = member(crypto, 9).await;
 	for _ in 0..forged {
 		let prev = Some(hash(steps.last().unwrap()));
-		steps.push(raw_step(crypto, prev, &[&a, &c, &stranger], &[&stranger]).await);
+		steps
+			.push(raw_step(crypto, prev, &[&a, &c, &stranger], &[&stranger]).await);
 	}
 	let chain = load_chain(crypto, steps, &c.id(), &c.keys.public, None)
 		.await

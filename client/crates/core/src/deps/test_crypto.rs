@@ -1,7 +1,6 @@
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use aes_kw::KekAes256;
-use anyhow::{Context, Result, anyhow, bail};
 use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
@@ -16,7 +15,9 @@ use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 
-use super::crypto::{Crypto, KeyPair};
+use super::crypto::{Crypto, CryptoError, KeyPair};
+
+type Result<T> = std::result::Result<T, CryptoError>;
 
 const NONCE_LEN: usize = 12;
 const CEK_LEN: usize = 32;
@@ -55,7 +56,7 @@ impl Crypto for TestCrypto {
 		let mut okm = vec![0u8; 32];
 		Hkdf::<Sha256>::new(Some(salt), ikm)
 			.expand(info, &mut okm)
-			.map_err(|_| anyhow!("hkdf failed"))?;
+			.map_err(|_| failed("hkdf failed"))?;
 		Ok(okm)
 	}
 
@@ -81,18 +82,18 @@ impl Crypto for TestCrypto {
 		let mut out = [0u8; WRAPPED_LEN];
 		kek_from(kek)?
 			.wrap(key, &mut out)
-			.map_err(|_| anyhow!("key wrapping failed"))?;
+			.map_err(|_| failed("key wrapping failed"))?;
 		Ok(out.to_vec())
 	}
 
 	async fn unwrap_key(&self, kek: &[u8], wrapped: &[u8]) -> Result<Vec<u8>> {
 		if wrapped.len() != WRAPPED_LEN {
-			bail!("wrapped key must be {WRAPPED_LEN} bytes");
+			return Err(failed(format!("wrapped key must be {WRAPPED_LEN} bytes")));
 		}
 		let mut out = [0u8; CEK_LEN];
 		kek_from(kek)?
 			.unwrap(wrapped, &mut out)
-			.map_err(|_| anyhow!("key unwrapping failed"))?;
+			.map_err(|_| failed("key unwrapping failed"))?;
 		Ok(out.to_vec())
 	}
 
@@ -101,10 +102,10 @@ impl Crypto for TestCrypto {
 	}
 
 	async fn ecdh(&self, private: &[u8], public: &[u8]) -> Result<Vec<u8>> {
-		let secret =
-			SecretKey::from_pkcs8_der(private).context("bad private key")?;
-		let public =
-			PublicKey::from_sec1_bytes(public).context("bad public key")?;
+		let secret = SecretKey::from_pkcs8_der(private)
+			.map_err(|_| failed("bad private key"))?;
+		let public = PublicKey::from_sec1_bytes(public)
+			.map_err(|_| failed("bad public key"))?;
 		let shared = p256::ecdh::diffie_hellman(
 			secret.to_nonzero_scalar(),
 			public.as_affine(),
@@ -117,7 +118,8 @@ impl Crypto for TestCrypto {
 	}
 
 	async fn sign(&self, private: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-		let key = SigningKey::from_pkcs8_der(private).context("bad private key")?;
+		let key = SigningKey::from_pkcs8_der(private)
+			.map_err(|_| failed("bad private key"))?;
 		let signature: Signature = key.sign(data);
 		Ok(signature.to_bytes().to_vec())
 	}
@@ -151,20 +153,25 @@ impl Crypto for TestCrypto {
 
 	async fn compress(&self, data: &[u8]) -> Result<Vec<u8>> {
 		let mut deflate = DeflateEncoder::new(Vec::new(), Compression::default());
-		deflate.write_all(data)?;
-		Ok(deflate.finish()?)
+		deflate.write_all(data).map_err(|e| failed(e.to_string()))?;
+		deflate.finish().map_err(|e| failed(e.to_string()))
 	}
 
 	async fn decompress(&self, data: &[u8], max: usize) -> Result<Vec<u8>> {
 		let mut out = Vec::new();
 		DeflateDecoder::new(data)
 			.take(max as u64 + 1)
-			.read_to_end(&mut out)?;
+			.read_to_end(&mut out)
+			.map_err(|e| failed(e.to_string()))?;
 		if out.len() > max {
-			bail!("decompressed data too large");
+			return Err(failed("decompressed data too large"));
 		}
 		Ok(out)
 	}
+}
+
+fn failed(message: impl Into<String>) -> CryptoError {
+	CryptoError::Failed(message.into())
 }
 
 /// A P-256 key pair; the same keys work for ECDH and ECDSA.
@@ -172,7 +179,7 @@ fn generate() -> Result<KeyPair> {
 	let secret = SecretKey::random(&mut OsRng);
 	let private = secret
 		.to_pkcs8_der()
-		.map_err(|_| anyhow!("can't encode private key"))?;
+		.map_err(|_| failed("can't encode private key"))?;
 	Ok(KeyPair {
 		private: private.as_bytes().to_vec(),
 		public: secret
@@ -186,7 +193,7 @@ fn generate() -> Result<KeyPair> {
 fn kek_from(kek: &[u8]) -> Result<KekAes256> {
 	let kek: [u8; 32] = kek
 		.try_into()
-		.context("key-encryption key must be 32 bytes")?;
+		.map_err(|_| failed("key-encryption key must be 32 bytes"))?;
 	Ok(KekAes256::from(kek))
 }
 
@@ -196,7 +203,7 @@ fn aes_gcm_encrypt(
 	aad: &[u8],
 ) -> Result<Vec<u8>> {
 	let cipher = Aes256Gcm::new_from_slice(key)
-		.map_err(|_| anyhow!("key must be 32 bytes"))?;
+		.map_err(|_| failed("key must be 32 bytes"))?;
 	let mut nonce = [0u8; NONCE_LEN];
 	OsRng.fill_bytes(&mut nonce);
 	let ciphertext = cipher
@@ -207,15 +214,15 @@ fn aes_gcm_encrypt(
 				aad,
 			},
 		)
-		.map_err(|_| anyhow!("encryption failed"))?;
+		.map_err(|_| failed("encryption failed"))?;
 	Ok([nonce.as_slice(), &ciphertext].concat())
 }
 
 fn aes_gcm_decrypt(key: &[u8], sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
 	let cipher = Aes256Gcm::new_from_slice(key)
-		.map_err(|_| anyhow!("key must be 32 bytes"))?;
+		.map_err(|_| failed("key must be 32 bytes"))?;
 	if sealed.len() < NONCE_LEN {
-		bail!("ciphertext too short");
+		return Err(failed("ciphertext too short"));
 	}
 	let (nonce, ciphertext) = sealed.split_at(NONCE_LEN);
 	cipher
@@ -226,5 +233,5 @@ fn aes_gcm_decrypt(key: &[u8], sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
 				aad,
 			},
 		)
-		.map_err(|_| anyhow!("decryption failed"))
+		.map_err(|_| failed("decryption failed"))
 }

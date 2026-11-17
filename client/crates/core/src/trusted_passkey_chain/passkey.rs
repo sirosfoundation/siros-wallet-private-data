@@ -1,7 +1,9 @@
-use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::deps::crypto::Crypto;
+use crate::{
+	deps::crypto::Crypto,
+	trusted_passkey_chain::resources::{Error, Result},
+};
 
 pub(super) const SIGN_DATA_LABEL: &[u8] = b"wallet-data-v1";
 
@@ -99,7 +101,7 @@ impl Passkey {
 			.verify(&self.signing_public_key, &input, &signature)
 			.await?;
 		if !sign_result {
-			bail!("signing mismatch");
+			return Err(Error::Internal("signing mismatch".into()));
 		}
 
 		// decrypt ECDH key
@@ -117,7 +119,7 @@ impl Passkey {
 			.ecdh(&throwaway_keypair.private, &self.ecdh_public_key)
 			.await?;
 		if a != b {
-			bail!("ECDH mismatch");
+			return Err(Error::Internal("ECDH mismatch".into()));
 		}
 
 		Ok((
@@ -160,7 +162,7 @@ impl Signer {
 		data: &[u8],
 	) -> Result<Vec<u8>> {
 		let data = [SIGN_DATA_LABEL, data].concat();
-		crypto.sign(&self.key, &data).await
+		Ok(crypto.sign(&self.key, &data).await?)
 	}
 }
 
