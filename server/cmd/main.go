@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"log/slog"
@@ -18,10 +19,12 @@ import (
 
 const maxStepSize = 64 << 10
 
+var logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
 func main() {
 	chain := privatedata.NewTrustedPasskeyChain(
 		&memoryStorage{steps: map[string][][]byte{}},
-		slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		logger,
 	)
 
 	mux := http.NewServeMux()
@@ -37,32 +40,45 @@ func main() {
 		case "GET":
 			steps, err := chain.Steps(r.Context(), account)
 			if err != nil {
-				http.Error(w, err.Error(), privatedata.MapErrorToStatus(err))
+				fail(w, r, err)
 				return
 			}
 
 			writeRes(w, r, steps)
 		case "PUT":
 			step, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxStepSize))
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				fail(w, r, privatedata.ErrStepTooLarge)
+				return
+			}
 			if err != nil {
-				http.Error(w, "step too large", http.StatusRequestEntityTooLarge)
+				fail(w, r, err)
 				return
 			}
 
 			err = chain.Append(r.Context(), account, step)
 			if err != nil {
-				http.Error(w, err.Error(), privatedata.MapErrorToStatus(err))
+				fail(w, r, err)
 				return
 			}
 
 			w.WriteHeader(http.StatusNoContent)
 		default:
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			fail(w, r, privatedata.ErrMethodNotAllowed)
 		}
 	})
 
 	log.Println("listening on http://localhost:1337")
 	log.Fatal(http.ListenAndServe("localhost:1337", cors(mux)))
+}
+
+// Server errors are logged here, since the client only gets "internal_error".
+func fail(w http.ResponseWriter, r *http.Request, err error) {
+	if status, _ := privatedata.MapError(err); status >= 500 {
+		logger.Error("request failed", "err", err)
+	}
+	privatedata.WriteError(w, r, err)
 }
 
 func writeRes(w http.ResponseWriter, r *http.Request, value any) {
@@ -91,7 +107,7 @@ func accountFrom(w http.ResponseWriter, r *http.Request) (string, bool) {
 	accountHeader := r.Header.Get("X-Account")
 	accountParam := r.URL.Query().Get("account")
 	if accountHeader == "" && accountParam == "" {
-		http.Error(w, "missing account header or param", http.StatusUnauthorized)
+		fail(w, r, privatedata.ErrUnauthorized)
 		return "", false
 	}
 

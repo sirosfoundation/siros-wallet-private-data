@@ -6,11 +6,13 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math/big"
 	"net/http"
+	"strings"
 
 	cbor "github.com/fxamacker/cbor/v2"
 )
@@ -29,6 +31,9 @@ var (
 	ErrStepMissingPrev     = errors.New("step missing prev")
 	ErrStepNotSignedByPrev = errors.New("step not signed by a passkey from the previous step")
 	ErrStepBadSignature    = errors.New("step has an invalid signature")
+	ErrStepAlreadyAppended = errors.New("step is already in the chain")
+	ErrUnauthorized        = errors.New("unauthorized")
+	ErrMethodNotAllowed    = errors.New("method not allowed")
 )
 
 // Server errors
@@ -120,6 +125,14 @@ func (c *TrustedPasskeyChain) Append(
 	n := len(prevSteps)
 
 	c.logger.Debug("prev steps count", "n", n)
+
+	// A retry of a step that was already saved.
+	for _, stored := range prevSteps {
+		if bytes.Equal(stored, step) {
+			c.logger.Debug("step already appended")
+			return ErrStepAlreadyAppended
+		}
+	}
 
 	if n == 0 {
 		// If first step, prev must be nil
@@ -233,26 +246,51 @@ type Signature struct {
 	Sig          []byte `cbor:"sig" json:"sig"`
 }
 
-// Turn error into HTTP status
-func MapErrorToStatus(err error) int {
-	switch {
-	case errors.Is(err, ErrStepNotNext), errors.Is(err, ErrPrevMismatch):
-		return http.StatusConflict
-	case
-		errors.Is(err, ErrStepTooLarge),
-		errors.Is(err, ErrStepUnmarshal),
-		errors.Is(err, ErrStepBodyUnmarshal),
-		errors.Is(err, ErrStepNotEnoughSigs),
-		errors.Is(err, ErrStepIsFirstWithPrev),
-		errors.Is(err, ErrStepMissingPrev),
-		errors.Is(err, ErrStepNotSignedByPrev),
-		errors.Is(err, ErrStepBadSignature):
-		return http.StatusBadRequest
-	case
-		errors.Is(err, ErrStoredStepCorrupt),
-		errors.Is(err, ErrCouldntGetSteps):
-		return http.StatusInternalServerError
-	default:
-		return http.StatusInternalServerError
+// What a client gets back for each error: a status and a fixed code to match on.
+// Anything not listed is a 500 "internal_error", without details.
+var errorResponses = []struct {
+	err    error
+	status int
+	code   string
+}{
+	{ErrStepNotNext, http.StatusConflict, "step_not_next"},
+	{ErrPrevMismatch, http.StatusConflict, "prev_mismatch"},
+	{ErrStepAlreadyAppended, http.StatusConflict, "step_already_appended"},
+	{ErrStepTooLarge, http.StatusRequestEntityTooLarge, "step_too_large"},
+	{ErrStepUnmarshal, http.StatusBadRequest, "step_unreadable"},
+	{ErrStepBodyUnmarshal, http.StatusBadRequest, "step_body_unreadable"},
+	{ErrStepNotEnoughSigs, http.StatusBadRequest, "step_unsigned"},
+	{ErrStepIsFirstWithPrev, http.StatusBadRequest, "first_step_has_prev"},
+	{ErrStepMissingPrev, http.StatusBadRequest, "step_missing_prev"},
+	{ErrStepNotSignedByPrev, http.StatusBadRequest, "step_not_signed_by_prev"},
+	{ErrStepBadSignature, http.StatusBadRequest, "step_bad_signature"},
+	{ErrUnauthorized, http.StatusUnauthorized, "unauthorized"},
+	{ErrMethodNotAllowed, http.StatusMethodNotAllowed, "method_not_allowed"},
+}
+
+func MapError(err error) (status int, code string) {
+	for _, r := range errorResponses {
+		if errors.Is(err, r.err) {
+			return r.status, r.code
+		}
 	}
+	return http.StatusInternalServerError, "internal_error"
+}
+
+// WriteError answers with {"error": "<code>"}, in CBOR if the request accepts
+// it, otherwise JSON.
+func WriteError(w http.ResponseWriter, r *http.Request, err error) {
+	status, code := MapError(err)
+	body := map[string]string{"error": code}
+
+	var data []byte
+	if strings.Contains(r.Header.Get("Accept"), "application/cbor") {
+		w.Header().Set("Content-Type", "application/cbor")
+		data, _ = cbor.Marshal(body)
+	} else {
+		w.Header().Set("Content-Type", "application/json")
+		data, _ = json.Marshal(body)
+	}
+	w.WriteHeader(status)
+	w.Write(data)
 }

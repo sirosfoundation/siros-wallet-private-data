@@ -7,10 +7,12 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 
@@ -177,10 +179,16 @@ func TestAppendRejectsInvalidSteps(t *testing.T) {
 			want:     ErrPrevMismatch,
 		},
 		{
-			name:     "retry of a step that was already saved",
+			name:     "retry of the last step",
 			existing: [][]byte{first, second},
 			step:     second,
-			want:     ErrPrevMismatch,
+			want:     ErrStepAlreadyAppended,
+		},
+		{
+			name:     "retry of an earlier step",
+			existing: [][]byte{first, second},
+			step:     first,
+			want:     ErrStepAlreadyAppended,
 		},
 	}
 
@@ -228,7 +236,7 @@ func TestAppendReportsStorageReadFailure(t *testing.T) {
 	if storage.appendCalls != 0 {
 		t.Fatalf("storage.Append called %d times, want 0", storage.appendCalls)
 	}
-	if status := MapErrorToStatus(err); status != http.StatusInternalServerError {
+	if status := statusOf(err); status != http.StatusInternalServerError {
 		t.Fatalf("got status %d, want 500", status)
 	}
 }
@@ -244,7 +252,7 @@ func TestAppendReportsStorageWriteFailure(t *testing.T) {
 	if !errors.Is(err, storageErr) {
 		t.Fatalf("got %v, want %v", err, storageErr)
 	}
-	if status := MapErrorToStatus(err); status != http.StatusInternalServerError {
+	if status := statusOf(err); status != http.StatusInternalServerError {
 		t.Fatalf("got status %d, want 500", status)
 	}
 }
@@ -257,7 +265,7 @@ func TestAppendReportsCorruptStoredStep(t *testing.T) {
 	if !errors.Is(err, ErrStoredStepCorrupt) {
 		t.Fatalf("got %v, want %v", err, ErrStoredStepCorrupt)
 	}
-	if status := MapErrorToStatus(err); status != http.StatusInternalServerError {
+	if status := statusOf(err); status != http.StatusInternalServerError {
 		t.Fatalf("got status %d, want 500", status)
 	}
 	assertStored(t, storage, account, corrupt)
@@ -296,7 +304,7 @@ func TestAppendLetsOnlyOneConcurrentWriterWin(t *testing.T) {
 			winner = i
 			continue
 		}
-		if status := MapErrorToStatus(err); status != http.StatusConflict {
+		if status := statusOf(err); status != http.StatusConflict {
 			t.Errorf("writer %d: got status %d (%v), want 409", i, status, err)
 		}
 	}
@@ -330,7 +338,7 @@ func TestAppendNeverForksUnderContention(t *testing.T) {
 					return
 				}
 				err = chain.Append(t.Context(), account, step)
-				if err != nil && MapErrorToStatus(err) != http.StatusConflict {
+				if err != nil && statusOf(err) != http.StatusConflict {
 					t.Errorf("writer %d: Append: %v", w, err)
 					return
 				}
@@ -509,34 +517,92 @@ func TestAppendChecksSignaturesAgainstPreviousStep(t *testing.T) {
 	}
 }
 
-func TestMapErrorToStatus(t *testing.T) {
+func TestMapError(t *testing.T) {
 	cases := []struct {
-		err  error
-		want int
+		err        error
+		wantStatus int
+		wantCode   string
 	}{
-		{ErrStepNotNext, http.StatusConflict},
-		{ErrPrevMismatch, http.StatusConflict},
-		{ErrStepTooLarge, http.StatusBadRequest},
-		{ErrStepUnmarshal, http.StatusBadRequest},
-		{ErrStepBodyUnmarshal, http.StatusBadRequest},
-		{ErrStepNotEnoughSigs, http.StatusBadRequest},
-		{ErrStepIsFirstWithPrev, http.StatusBadRequest},
-		{ErrStepMissingPrev, http.StatusBadRequest},
-		{ErrStepNotSignedByPrev, http.StatusBadRequest},
-		{ErrStepBadSignature, http.StatusBadRequest},
-		{ErrStoredStepCorrupt, http.StatusInternalServerError},
-		{ErrCouldntGetSteps, http.StatusInternalServerError},
-		{errors.New("something unexpected"), http.StatusInternalServerError},
-		{fmt.Errorf("wrapped: %w", ErrPrevMismatch), http.StatusConflict},
-		{fmt.Errorf("wrapped: %w", ErrStepUnmarshal), http.StatusBadRequest},
+		{ErrStepNotNext, http.StatusConflict, "step_not_next"},
+		{ErrPrevMismatch, http.StatusConflict, "prev_mismatch"},
+		{ErrStepAlreadyAppended, http.StatusConflict, "step_already_appended"},
+		{ErrStepTooLarge, http.StatusRequestEntityTooLarge, "step_too_large"},
+		{ErrStepUnmarshal, http.StatusBadRequest, "step_unreadable"},
+		{ErrStepBodyUnmarshal, http.StatusBadRequest, "step_body_unreadable"},
+		{ErrStepNotEnoughSigs, http.StatusBadRequest, "step_unsigned"},
+		{ErrStepIsFirstWithPrev, http.StatusBadRequest, "first_step_has_prev"},
+		{ErrStepMissingPrev, http.StatusBadRequest, "step_missing_prev"},
+		{ErrStepNotSignedByPrev, http.StatusBadRequest, "step_not_signed_by_prev"},
+		{ErrStepBadSignature, http.StatusBadRequest, "step_bad_signature"},
+		{ErrUnauthorized, http.StatusUnauthorized, "unauthorized"},
+		{ErrMethodNotAllowed, http.StatusMethodNotAllowed, "method_not_allowed"},
+		{ErrStoredStepCorrupt, http.StatusInternalServerError, "internal_error"},
+		{ErrCouldntGetSteps, http.StatusInternalServerError, "internal_error"},
+		{errors.New("something unexpected"), http.StatusInternalServerError, "internal_error"},
+		{fmt.Errorf("wrapped: %w", ErrPrevMismatch), http.StatusConflict, "prev_mismatch"},
+		{fmt.Errorf("wrapped: %w", ErrStepUnmarshal), http.StatusBadRequest, "step_unreadable"},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.err.Error(), func(t *testing.T) {
-			if got := MapErrorToStatus(tc.err); got != tc.want {
-				t.Fatalf("got %d, want %d", got, tc.want)
+			status, code := MapError(tc.err)
+			if status != tc.wantStatus || code != tc.wantCode {
+				t.Fatalf("got %d %q, want %d %q", status, code, tc.wantStatus, tc.wantCode)
 			}
 		})
+	}
+}
+
+func TestWriteErrorAnswersInJSONByDefault(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	WriteError(recorder, request(""), ErrStepAlreadyAppended)
+
+	if recorder.Code != http.StatusConflict {
+		t.Fatalf("got status %d, want 409", recorder.Code)
+	}
+	if got := recorder.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("got Content-Type %q, want application/json", got)
+	}
+	var body map[string]string
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatalf("body is not JSON: %v", err)
+	}
+	if len(body) != 1 || body["error"] != "step_already_appended" {
+		t.Fatalf("got body %v, want only error: step_already_appended", body)
+	}
+}
+
+func TestWriteErrorAnswersInCBORWhenAsked(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	WriteError(recorder, request("application/cbor"), ErrStepAlreadyAppended)
+
+	if recorder.Code != http.StatusConflict {
+		t.Fatalf("got status %d, want 409", recorder.Code)
+	}
+	if got := recorder.Header().Get("Content-Type"); got != "application/cbor" {
+		t.Fatalf("got Content-Type %q, want application/cbor", got)
+	}
+	var body map[string]string
+	if err := cbor.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatalf("body is not CBOR: %v", err)
+	}
+	if len(body) != 1 || body["error"] != "step_already_appended" {
+		t.Fatalf("got body %v, want only error: step_already_appended", body)
+	}
+}
+
+func TestWriteErrorHidesServerErrorDetails(t *testing.T) {
+	for _, accept := range []string{"", "application/cbor"} {
+		recorder := httptest.NewRecorder()
+		err := fmt.Errorf("%w: disk on fire at /var/db", ErrCouldntGetSteps)
+		WriteError(recorder, request(accept), err)
+
+		if recorder.Code != http.StatusInternalServerError {
+			t.Fatalf("%q: got status %d, want 500", accept, recorder.Code)
+		}
+		if bytes.Contains(recorder.Body.Bytes(), []byte("disk")) {
+			t.Fatalf("%q: response leaks the error: %q", accept, recorder.Body.Bytes())
+		}
 	}
 }
 
@@ -564,8 +630,7 @@ func FuzzAppend(f *testing.F) {
 		if len(steps) != 1 {
 			t.Fatalf("rejected step changed the chain: %v", err)
 		}
-		status := MapErrorToStatus(err)
-		if status != http.StatusBadRequest && status != http.StatusConflict {
+		if status := statusOf(err); status >= 500 {
 			t.Fatalf("client input caused status %d: %v", status, err)
 		}
 	})
@@ -784,6 +849,19 @@ func marshal(t testing.TB, v any) []byte {
 		t.Fatalf("marshal: %v", err)
 	}
 	return data
+}
+
+func statusOf(err error) int {
+	status, _ := MapError(err)
+	return status
+}
+
+func request(accept string) *http.Request {
+	r := httptest.NewRequest(http.MethodPut, "/private-data/chain", nil)
+	if accept != "" {
+		r.Header.Set("Accept", accept)
+	}
+	return r
 }
 
 type testPasskey struct {
