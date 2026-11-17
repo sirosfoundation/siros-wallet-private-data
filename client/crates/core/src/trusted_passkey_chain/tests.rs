@@ -109,7 +109,10 @@ mod create_next_step_adding_passkey {
 			let crypto = crypto();
 			let (_, first_keys) = passkey_with_keys(&crypto, 1).await;
 			let (second, second_keys) = passkey_with_keys(&crypto, 2).await;
-			let empty = Chain { steps: vec![] };
+			let empty = Chain {
+				steps: vec![],
+				..Default::default()
+			};
 
 			let result = create_next_step_adding_passkey(
 				&crypto,
@@ -696,6 +699,144 @@ mod load_chain {
 	}
 }
 
+mod chain_rejected_steps {
+	use super::*;
+
+	#[test]
+	fn is_zero_for_a_clean_chain() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (chain, _, _) = loaded_with_forged_steps(&crypto, 0).await;
+
+			assert_eq!(chain.rejected_steps(), 0);
+			assert!(chain.rejected_reason().is_none());
+			assert!(chain.check_writable().is_ok());
+		});
+	}
+
+	#[test]
+	fn counts_every_step_from_the_first_rejected_one() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (chain, _, _) = loaded_with_forged_steps(&crypto, 2).await;
+
+			assert_eq!(chain.rejected_steps(), 2);
+			assert!(chain.rejected_reason().is_some());
+		});
+	}
+
+	#[test]
+	fn keeps_trusting_the_last_good_step() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (chain, a, c) = loaded_with_forged_steps(&crypto, 1).await;
+
+			assert_eq!(trusted_ids(&chain), vec![a.id(), c.id()]);
+		});
+	}
+
+	#[test]
+	fn blocks_writing() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (chain, _, _) = loaded_with_forged_steps(&crypto, 1).await;
+
+			assert!(chain.check_writable().is_err());
+		});
+	}
+
+	#[test]
+	fn a_clean_chain_can_add_a_passkey() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (chain, _, c) = loaded_with_forged_steps(&crypto, 0).await;
+			let d = member(&crypto, 4).await;
+
+			let result = create_next_step_adding_passkey(
+				&crypto,
+				&chain,
+				d.entry(),
+				c.signer(),
+				&d.keys.private,
+			)
+			.await;
+
+			assert!(result.is_ok());
+		});
+	}
+
+	#[test]
+	fn blocks_adding_a_passkey() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (chain, _, c) = loaded_with_forged_steps(&crypto, 1).await;
+			let d = member(&crypto, 4).await;
+
+			let result = create_next_step_adding_passkey(
+				&crypto,
+				&chain,
+				d.entry(),
+				c.signer(),
+				&d.keys.private,
+			)
+			.await;
+
+			assert!(result.is_err());
+		});
+	}
+
+	#[test]
+	fn a_clean_chain_can_remove_a_passkey() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (chain, a, c) = loaded_with_forged_steps(&crypto, 0).await;
+
+			let result =
+				create_next_step_removing_passkey(&crypto, &chain, &a.id(), c.signer())
+					.await;
+
+			assert!(result.is_ok());
+		});
+	}
+
+	#[test]
+	fn blocks_removing_a_passkey() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (chain, a, c) = loaded_with_forged_steps(&crypto, 1).await;
+
+			let result =
+				create_next_step_removing_passkey(&crypto, &chain, &a.id(), c.signer())
+					.await;
+
+			assert!(result.is_err());
+		});
+	}
+
+	#[test]
+	fn a_clean_chain_can_append() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (mut chain, _, c) = loaded_with_forged_steps(&crypto, 0).await;
+			let step = removing_a(&crypto, &chain, &c).await;
+
+			assert!(chain.append(&crypto, step).await.is_ok());
+		});
+	}
+
+	#[test]
+	fn blocks_appending() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (mut chain, _, c) = loaded_with_forged_steps(&crypto, 1).await;
+			let step = removing_a(&crypto, &chain, &c).await;
+
+			assert!(chain.append(&crypto, step).await.is_err());
+			assert_eq!(chain.steps.len(), 4);
+		});
+	}
+}
+
 mod chain_trusted_passkeys {
 	use super::*;
 
@@ -718,7 +859,10 @@ mod chain_trusted_passkeys {
 
 	#[test]
 	fn fails_on_an_empty_chain() {
-		let empty = Chain { steps: vec![] };
+		let empty = Chain {
+			steps: vec![],
+			..Default::default()
+		};
 		assert!(empty.trusted_passkeys().is_err());
 	}
 }
@@ -739,7 +883,10 @@ mod chain_head_hash {
 
 	#[test]
 	fn fails_on_an_empty_chain() {
-		let empty = Chain { steps: vec![] };
+		let empty = Chain {
+			steps: vec![],
+			..Default::default()
+		};
 		assert!(empty.head_hash().is_err());
 	}
 }
@@ -1508,6 +1655,7 @@ fn chain_from(steps: Vec<PackedStep>) -> Chain {
 			.into_iter()
 			.map(|s| ParsedStep::parse(s).unwrap())
 			.collect(),
+		..Default::default()
 	}
 }
 
@@ -1537,6 +1685,32 @@ async fn new_passkey(crypto: &TestCrypto) -> (Passkey, Signer, Vec<u8>) {
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 	haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The proposal's example loaded as C, with `forged` steps from a stranger at the end.
+async fn loaded_with_forged_steps(
+	crypto: &TestCrypto,
+	forged: usize,
+) -> (Chain, Member, Member) {
+	let (mut steps, a, _, c) = proposal_example(crypto).await;
+	let stranger = member(crypto, 9).await;
+	for _ in 0..forged {
+		let prev = Some(hash(steps.last().unwrap()));
+		steps.push(raw_step(crypto, prev, &[&a, &c, &stranger], &[&stranger]).await);
+	}
+	let chain = load_chain(crypto, steps, &c.id(), &c.keys.public, None)
+		.await
+		.unwrap();
+	(chain, a, c)
+}
+
+/// A valid next step on `chain`'s last good step: C removes A.
+async fn removing_a(
+	crypto: &TestCrypto,
+	chain: &Chain,
+	c: &Member,
+) -> PackedStep {
+	raw_step(crypto, Some(chain.head_hash().unwrap()), &[c], &[c]).await
 }
 
 /// Like `member(id)`, but made with `Passkey::new`, so it unlocks with `PRF_OUTPUT`.

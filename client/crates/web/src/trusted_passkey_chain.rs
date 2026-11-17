@@ -103,6 +103,18 @@ impl TrustedPasskeyChain {
 		Ok(created)
 	}
 
+	/// Returns the number of rejected chain steps (if any)
+	#[wasm_bindgen(js_name = rejectedSteps)]
+	pub fn rejected_steps(&self) -> usize {
+		self.inner.rejected_steps()
+	}
+
+	/// Returns the reason for chain rejection (if any)
+	#[wasm_bindgen(js_name = rejectedReason)]
+	pub fn rejected_reason(&self) -> Option<String> {
+		self.inner.rejected_reason()
+	}
+
 	/// Appends a new step to the chain
 	pub async fn append(&mut self, step: Vec<u8>) -> Result<(), JsError> {
 		let packed_step = PackedStep::from_bytes(&step).map_err(js_error)?;
@@ -154,6 +166,8 @@ impl TrustedPasskeyChain {
 
 	/// Signs data with this device's passkey
 	pub async fn sign(&self, data: Vec<u8>) -> Result<Vec<u8>, JsError> {
+		self.inner.check_writable().map_err(js_error)?;
+
 		self
 			.signer
 			.sign(&self.crypto, &data)

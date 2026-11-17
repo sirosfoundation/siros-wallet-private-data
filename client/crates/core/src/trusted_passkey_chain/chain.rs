@@ -1,14 +1,17 @@
 use std::collections::HashSet;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Error, Result, bail};
 
 use super::passkey::{Passkey, Signer};
 use super::step::{PackedStep, ParsedStep, StepBody, build_step};
 use crate::deps::crypto::Crypto;
 use crate::trusted_passkey_chain::passkey::SIGN_DATA_LABEL;
 
+#[derive(Default)]
 pub struct Chain {
 	pub(super) steps: Vec<ParsedStep>,
+	pub(super) rejected: usize,
+	pub(super) rejected_err: Option<Error>,
 }
 
 impl Chain {
@@ -23,7 +26,10 @@ impl Chain {
 			check_link(&parsed[i - 1], &parsed[i])?;
 		}
 
-		Ok(Self { steps: parsed })
+		Ok(Self {
+			steps: parsed,
+			..Default::default()
+		})
 	}
 
 	/// Checks `step` against the last step and adds it. On error the chain is unchanged.
@@ -36,17 +42,11 @@ impl Chain {
 			bail!("no last step")
 		};
 
+		self.check_writable()?;
+
 		let parsed = ParsedStep::parse(step)?;
 
-		check_passkey_list(&parsed)?;
-		check_link(last_step, &parsed)?;
-
-		let new_passkey = new_passkey(last_step, &parsed)?;
-		if let Some(new_passkey) = &new_passkey {
-			check_new_passkey_signed(crypto, &parsed, new_passkey).await?;
-		}
-
-		check_signed_by_last_step(crypto, last_step, &parsed, &new_passkey).await?;
+		check_new_step(crypto, last_step, &parsed).await?;
 
 		self.steps.push(parsed);
 
@@ -101,6 +101,28 @@ impl Chain {
 			.verify(&passkey.signing_public_key, &data, signature)
 			.await
 	}
+
+	pub fn check_writable(&self) -> Result<()> {
+		if let Some(err) = &self.rejected_err {
+			bail!(
+				"{} steps after the last good one were rejected: {err:#}",
+				self.rejected
+			);
+		}
+		Ok(())
+	}
+
+	pub fn rejected_steps(&self) -> usize {
+		self.rejected
+	}
+
+	pub fn rejected_reason(&self) -> Option<String> {
+		if let Some(r) = &self.rejected_err {
+			Some(r.to_string())
+		} else {
+			None
+		}
+	}
 }
 
 /// Create a new chain with the first passkey
@@ -123,6 +145,7 @@ pub async fn create_chain<C: Crypto>(
 
 	let chain = Chain {
 		steps: vec![parsed_step],
+		..Default::default()
 	};
 
 	Ok((chain, step))
@@ -180,10 +203,11 @@ pub async fn load_chain<C: Crypto>(
 	append_join_step(crypto, &mut chain, &current_step).await?;
 
 	// 3. call chain.append() for each later step.
-	for step in future_steps {
-		let result = chain.append(crypto, step).await;
-		if result.is_err() {
-			//	  3.1. stop at first error
+	for (i, step) in future_steps.iter().enumerate() {
+		let result = chain.append(crypto, step.clone()).await;
+		if let Err(error) = result {
+			chain.rejected = future_steps.len() - i;
+			chain.rejected_err = Some(error);
 			break;
 		}
 	}
@@ -217,6 +241,8 @@ pub async fn create_next_step_adding_passkey<C: Crypto>(
 	existing_signer: Signer,
 	new_signing_key: &[u8],
 ) -> Result<PackedStep> {
+	chain.check_writable()?;
+
 	let last_step = chain.steps.last().context("chain has no steps")?;
 
 	let last_hash = last_step.hash;
@@ -235,6 +261,9 @@ pub async fn create_next_step_adding_passkey<C: Crypto>(
 	let step =
 		build_step(crypto, &step_body, &[existing_signer, new_signer]).await?;
 
+	// validate new step
+	check_new_step(crypto, last_step, &ParsedStep::parse(step.clone())?).await?;
+
 	Ok(step)
 }
 
@@ -245,6 +274,8 @@ pub async fn create_next_step_removing_passkey<C: Crypto>(
 	id: &[u8],
 	signer: Signer,
 ) -> Result<PackedStep> {
+	chain.check_writable()?;
+
 	let last_step = chain.steps.last().context("chain has no steps")?;
 
 	let last_hash = last_step.hash;
@@ -267,7 +298,28 @@ pub async fn create_next_step_removing_passkey<C: Crypto>(
 
 	let step = build_step(crypto, &step_body, &[signer]).await?;
 
+	check_new_step(crypto, last_step, &ParsedStep::parse(step.clone())?).await?;
+
 	Ok(step)
+}
+
+// Check new step is valid, error out if it's not
+async fn check_new_step<C: Crypto>(
+	crypto: &C,
+	prev: &ParsedStep,
+	next: &ParsedStep,
+) -> Result<()> {
+	check_passkey_list(next)?;
+	check_link(prev, next)?;
+
+	let new_passkey = new_passkey(prev, next)?;
+	if let Some(new_passkey) = &new_passkey {
+		check_new_passkey_signed(crypto, next, new_passkey).await?;
+	}
+
+	check_signed_by_last_step(crypto, prev, next, &new_passkey).await?;
+
+	Ok(())
 }
 
 fn check_passkey_list(step: &ParsedStep) -> Result<()> {

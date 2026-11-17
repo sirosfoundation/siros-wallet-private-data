@@ -97,6 +97,17 @@ impl TrustedPasskeyChain {
 		})
 	}
 
+	/// Returns the number of rejected chain steps (if any)
+	pub fn rejected_steps(&self) -> Result<u64, UniffiError> {
+		let chain = self.chain()?;
+		Ok(chain.rejected_steps() as u64)
+	}
+	/// Returns the reason for chain rejection (if any)
+	pub fn rejected_reason(&self) -> Result<Option<String>, UniffiError> {
+		let chain = self.chain()?;
+		Ok(chain.rejected_reason())
+	}
+
 	/// Appends a new step to the chain
 	pub fn append(&self, step: Vec<u8>) -> Result<(), UniffiError> {
 		let packed_step = PackedStep::from_bytes(&step)?;
@@ -139,7 +150,13 @@ impl TrustedPasskeyChain {
 
 	/// Signs data with this device's passkey
 	pub fn sign(&self, data: Vec<u8>) -> Result<Vec<u8>, UniffiError> {
-		Ok(pollster::block_on(self.signer.sign(&self.crypto, &data))?)
+		pollster::block_on(async {
+			self.chain()?.check_writable().map_err(|e| UniffiError::from(e))?;
+
+			let res = self.signer.sign(&self.crypto, &data).await?;
+
+			Ok(res)
+		})
 	}
 
 	/// Verifies a signature with the signer's key from the named step
