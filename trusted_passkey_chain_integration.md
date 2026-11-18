@@ -24,6 +24,9 @@ done in such a way where dependencies can be injected into the core, like
 [web-crypto.js](./client/crates/web/js/web-crypto.js), that handles crypto
 operations with the native browser methods.
 
+The trusted passkey chain logic is implemented in
+[client/crates/core/src/trusted_passkey_chain](./client/crates/core/src/trusted_passkey_chain/).
+
 The libraries do no networking or storage. On the client side, it falls on the
 app to handle storage like IndexedDB and sending/handling HTTP requests. On the
 server side, it falls on the backend to handle storage, API endpoints, auth,
