@@ -12,7 +12,7 @@
 !/pnpm-lock.yaml
 !/pnpm-workspace.yaml
 !/README.md
-
+!/trusted_passkey_chain_integration.md
 
 .env*
 !.env.example
