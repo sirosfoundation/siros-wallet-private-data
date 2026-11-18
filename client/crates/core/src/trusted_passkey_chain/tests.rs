@@ -3,9 +3,11 @@ use sha2::{Digest, Sha256};
 
 use super::chain::*;
 use super::passkey::*;
+use super::resources::Error;
 use super::step::*;
 use crate::deps::crypto::{Crypto, KeyPair};
 use crate::deps::test_crypto::TestCrypto;
+use crate::resources::CoreError;
 
 /// =======================================================================
 /// Since we have a bunch of test helpers that are shared in this module,
@@ -123,7 +125,7 @@ mod create_next_step_adding_passkey {
 			)
 			.await;
 
-			assert!(result.is_err());
+			assert_eq!(code(result), "internal");
 		});
 	}
 }
@@ -171,7 +173,7 @@ mod create_next_step_removing_passkey {
 			)
 			.await;
 
-			assert!(result.is_err());
+			assert_eq!(code(result), "invalid_input");
 		});
 	}
 
@@ -189,7 +191,7 @@ mod create_next_step_removing_passkey {
 			)
 			.await;
 
-			assert!(result.is_err());
+			assert_eq!(code(result), "invalid_input");
 		});
 	}
 }
@@ -232,7 +234,7 @@ mod parsed_step_parse {
 			body: b"nope".to_vec(),
 			signatures: vec![],
 		};
-		assert!(ParsedStep::parse(garbage).is_err());
+		assert_eq!(code(ParsedStep::parse(garbage)), "invalid_step");
 	}
 }
 
@@ -256,7 +258,7 @@ mod packed_step_from_bytes {
 
 	#[test]
 	fn rejects_garbage() {
-		assert!(PackedStep::from_bytes(b"nope").is_err());
+		assert_eq!(code(PackedStep::from_bytes(b"nope")), "invalid_step");
 	}
 }
 
@@ -331,7 +333,7 @@ mod chain_append {
 			let b = member(&crypto, 2).await;
 			let step = raw_step(&crypto, Some([0; 32]), &[&a, &b], &[&a, &b]).await;
 
-			assert!(chain.append(&crypto, step).await.is_err());
+			assert_eq!(code(chain.append(&crypto, step).await), "invalid_step");
 		});
 	}
 
@@ -343,7 +345,7 @@ mod chain_append {
 			let b = member(&crypto, 2).await;
 			let step = raw_step(&crypto, None, &[&a, &b], &[&a, &b]).await;
 
-			assert!(chain.append(&crypto, step).await.is_err());
+			assert_eq!(code(chain.append(&crypto, step).await), "invalid_step");
 		});
 	}
 
@@ -356,7 +358,7 @@ mod chain_append {
 			let prev = last_hash(&chain);
 			let step = raw_step(&crypto, prev, &[&a, &stranger], &[&stranger]).await;
 
-			assert!(chain.append(&crypto, step).await.is_err());
+			assert_eq!(code(chain.append(&crypto, step).await), "invalid_step");
 		});
 	}
 
@@ -369,7 +371,7 @@ mod chain_append {
 			let prev = last_hash(&chain);
 			let step = raw_step(&crypto, prev, &[&a, &b], &[&a]).await;
 
-			assert!(chain.append(&crypto, step).await.is_err());
+			assert_eq!(code(chain.append(&crypto, step).await), "invalid_step");
 		});
 	}
 
@@ -390,7 +392,7 @@ mod chain_append {
 				signatures: honest.signatures,
 			};
 
-			assert!(chain.append(&crypto, step).await.is_err());
+			assert_eq!(code(chain.append(&crypto, step).await), "invalid_step");
 		});
 	}
 
@@ -409,7 +411,7 @@ mod chain_append {
 				.await
 				.unwrap();
 
-			assert!(chain.append(&crypto, step).await.is_err());
+			assert_eq!(code(chain.append(&crypto, step).await), "invalid_step");
 		});
 	}
 
@@ -420,7 +422,7 @@ mod chain_append {
 			let (mut chain, a) = chain_started_by(&crypto, 1).await;
 			let step = raw_step(&crypto, last_hash(&chain), &[], &[&a]).await;
 
-			assert!(chain.append(&crypto, step).await.is_err());
+			assert_eq!(code(chain.append(&crypto, step).await), "invalid_step");
 		});
 	}
 
@@ -431,7 +433,7 @@ mod chain_append {
 			let (mut chain, a) = chain_started_by(&crypto, 1).await;
 			let step = raw_step(&crypto, last_hash(&chain), &[&a, &a], &[&a]).await;
 
-			assert!(chain.append(&crypto, step).await.is_err());
+			assert_eq!(code(chain.append(&crypto, step).await), "invalid_step");
 		});
 	}
 
@@ -448,7 +450,7 @@ mod chain_append {
 			let prev = last_hash(&chain);
 			let step = raw_step(&crypto, prev, &[&a, &b], &[&b]).await;
 
-			assert!(chain.append(&crypto, step).await.is_err());
+			assert_eq!(code(chain.append(&crypto, step).await), "invalid_step");
 		});
 	}
 
@@ -475,7 +477,7 @@ mod chain_append {
 			let prev = last_hash(&chain);
 			let step = raw_step(&crypto, prev, &[&a, &replaced_b], &[&a]).await;
 
-			assert!(chain.append(&crypto, step).await.is_err());
+			assert_eq!(code(chain.append(&crypto, step).await), "invalid_step");
 		});
 	}
 
@@ -504,7 +506,7 @@ mod chain_append {
 			let step =
 				raw_step(&crypto, prev, &[&a, &replaced_b], &[&a, &replaced_b]).await;
 
-			assert!(chain.append(&crypto, step).await.is_err());
+			assert_eq!(code(chain.append(&crypto, step).await), "invalid_step");
 		});
 	}
 
@@ -571,7 +573,7 @@ mod load_chain {
 			let result =
 				load_chain(&crypto, vec![s1, s2], &c.id(), &c.keys.public, None).await;
 
-			assert!(result.is_err());
+			assert_eq!(code(result), "invalid_step");
 		});
 	}
 
@@ -596,7 +598,7 @@ mod load_chain {
 			let result =
 				load_chain(&crypto, vec![s1], &c.id(), &c.keys.public, None).await;
 
-			assert!(result.is_err());
+			assert_eq!(code(result), "invalid_step");
 		});
 	}
 
@@ -681,7 +683,7 @@ mod load_chain {
 			let result =
 				load_chain(&crypto, steps, &c.id(), &c.keys.public, remembered).await;
 
-			assert!(result.is_err());
+			assert_eq!(code(result), "rollback_detected");
 		});
 	}
 
@@ -694,7 +696,7 @@ mod load_chain {
 			let result =
 				load_chain(&crypto, steps, &b.id(), &b.keys.public, None).await;
 
-			assert!(result.is_err());
+			assert_eq!(code(result), "passkey_not_trusted");
 		});
 	}
 }
@@ -741,7 +743,7 @@ mod chain_rejected_steps {
 			let crypto = crypto();
 			let (chain, _, _) = loaded_with_forged_steps(&crypto, 1).await;
 
-			assert!(chain.check_writable().is_err());
+			assert_eq!(code(chain.check_writable()), "steps_rejected");
 		});
 	}
 
@@ -781,7 +783,7 @@ mod chain_rejected_steps {
 			)
 			.await;
 
-			assert!(result.is_err());
+			assert_eq!(code(result), "steps_rejected");
 		});
 	}
 
@@ -809,7 +811,7 @@ mod chain_rejected_steps {
 				create_next_step_removing_passkey(&crypto, &chain, &a.id(), c.signer())
 					.await;
 
-			assert!(result.is_err());
+			assert_eq!(code(result), "steps_rejected");
 		});
 	}
 
@@ -831,7 +833,7 @@ mod chain_rejected_steps {
 			let (mut chain, _, c) = loaded_with_forged_steps(&crypto, 1).await;
 			let step = removing_a(&crypto, &chain, &c).await;
 
-			assert!(chain.append(&crypto, step).await.is_err());
+			assert_eq!(code(chain.append(&crypto, step).await), "steps_rejected");
 			assert_eq!(chain.steps.len(), 4);
 		});
 	}
@@ -863,7 +865,7 @@ mod chain_trusted_passkeys {
 			steps: vec![],
 			..Default::default()
 		};
-		assert!(empty.trusted_passkeys().is_err());
+		assert_eq!(code(empty.trusted_passkeys()), "internal");
 	}
 }
 
@@ -887,7 +889,7 @@ mod chain_head_hash {
 			steps: vec![],
 			..Default::default()
 		};
-		assert!(empty.head_hash().is_err());
+		assert_eq!(code(empty.head_hash()), "internal");
 	}
 }
 
@@ -973,7 +975,8 @@ mod chain_sign {
 			let (steps, _, b, _) = proposal_example(&crypto).await;
 			let chain = chain_from(steps);
 
-			assert!(chain.sign(&crypto, &b.signer(), b"wallet").await.is_err());
+			let result = chain.sign(&crypto, &b.signer(), b"wallet").await;
+			assert_eq!(code(result), "passkey_not_trusted");
 		});
 	}
 
@@ -983,7 +986,8 @@ mod chain_sign {
 			let crypto = crypto();
 			let (chain, _, c) = loaded_with_forged_steps(&crypto, 1).await;
 
-			assert!(chain.sign(&crypto, &c.signer(), b"wallet").await.is_err());
+			let result = chain.sign(&crypto, &c.signer(), b"wallet").await;
+			assert_eq!(code(result), "steps_rejected");
 		});
 	}
 }
@@ -1338,7 +1342,7 @@ mod passkey_unlock {
 			let crypto = crypto();
 			let (passkey, _, _) = new_passkey(&crypto).await;
 
-			assert!(passkey.unlock(&crypto, &[6; 32]).await.is_err());
+			assert_eq!(code(passkey.unlock(&crypto, &[6; 32]).await), "unlock_failed");
 		});
 	}
 
@@ -1357,7 +1361,8 @@ mod passkey_unlock {
 				..passkey
 			};
 
-			assert!(swapped.unlock(&crypto, &PRF_OUTPUT).await.is_err());
+			let result = swapped.unlock(&crypto, &PRF_OUTPUT).await;
+			assert_eq!(code(result), "unlock_failed");
 		});
 	}
 
@@ -1371,7 +1376,7 @@ mod passkey_unlock {
 				..passkey
 			};
 
-			assert!(moved.unlock(&crypto, &PRF_OUTPUT).await.is_err());
+			assert_eq!(code(moved.unlock(&crypto, &PRF_OUTPUT).await), "unlock_failed");
 		});
 	}
 
@@ -1385,7 +1390,8 @@ mod passkey_unlock {
 				..passkey
 			};
 
-			assert!(changed.unlock(&crypto, &PRF_OUTPUT).await.is_err());
+			let result = changed.unlock(&crypto, &PRF_OUTPUT).await;
+			assert_eq!(code(result), "unlock_failed");
 		});
 	}
 
@@ -1397,7 +1403,8 @@ mod passkey_unlock {
 			let last = passkey.signing_private_key_encrypted.len() - 1;
 			passkey.signing_private_key_encrypted[last] ^= 1;
 
-			assert!(passkey.unlock(&crypto, &PRF_OUTPUT).await.is_err());
+			let result = passkey.unlock(&crypto, &PRF_OUTPUT).await;
+			assert_eq!(code(result), "unlock_failed");
 		});
 	}
 
@@ -1412,7 +1419,8 @@ mod passkey_unlock {
 				..passkey
 			};
 
-			assert!(swapped.unlock(&crypto, &PRF_OUTPUT).await.is_err());
+			let result = swapped.unlock(&crypto, &PRF_OUTPUT).await;
+			assert_eq!(code(result), "unlock_failed");
 		});
 	}
 
@@ -1427,7 +1435,8 @@ mod passkey_unlock {
 				..passkey
 			};
 
-			assert!(swapped.unlock(&crypto, &PRF_OUTPUT).await.is_err());
+			let result = swapped.unlock(&crypto, &PRF_OUTPUT).await;
+			assert_eq!(code(result), "unlock_failed");
 		});
 	}
 }
@@ -1463,7 +1472,7 @@ mod unlock_passkey {
 
 			let result = unlock_passkey(&crypto, &[s1], &a.id(), &[6; 32]).await;
 
-			assert!(result.is_err());
+			assert_eq!(code(result), "unlock_failed");
 		});
 	}
 
@@ -1476,7 +1485,7 @@ mod unlock_passkey {
 
 			let result = unlock_passkey(&crypto, &[s1], &[7; 16], &PRF_OUTPUT).await;
 
-			assert!(result.is_err());
+			assert_eq!(code(result), "unlock_failed");
 		});
 	}
 
@@ -1796,6 +1805,14 @@ async fn sign_under(
 ) -> Vec<u8> {
 	let signed = [&step[..], data].concat();
 	member.signer().sign(crypto, &signed).await.unwrap()
+}
+
+/// The error code of a result that should have failed.
+fn code<T>(result: Result<T, Error>) -> &'static str {
+	match result {
+		Ok(_) => panic!("expected an error"),
+		Err(error) => error.code(),
+	}
 }
 
 /// Like `member(id)`, but made with `Passkey::new`, so it unlocks with `PRF_OUTPUT`.
