@@ -1,4 +1,4 @@
-module github.com/sirosfoundation/wallet-private-data/server
+module github.com/sirosfoundation/siros-wallet-private-data/server
 
 go 1.25
 
