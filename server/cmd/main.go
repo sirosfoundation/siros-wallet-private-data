@@ -14,7 +14,7 @@ import (
 	"sync"
 
 	"github.com/fxamacker/cbor/v2"
-	privatedata "github.com/sirosfoundation/wallet-private-data/server"
+	privatedata "github.com/sirosfoundation/siros-wallet-private-data/server"
 )
 
 const maxStepSize = 64 << 10
