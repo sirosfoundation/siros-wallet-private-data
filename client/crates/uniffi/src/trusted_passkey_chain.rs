@@ -2,7 +2,9 @@ use std::sync::{Mutex, MutexGuard};
 
 use siros_wallet_private_data::resources::CoreError;
 use siros_wallet_private_data::trusted_passkey_chain::{
-	Chain, ChainSigner, DataSigner, Error, PackedStep, Passkey, create_chain, create_next_step_adding_passkey, create_next_step_removing_passkey, load_chain, reload_chain, unlock_passkey,
+	Chain, ChainSigner, DataSigner, Error, PackedStep, Passkey, create_chain,
+	create_next_step_adding_passkey, create_next_step_removing_passkey,
+	load_chain, reload_chain, unlock_passkey,
 };
 
 use siros_wallet_private_data_crypto::RustCrypto;
@@ -359,7 +361,10 @@ mod tests {
 		)
 		.unwrap();
 
-		assert_eq!(error_code(reloaded.sign(b"wallet".to_vec())), "unlock_failed");
+		assert_eq!(
+			error_code(reloaded.sign(b"wallet".to_vec())),
+			"unlock_failed"
+		);
 		assert_eq!(
 			error_code(reloaded.create_next_step_removing_passkey(BOB.to_vec())),
 			"unlock_failed"

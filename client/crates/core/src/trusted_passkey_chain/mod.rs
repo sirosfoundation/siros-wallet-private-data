@@ -12,5 +12,6 @@ pub use chain::{
 	Chain, DataSignature, create_chain, create_next_step_adding_passkey,
 	create_next_step_removing_passkey, load_chain, reload_chain, unlock_passkey,
 };
+pub(crate) use passkey::permit_signed_bytes;
 pub use passkey::{ChainSigner, DataSigner, Passkey, PasskeySigners};
 pub use step::PackedStep;

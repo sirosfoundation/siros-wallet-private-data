@@ -6,7 +6,8 @@ use crate::{
 };
 
 pub(super) const SIGN_DATA_LABEL: &[u8] = b"wallet-data-v1";
-
+pub(crate) const SIGN_STEP_LABEL: &[u8] = b"wallet-step-v1";
+pub(crate) const SIGN_PERMIT_LABEL: &[u8] = b"wallet-session-permit-v1";
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Passkey {
 	#[serde(with = "serde_bytes")]
@@ -226,13 +227,40 @@ impl ChainSigner {
 		Self { id, key }
 	}
 
-	pub(super) async fn sign<C: Crypto>(
+	pub fn id(&self) -> &Vec<u8> {
+		&self.id
+	}
+
+	pub async fn sign_step<C: Crypto>(
 		&self,
 		crypto: &C,
 		data: &[u8],
 	) -> Result<Vec<u8>> {
+		self.sign(crypto, &step_signed_bytes(data)).await
+	}
+
+	pub async fn sign_permit<C: Crypto>(
+		&self,
+		crypto: &C,
+		data: &[u8],
+	) -> Result<Vec<u8>> {
+		self.sign(crypto, &permit_signed_bytes(data)).await
+	}
+
+	async fn sign<C: Crypto>(&self, crypto: &C, data: &[u8]) -> Result<Vec<u8>> {
 		Ok(crypto.sign(&self.key, data).await?)
 	}
+}
+
+/// The bytes a step signature covers: the step label, then the body.
+pub(crate) fn step_signed_bytes(body: &[u8]) -> Vec<u8> {
+	[SIGN_STEP_LABEL, body].concat()
+}
+
+/// The bytes a session permit signature covers: the permit label, then the
+/// permit data.
+pub(crate) fn permit_signed_bytes(data: &[u8]) -> Vec<u8> {
+	[SIGN_PERMIT_LABEL, data].concat()
 }
 
 #[derive(Clone)]
@@ -244,6 +272,10 @@ pub struct DataSigner {
 impl DataSigner {
 	pub fn new(id: Vec<u8>, key: Vec<u8>) -> Self {
 		Self { id, key }
+	}
+
+	pub fn id(&self) -> &Vec<u8> {
+		&self.id
 	}
 
 	pub fn key(&self) -> &[u8] {

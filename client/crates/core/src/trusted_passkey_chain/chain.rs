@@ -4,7 +4,9 @@ use std::collections::HashSet;
 use super::passkey::Passkey;
 use super::step::{PackedStep, ParsedStep, StepBody, build_step};
 use crate::deps::crypto::Crypto;
-use crate::trusted_passkey_chain::passkey::SIGN_DATA_LABEL;
+use crate::trusted_passkey_chain::passkey::{
+	SIGN_DATA_LABEL, step_signed_bytes,
+};
 use crate::trusted_passkey_chain::resources::{Error, Result};
 use crate::trusted_passkey_chain::{ChainSigner, DataSigner, PasskeySigners};
 
@@ -63,6 +65,12 @@ impl Chain {
 		Ok(&step.body.passkeys)
 	}
 
+	pub fn is_trusted_signer(&self, signer: &ChainSigner) -> bool {
+		self
+			.trusted_passkeys()
+			.map_or(false, |p| p.iter().any(|pk| pk.credential_id == signer.id))
+	}
+
 	/// The hash of the last step
 	pub fn head_hash(&self) -> Result<[u8; 32]> {
 		let step = self
@@ -75,6 +83,25 @@ impl Chain {
 	/// The packed steps for storage
 	pub fn packed_steps(&self) -> Vec<PackedStep> {
 		self.steps.iter().map(|s| s.packed.clone()).collect()
+	}
+
+	/// Lookup a step by hash
+	pub fn step_by_hash(&self, hash: &[u8; 32]) -> Option<&ParsedStep> {
+		self.steps.iter().find(|s| &s.hash == hash)
+	}
+
+	/// Get a passkey from a step by hash
+	pub fn passkey_in_step(
+		&self,
+		hash: &[u8; 32],
+		credential_id: &[u8],
+	) -> Option<&Passkey> {
+		let step = self.step_by_hash(hash)?;
+		step
+			.body
+			.passkeys
+			.iter()
+			.find(|p| p.credential_id == credential_id)
 	}
 
 	/// Signs `data` under the last step. The step's hash is part of the signed
@@ -119,17 +146,7 @@ impl Chain {
 		credential_id: &[u8],
 		step_hash: &[u8; 32],
 	) -> Result<bool> {
-		let Some(step) = self.steps.iter().find(|step| step.hash == *step_hash)
-		else {
-			return Ok(false);
-		};
-
-		let Some(passkey) = step
-			.body
-			.passkeys
-			.iter()
-			.find(|p| p.credential_id == credential_id)
-		else {
+		let Some(passkey) = self.passkey_in_step(step_hash, credential_id) else {
 			return Ok(false);
 		};
 
@@ -460,7 +477,11 @@ async fn check_new_passkey_signed<C: Crypto>(
 	match new_key_signature {
 		Some(signature) => {
 			let verified = crypto
-				.verify(&new_key_signing_key, &next.packed.body, &signature.sig)
+				.verify(
+					&new_key_signing_key,
+					&step_signed_bytes(&next.packed.body),
+					&signature.sig,
+				)
 				.await?;
 
 			if verified == false {
@@ -499,7 +520,11 @@ async fn check_signed_by_last_step<C: Crypto>(
 		let current_public_key = &passkey.chain_signing_public_key;
 
 		let verified = crypto
-			.verify(&current_public_key, &next.packed.body, &signature.sig)
+			.verify(
+				&current_public_key,
+				&step_signed_bytes(&next.packed.body),
+				&signature.sig,
+			)
 			.await?;
 		if !verified {
 			return Err(Error::InvalidStep("signed by wrong key"));
@@ -535,8 +560,9 @@ async fn find_join_step<C: Crypto>(
 
 				match signature {
 					Some(sig) => {
-						let verified =
-							crypto.verify(public_key, &step.body, &sig.sig).await?;
+						let verified = crypto
+							.verify(public_key, &step_signed_bytes(&step.body), &sig.sig)
+							.await?;
 						if !verified {
 							return Err(Error::InvalidStep("invalid signature"));
 						}

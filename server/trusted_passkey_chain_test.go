@@ -890,9 +890,10 @@ func (p *testPasskey) entry() map[string]any {
 	return map[string]any{"credential_id": p.id, "chain_signing_public_key": p.public}
 }
 
-// Signs in the r‖s format that Rust and WebCrypto produce.
+// Signs in the r‖s format that Rust and WebCrypto produce, over the step
+// label and the body, like the Rust client.
 func (p *testPasskey) sign(body []byte) Signature {
-	hash := sha256.Sum256(body)
+	hash := sha256.Sum256(append(append([]byte{}, StepSignLabel...), body...))
 	r, s, err := ecdsa.Sign(rand.Reader, p.key, hash[:])
 	if err != nil {
 		panic(err)
@@ -904,7 +905,7 @@ func (p *testPasskey) sign(body []byte) Signature {
 }
 
 func (p *testPasskey) signDER(body []byte) Signature {
-	hash := sha256.Sum256(body)
+	hash := sha256.Sum256(append(append([]byte{}, StepSignLabel...), body...))
 	sig, err := ecdsa.SignASN1(rand.Reader, p.key, hash[:])
 	if err != nil {
 		panic(err)

@@ -24,7 +24,7 @@ pub(super) async fn build_step<C: Crypto>(
 
 	let mut signatures = Vec::new();
 	for signer in signers {
-		let sig = signer.sign(crypto, &body_bytes).await?;
+		let sig = signer.sign_step(crypto, &body_bytes).await?;
 		signatures.push(Signature {
 			credential_id: signer.id.clone(),
 			sig,
@@ -61,6 +61,11 @@ impl ParsedStep {
 	/// Get the signer ids of this step
 	pub fn signer_ids(&self) -> HashSet<Vec<u8>> {
 		self.packed.signer_ids()
+	}
+
+	/// Get the passkeys of this step
+	pub fn passkeys(&self) -> &[Passkey] {
+		&self.body.passkeys
 	}
 }
 

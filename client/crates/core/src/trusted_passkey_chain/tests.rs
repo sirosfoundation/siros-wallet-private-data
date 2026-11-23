@@ -70,7 +70,8 @@ mod create_chain {
 			let mut tampered = step.packed.body.clone();
 			tampered[0] ^= 1;
 			let sig = &step.packed.signatures[0].sig;
-			assert!(!crypto.verify(&keys.public, &tampered, sig).await.unwrap());
+			let labelled = [SIGN_STEP_LABEL, &tampered].concat();
+			assert!(!crypto.verify(&keys.public, &labelled, sig).await.unwrap());
 		});
 	}
 }
@@ -1320,18 +1321,68 @@ mod data_signer_sign {
 	}
 }
 
-mod chain_signer_sign {
+mod chain_signer_sign_step {
 	use super::*;
 
 	#[test]
-	fn signs_the_data_without_a_label() {
+	fn signs_the_step_with_the_step_label_in_front() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let c = member(&crypto, 3).await;
 
-			let sig = c.chain_signer().sign(&crypto, b"step").await.unwrap();
+			let sig = c.chain_signer().sign_step(&crypto, b"step").await.unwrap();
 
-			assert!(crypto.verify(&c.keys.public, b"step", &sig).await.unwrap());
+			let labelled = [SIGN_STEP_LABEL, b"step"].concat();
+			assert!(
+				crypto
+					.verify(&c.keys.public, &labelled, &sig)
+					.await
+					.unwrap()
+			);
+			assert!(!crypto.verify(&c.keys.public, b"step", &sig).await.unwrap());
+		});
+	}
+}
+
+mod chain_signer_sign_permit {
+	use super::*;
+
+	#[test]
+	fn signs_the_permit_with_the_permit_label_in_front() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let c = member(&crypto, 3).await;
+
+			let sig = c
+				.chain_signer()
+				.sign_permit(&crypto, b"permit")
+				.await
+				.unwrap();
+
+			let labelled = [SIGN_PERMIT_LABEL, b"permit"].concat();
+			assert!(
+				crypto
+					.verify(&c.keys.public, &labelled, &sig)
+					.await
+					.unwrap()
+			);
+		});
+	}
+
+	#[test]
+	fn a_permit_signature_is_not_a_step_signature() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let c = member(&crypto, 3).await;
+
+			let sig = c
+				.chain_signer()
+				.sign_permit(&crypto, b"bytes")
+				.await
+				.unwrap();
+
+			let as_step = [SIGN_STEP_LABEL, b"bytes"].concat();
+			assert!(!crypto.verify(&c.keys.public, &as_step, &sig).await.unwrap());
 		});
 	}
 }
@@ -1354,12 +1405,13 @@ mod passkey_new {
 			let crypto = crypto();
 			let (passkey, signers, _) = new_passkey(&crypto).await;
 
-			let sig = signers.chain().sign(&crypto, b"data").await.unwrap();
+			let sig = signers.chain().sign_step(&crypto, b"data").await.unwrap();
 
 			assert_eq!(signers.chain().id, CREDENTIAL_ID.to_vec());
+			let labelled = [SIGN_STEP_LABEL, b"data"].concat();
 			assert!(
 				crypto
-					.verify(&passkey.chain_signing_public_key, b"data", &sig)
+					.verify(&passkey.chain_signing_public_key, &labelled, &sig)
 					.await
 					.unwrap()
 			);
@@ -1847,10 +1899,8 @@ async fn verifies(
 	signature: usize,
 ) -> bool {
 	let sig = &step.packed.signatures[signature].sig;
-	crypto
-		.verify(&keys.public, &step.packed.body, sig)
-		.await
-		.unwrap()
+	let labelled = [SIGN_STEP_LABEL, &step.packed.body].concat();
+	crypto.verify(&keys.public, &labelled, sig).await.unwrap()
 }
 
 /// A passkey with real signing keys, for building chains by hand.

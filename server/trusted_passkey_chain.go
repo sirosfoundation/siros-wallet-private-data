@@ -19,6 +19,11 @@ import (
 
 const ChainStepSizeLimit = 64 << 10
 
+// StepSignLabel is put in front of a step body before signing, so a step
+// signature can't be reused as any other kind of signature. Must match
+// SIGN_STEP_LABEL in the Rust client.
+var StepSignLabel = []byte("wallet-step-v1")
+
 // Client errors
 var (
 	ErrStepNotNext         = errors.New("step is not next")
@@ -210,7 +215,7 @@ func verifyBodySignature(key Passkey, sig Signature, body []byte) error {
 		return err
 	}
 
-	hash := sha256.Sum256(body)
+	hash := sha256.Sum256(append(append([]byte{}, StepSignLabel...), body...))
 
 	if len(sig.Sig) != 64 {
 		return ErrStepBadSignature
