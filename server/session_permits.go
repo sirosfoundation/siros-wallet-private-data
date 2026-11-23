@@ -182,6 +182,18 @@ func (s *SessionPermits) DeletePermit(
 	return nil
 }
 
+// ParsePermitHash reads a permit hash sent as hex, for example in a URL. It
+// must be exactly 32 bytes: the SHA-256 of the permit's data.
+func ParsePermitHash(text string) ([32]byte, error) {
+	var hash [32]byte
+	decoded, err := hex.DecodeString(text)
+	if err != nil || len(decoded) != len(hash) {
+		return hash, ErrPermitHashInvalid
+	}
+	copy(hash[:], decoded)
+	return hash, nil
+}
+
 func (s *SessionPermits) separateValidAndExpired(permits [][]byte, now int64) ([][]byte, []string) {
 	valid := [][]byte{}
 	expired := []string{}

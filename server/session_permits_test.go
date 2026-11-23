@@ -15,6 +15,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -658,6 +659,44 @@ func TestDeletePermitReportsStorageFailure(t *testing.T) {
 	}
 }
 
+func TestParsePermitHashReadsLowercaseAndUppercaseHex(t *testing.T) {
+	want := sha256.Sum256([]byte("data"))
+	lower := hex.EncodeToString(want[:])
+
+	for _, text := range []string{lower, strings.ToUpper(lower)} {
+		got, err := ParsePermitHash(text)
+		if err != nil {
+			t.Fatalf("%q: %v", text, err)
+		}
+		if got != want {
+			t.Fatalf("%q: got %x, want %x", text, got, want)
+		}
+	}
+}
+
+func TestParsePermitHashRejectsAnythingElse(t *testing.T) {
+	valid := hashOf([]byte("data"))
+	cases := map[string]string{
+		"empty":          "",
+		"one byte short": valid[:62],
+		"one byte long":  valid + "00",
+		"odd length":     valid[:63],
+		"not hex":        strings.Repeat("zz", 32),
+		"with a prefix":  "0x" + valid[:62],
+		"with spaces":    " " + valid[:62] + " ",
+		"path traversal": "../" + valid[:58],
+	}
+
+	for name, text := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := ParsePermitHash(text)
+			if !errors.Is(err, ErrPermitHashInvalid) {
+				t.Fatalf("got %v, want %v", err, ErrPermitHashInvalid)
+			}
+		})
+	}
+}
+
 func TestParsedSessionPermitHashIsTheHexSHA256OfTheData(t *testing.T) {
 	permit := ParsedSessionPermit{Data: []byte("data"), Signature: []byte("sig")}
 	want := sha256.Sum256([]byte("data"))
@@ -714,6 +753,7 @@ func TestMapErrorMapsPermitErrors(t *testing.T) {
 		{ErrPermitNotTrusted, http.StatusBadRequest, "permit_not_trusted"},
 		{ErrPermitBadSignature, http.StatusBadRequest, "permit_bad_signature"},
 		{ErrPermitBadKey, http.StatusBadRequest, "permit_bad_key"},
+		{ErrPermitHashInvalid, http.StatusBadRequest, "permit_hash_invalid"},
 		{ErrCouldntGetPermits, http.StatusInternalServerError, "internal_error"},
 		{ErrCouldntStorePermit, http.StatusInternalServerError, "internal_error"},
 		{ErrCouldntDeletePermit, http.StatusInternalServerError, "internal_error"},
