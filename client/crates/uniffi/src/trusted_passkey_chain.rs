@@ -1,6 +1,5 @@
 use std::sync::{Mutex, MutexGuard};
 
-use siros_wallet_private_data::resources::CoreError;
 use siros_wallet_private_data::trusted_passkey_chain::{
 	Chain, ChainSigner, DataSigner, Error, PackedStep, Passkey, create_chain,
 	create_next_step_adding_passkey, create_next_step_removing_passkey,
@@ -8,6 +7,8 @@ use siros_wallet_private_data::trusted_passkey_chain::{
 };
 
 use siros_wallet_private_data_crypto::RustCrypto;
+
+use crate::errors::UniffiError;
 
 #[derive(uniffi::Object)]
 pub struct TrustedPasskeyChain {
@@ -255,7 +256,7 @@ impl TrustedPasskeyChain {
 
 // Kept out of the exported impl, so UniFFI doesn't try to expose it.
 impl TrustedPasskeyChain {
-	fn chain(&self) -> Result<MutexGuard<'_, Chain>, Error> {
+	pub(crate) fn chain(&self) -> Result<MutexGuard<'_, Chain>, Error> {
 		self
 			.inner
 			.lock()
@@ -264,33 +265,18 @@ impl TrustedPasskeyChain {
 
 	/// The chain signer. Only set after a passkey unlock, never on a restored
 	/// chain.
-	fn chain_signer(&self) -> Result<&ChainSigner, Error> {
+	pub(crate) fn chain_signer(&self) -> Result<&ChainSigner, Error> {
 		self.chain_signer.as_ref().ok_or(Error::UnlockFailed(
 			"changing the chain needs a passkey unlock",
 		))
 	}
 
 	/// The data signer. Set after a passkey unlock.
-	fn data_signer(&self) -> Result<&DataSigner, Error> {
+	pub(crate) fn data_signer(&self) -> Result<&DataSigner, Error> {
 		self
 			.data_signer
 			.as_ref()
 			.ok_or(Error::UnlockFailed("no data signing key, unlock first"))
-	}
-}
-
-#[derive(Debug, thiserror::Error, uniffi::Error)]
-pub enum UniffiError {
-	#[error("{message}")]
-	Failed { code: String, message: String },
-}
-
-impl From<Error> for UniffiError {
-	fn from(error: Error) -> Self {
-		Self::Failed {
-			code: error.code().into(),
-			message: error.to_string(),
-		}
 	}
 }
 

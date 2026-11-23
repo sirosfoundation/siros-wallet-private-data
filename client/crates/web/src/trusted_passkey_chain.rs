@@ -1,5 +1,4 @@
 use js_sys::Uint8Array;
-use siros_wallet_private_data::deps::crypto;
 use siros_wallet_private_data::trusted_passkey_chain::{
 	Chain, ChainSigner, DataSigner, Error, PackedStep, Passkey, create_chain,
 	create_next_step_adding_passkey, create_next_step_removing_passkey,
@@ -8,7 +7,8 @@ use siros_wallet_private_data::trusted_passkey_chain::{
 use wasm_bindgen::prelude::*;
 
 use crate::crypto::WebCrypto;
-use crate::utils::{byte_arrays, js_error, message};
+use crate::errors::js_error;
+use crate::utils::{byte_arrays, web_crypto};
 
 #[wasm_bindgen]
 pub struct TrustedPasskeyChain {
@@ -18,14 +18,14 @@ pub struct TrustedPasskeyChain {
 	data_signer: Option<DataSigner>,
 }
 
-fn web_crypto() -> Result<WebCrypto, JsValue> {
-	WebCrypto::new().map_err(|err| js_error(Error::Internal(message(&err))))
-}
-
 impl TrustedPasskeyChain {
+	pub(crate) fn inner(&self) -> &Chain {
+		&self.inner
+	}
+
 	/// The chain signer. Only set after a passkey unlock, never on a restored
 	/// chain.
-	fn chain_signer(&self) -> Result<&ChainSigner, JsValue> {
+	pub(crate) fn chain_signer(&self) -> Result<&ChainSigner, JsValue> {
 		self.chain_signer.as_ref().ok_or_else(|| {
 			js_error(Error::UnlockFailed(
 				"changing the chain needs a passkey unlock",
@@ -34,7 +34,7 @@ impl TrustedPasskeyChain {
 	}
 
 	/// The data signer. Set after a passkey unlock.
-	fn data_signer(&self) -> Result<&DataSigner, JsValue> {
+	pub(crate) fn data_signer(&self) -> Result<&DataSigner, JsValue> {
 		self.data_signer.as_ref().ok_or_else(|| {
 			js_error(Error::UnlockFailed("no data signing key, unlock first"))
 		})
@@ -310,67 +310,4 @@ pub struct DataSignature {
 	pub credential_id: Vec<u8>,
 	#[wasm_bindgen(js_name = stepHash)]
 	pub step_hash: Vec<u8>,
-}
-
-const ERROR_CODES_TS: &'static str = r#"
-/**
- * The `code` on errors thrown by `TrustedPasskeyChain`.
- */
-export type TrustedPasskeyChainErrorCode =
-	| "rollback_detected"
-	| "passkey_not_trusted"
-	| "steps_rejected"
-	| "invalid_step"
-	| "unlock_failed"
-	| "invalid_input"
-	| "internal";
-"#;
-
-#[wasm_bindgen(typescript_custom_section)]
-const ERROR_CODES: &'static str = ERROR_CODES_TS;
-
-#[cfg(test)]
-mod tests {
-	use siros_wallet_private_data::resources::CoreError;
-
-	use super::*;
-
-	#[test]
-	fn the_typescript_type_lists_every_error_code() {
-		let errors = one_of_each_error();
-
-		for error in &errors {
-			let code = format!("\"{}\"", error.code());
-			assert!(ERROR_CODES_TS.contains(&code), "{code} is missing");
-		}
-		assert_eq!(ERROR_CODES_TS.matches("| \"").count(), errors.len());
-	}
-
-	fn one_of_each_error() -> Vec<Error> {
-		let errors = vec![
-			Error::RollbackDetected,
-			Error::PasskeyNotTrusted(""),
-			Error::StepsRejected {
-				rejected: 1,
-				reason: Box::new(Error::InvalidStep("")),
-			},
-			Error::InvalidStep(""),
-			Error::UnlockFailed(""),
-			Error::InvalidInput(""),
-			Error::Internal(String::new()),
-		];
-		for error in &errors {
-			// No `_` arm: a new variant won't compile until it's added above.
-			match error {
-				Error::RollbackDetected
-				| Error::PasskeyNotTrusted(_)
-				| Error::StepsRejected { .. }
-				| Error::InvalidStep(_)
-				| Error::UnlockFailed(_)
-				| Error::InvalidInput(_)
-				| Error::Internal(_) => {}
-			}
-		}
-		errors
-	}
 }

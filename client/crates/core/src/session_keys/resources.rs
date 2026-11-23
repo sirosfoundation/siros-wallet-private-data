@@ -1,0 +1,57 @@
+use crate::{
+	deps::crypto::CryptoError, resources::CoreError,
+	trusted_passkey_chain::Error as ChainError,
+};
+
+/// Errors for session keys and permits
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum Error {
+	/// a permit can't be parsed, isn't signed by a passkey in the named step,
+	/// or has a bad signature
+	#[error("invalid permit: {0}")]
+	InvalidPermit(&'static str),
+	/// the session keys can't be parsed or are mismatched.
+	#[error("invalid keys: {0}")]
+	InvalidKeys(&'static str),
+	/// the passkey isn't trusted in the chain's last step
+	#[error("passkey not trusted: {0}")]
+	PasskeyNotTrusted(&'static str),
+	/// an error from the trusted passkey chain, passed through
+	#[error(transparent)]
+	Chain(#[from] ChainError),
+	/// invalid input
+	#[error("invalid input: {0}")]
+	InvalidInput(&'static str),
+	/// internal error
+	#[error("internal error: {0}")]
+	Internal(String),
+}
+
+impl CoreError for Error {
+	fn code(&self) -> &'static str {
+		match self {
+			Self::InvalidPermit(_) => "invalid_permit",
+			Self::InvalidKeys(_) => "invalid_keys",
+			Self::PasskeyNotTrusted(_) => "passkey_not_trusted",
+			Self::Chain(error) => error.code(),
+			Self::InvalidInput(_) => "invalid_input",
+			Self::Internal(_) => "internal",
+		}
+	}
+
+	fn invalid_input(message: &'static str) -> Self {
+		Self::InvalidInput(message)
+	}
+
+	fn internal(message: String) -> Self {
+		Self::Internal(message)
+	}
+}
+
+impl From<CryptoError> for Error {
+	fn from(e: CryptoError) -> Self {
+		Self::Internal(e.to_string())
+	}
+}
+
+pub(crate) type Result<T> = std::result::Result<T, Error>;
