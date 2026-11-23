@@ -3,17 +3,20 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::passkey::{Passkey, Signer};
+use super::passkey::Passkey;
 use crate::{
 	deps::crypto::Crypto,
-	trusted_passkey_chain::resources::{Error, Result},
+	trusted_passkey_chain::{
+		ChainSigner,
+		resources::{Error, Result},
+	},
 };
 
 /// Construct a chain step
 pub(super) async fn build_step<C: Crypto>(
 	crypto: &C,
 	body: &StepBody,
-	signers: &[Signer],
+	signers: &[ChainSigner],
 ) -> Result<PackedStep> {
 	let mut body_bytes = Vec::new();
 	ciborium::ser::into_writer(body, &mut body_bytes)
@@ -21,7 +24,7 @@ pub(super) async fn build_step<C: Crypto>(
 
 	let mut signatures = Vec::new();
 	for signer in signers {
-		let sig = crypto.sign(&signer.key, &body_bytes).await?;
+		let sig = signer.sign(crypto, &body_bytes).await?;
 		signatures.push(Signature {
 			credential_id: signer.id.clone(),
 			sig,

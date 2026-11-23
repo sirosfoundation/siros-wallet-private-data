@@ -1,8 +1,9 @@
 use js_sys::Uint8Array;
+use siros_wallet_private_data::deps::crypto;
 use siros_wallet_private_data::trusted_passkey_chain::{
-	Chain, Error, PackedStep, Passkey, Signer, create_chain,
+	Chain, ChainSigner, DataSigner, Error, PackedStep, Passkey, create_chain,
 	create_next_step_adding_passkey, create_next_step_removing_passkey,
-	load_chain, unlock_passkey,
+	load_chain, reload_chain, unlock_passkey,
 };
 use wasm_bindgen::prelude::*;
 
@@ -13,11 +14,31 @@ use crate::utils::{byte_arrays, js_error, message};
 pub struct TrustedPasskeyChain {
 	inner: Chain,
 	crypto: WebCrypto,
-	signer: Signer,
+	chain_signer: Option<ChainSigner>,
+	data_signer: Option<DataSigner>,
 }
 
 fn web_crypto() -> Result<WebCrypto, JsValue> {
 	WebCrypto::new().map_err(|err| js_error(Error::Internal(message(&err))))
+}
+
+impl TrustedPasskeyChain {
+	/// The chain signer. Only set after a passkey unlock, never on a restored
+	/// chain.
+	fn chain_signer(&self) -> Result<&ChainSigner, JsValue> {
+		self.chain_signer.as_ref().ok_or_else(|| {
+			js_error(Error::UnlockFailed(
+				"changing the chain needs a passkey unlock",
+			))
+		})
+	}
+
+	/// The data signer. Set after a passkey unlock.
+	fn data_signer(&self) -> Result<&DataSigner, JsValue> {
+		self.data_signer.as_ref().ok_or_else(|| {
+			js_error(Error::UnlockFailed("no data signing key, unlock first"))
+		})
+	}
 }
 
 #[wasm_bindgen]
@@ -29,20 +50,21 @@ impl TrustedPasskeyChain {
 		#[wasm_bindgen(js_name = prfOutput)] prf_output: Vec<u8>,
 	) -> Result<Self, JsValue> {
 		let crypto = web_crypto()?;
-		let (passkey, signer, _) =
+		let (passkey, signers, _) =
 			Passkey::new(&crypto, credential_id, prf_input, &prf_output)
 				.await
 				.map_err(js_error)?;
-		// let public_key = ByteBuf::from(passkey.signing_public_key().to_vec());
 
-		let (chain, _) = create_chain(&crypto, passkey, signer.key())
-			.await
-			.map_err(js_error)?;
+		let (chain, _) =
+			create_chain(&crypto, passkey.clone(), signers.chain().clone())
+				.await
+				.map_err(js_error)?;
 
 		let created = Self {
 			inner: chain,
 			crypto,
-			signer,
+			chain_signer: Some(signers.chain().clone()),
+			data_signer: Some(signers.data().clone()),
 		};
 
 		Ok(created)
@@ -72,7 +94,7 @@ impl TrustedPasskeyChain {
 			}
 		};
 
-		let (current_passkey, current_signer, _current_ecdh_private_key) =
+		let (current_passkey, current_signers, _current_ecdh_private_key) =
 			unlock_passkey(&crypto, &packed_steps, &credential_id, &prf_output)
 				.await
 				.map_err(js_error)?;
@@ -81,7 +103,7 @@ impl TrustedPasskeyChain {
 			&crypto,
 			packed_steps,
 			&credential_id,
-			current_passkey.signing_public_key(),
+			current_passkey.chain_signing_public_key(),
 			remembered,
 		)
 		.await
@@ -90,10 +112,41 @@ impl TrustedPasskeyChain {
 		let created = Self {
 			inner: chain,
 			crypto,
-			signer: current_signer,
+			chain_signer: Some(current_signers.chain().clone()),
+			data_signer: Some(current_signers.data().clone()),
 		};
 
 		Ok(created)
+	}
+
+	/// Reloads a chain without a passkey unlock, from the step remembered
+	/// at the last login. The result can't sign or change the chain.
+	pub async fn reload(
+		steps: JsValue,
+		#[wasm_bindgen(js_name = credentialId)] credential_id: Vec<u8>,
+		remembered: Vec<u8>,
+	) -> Result<Self, JsValue> {
+		let crypto = web_crypto()?;
+		let byte_steps = byte_arrays(&steps);
+		let packed_steps = byte_steps
+			.iter()
+			.map(|b| PackedStep::from_bytes(b))
+			.collect::<Result<Vec<_>, _>>()
+			.map_err(js_error)?;
+		let remembered: [u8; 32] = remembered.try_into().map_err(|_| {
+			js_error(Error::InvalidInput("remembered hash must be 32 bytes"))
+		})?;
+
+		let chain = reload_chain(&crypto, packed_steps, &credential_id, remembered)
+			.await
+			.map_err(js_error)?;
+
+		Ok(Self {
+			inner: chain,
+			crypto,
+			chain_signer: None,
+			data_signer: None,
+		})
 	}
 
 	/// Returns the number of rejected chain steps (if any)
@@ -161,7 +214,7 @@ impl TrustedPasskeyChain {
 	pub async fn sign(&self, data: Vec<u8>) -> Result<DataSignature, JsValue> {
 		let signed = self
 			.inner
-			.sign(&self.crypto, &self.signer, &data)
+			.sign(&self.crypto, self.data_signer()?, &data)
 			.await
 			.map_err(js_error)?;
 
@@ -200,7 +253,8 @@ impl TrustedPasskeyChain {
 		#[wasm_bindgen(js_name = prfInput)] prf_input: Vec<u8>,
 		#[wasm_bindgen(js_name = prfOutput)] prf_output: Vec<u8>,
 	) -> Result<Uint8Array, JsValue> {
-		let (passkey, signer, _) =
+		let existing_signer = self.chain_signer()?.clone();
+		let (passkey, signers, _) =
 			Passkey::new(&self.crypto, credential_id, prf_input, &prf_output)
 				.await
 				.map_err(js_error)?;
@@ -209,8 +263,8 @@ impl TrustedPasskeyChain {
 			&self.crypto,
 			&self.inner,
 			passkey,
-			self.signer.clone(),
-			signer.key(),
+			existing_signer,
+			signers.chain().clone(),
 		)
 		.await
 		.map_err(js_error)?;
@@ -231,7 +285,7 @@ impl TrustedPasskeyChain {
 			&self.crypto,
 			&self.inner,
 			&credential_id,
-			self.signer.clone(),
+			self.chain_signer()?.clone(),
 		)
 		.await
 		.map_err(js_error)?;

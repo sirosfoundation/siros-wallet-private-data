@@ -2,9 +2,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use siros_wallet_private_data::resources::CoreError;
 use siros_wallet_private_data::trusted_passkey_chain::{
-	Chain, Error, PackedStep, Passkey, Signer, create_chain,
-	create_next_step_adding_passkey, create_next_step_removing_passkey,
-	load_chain, unlock_passkey,
+	Chain, ChainSigner, DataSigner, Error, PackedStep, Passkey, create_chain, create_next_step_adding_passkey, create_next_step_removing_passkey, load_chain, reload_chain, unlock_passkey,
 };
 
 use siros_wallet_private_data_crypto::RustCrypto;
@@ -13,7 +11,8 @@ use siros_wallet_private_data_crypto::RustCrypto;
 pub struct TrustedPasskeyChain {
 	inner: Mutex<Chain>,
 	crypto: RustCrypto,
-	signer: Signer,
+	chain_signer: Option<ChainSigner>,
+	data_signer: Option<DataSigner>,
 }
 
 #[uniffi::export]
@@ -28,15 +27,17 @@ impl TrustedPasskeyChain {
 		let crypto = RustCrypto;
 
 		pollster::block_on(async {
-			let (passkey, signer, _) =
+			let (passkey, signers, _) =
 				Passkey::new(&crypto, credential_id, prf_input, &prf_output).await?;
 
-			let (chain, _) = create_chain(&crypto, passkey, signer.key()).await?;
+			let (chain, _) =
+				create_chain(&crypto, passkey, signers.chain().clone()).await?;
 
 			let created = Self {
 				inner: Mutex::new(chain),
 				crypto,
-				signer,
+				chain_signer: Some(signers.chain().clone()),
+				data_signer: Some(signers.data().clone()),
 			};
 
 			Ok(created)
@@ -68,7 +69,7 @@ impl TrustedPasskeyChain {
 				}
 			};
 
-			let (current_passkey, current_signer, _current_ecdh_private_key) =
+			let (current_passkey, current_signers, _current_ecdh_private_key) =
 				unlock_passkey(&crypto, &packed_steps, &credential_id, &prf_output)
 					.await?;
 
@@ -76,7 +77,7 @@ impl TrustedPasskeyChain {
 				&crypto,
 				packed_steps,
 				&credential_id,
-				current_passkey.signing_public_key(),
+				current_passkey.chain_signing_public_key(),
 				remembered,
 			)
 			.await?;
@@ -84,10 +85,40 @@ impl TrustedPasskeyChain {
 			let created = Self {
 				inner: Mutex::new(chain),
 				crypto,
-				signer: current_signer,
+				chain_signer: Some(current_signers.chain().clone()),
+				data_signer: Some(current_signers.data().clone()),
 			};
 
 			Ok(created)
+		})
+	}
+
+	/// Reloads a chain without a passkey unlock, from the step remembered
+	/// at the last login. The result can't sign or change the chain.
+	#[uniffi::constructor]
+	pub fn reload(
+		steps: Vec<Vec<u8>>,
+		credential_id: Vec<u8>,
+		remembered: Vec<u8>,
+	) -> Result<Self, UniffiError> {
+		let crypto = RustCrypto;
+		let packed_steps = steps
+			.iter()
+			.map(|b| PackedStep::from_bytes(b))
+			.collect::<Result<Vec<_>, _>>()?;
+		let remembered: [u8; 32] = remembered
+			.try_into()
+			.map_err(|_| Error::InvalidInput("remembered hash must be 32 bytes"))?;
+		pollster::block_on(async {
+			let chain =
+				reload_chain(&crypto, packed_steps, &credential_id, remembered).await?;
+
+			Ok(Self {
+				inner: Mutex::new(chain),
+				crypto,
+				chain_signer: None,
+				data_signer: None,
+			})
 		})
 	}
 
@@ -146,7 +177,7 @@ impl TrustedPasskeyChain {
 	pub fn sign(&self, data: Vec<u8>) -> Result<DataSignature, UniffiError> {
 		let signed = pollster::block_on(self.chain()?.sign(
 			&self.crypto,
-			&self.signer,
+			self.data_signer()?,
 			&data,
 		))?;
 
@@ -185,7 +216,8 @@ impl TrustedPasskeyChain {
 		prf_output: Vec<u8>,
 	) -> Result<Vec<u8>, UniffiError> {
 		pollster::block_on(async {
-			let (passkey, signer, _) =
+			let existing_signer = self.chain_signer()?.clone();
+			let (passkey, signers, _) =
 				Passkey::new(&self.crypto, credential_id, prf_input, &prf_output)
 					.await?;
 
@@ -193,8 +225,8 @@ impl TrustedPasskeyChain {
 				&self.crypto,
 				&*self.chain()?,
 				passkey,
-				self.signer.clone(),
-				signer.key(),
+				existing_signer,
+				signers.chain().clone(),
 			)
 			.await?;
 
@@ -212,7 +244,7 @@ impl TrustedPasskeyChain {
 			&self.crypto,
 			&*self.chain()?,
 			&credential_id,
-			self.signer.clone(),
+			self.chain_signer()?.clone(),
 		))?;
 
 		Ok(step.to_bytes()?)
@@ -226,6 +258,22 @@ impl TrustedPasskeyChain {
 			.inner
 			.lock()
 			.map_err(|_| Error::Internal("chain lock poisoned".into()))
+	}
+
+	/// The chain signer. Only set after a passkey unlock, never on a restored
+	/// chain.
+	fn chain_signer(&self) -> Result<&ChainSigner, Error> {
+		self.chain_signer.as_ref().ok_or(Error::UnlockFailed(
+			"changing the chain needs a passkey unlock",
+		))
+	}
+
+	/// The data signer. Set after a passkey unlock.
+	fn data_signer(&self) -> Result<&DataSigner, Error> {
+		self
+			.data_signer
+			.as_ref()
+			.ok_or(Error::UnlockFailed("no data signing key, unlock first"))
 	}
 }
 
@@ -285,6 +333,37 @@ mod tests {
 
 		assert_eq!(trusted_ids(&loaded), vec![ALICE.to_vec()]);
 		assert_eq!(loaded.head_hash().unwrap(), chain.head_hash().unwrap());
+	}
+
+	#[test]
+	fn a_loaded_chain_reloads_without_the_prf_output() {
+		let chain = alice_and_bob_chain();
+		let reloaded = TrustedPasskeyChain::reload(
+			chain.steps().unwrap(),
+			ALICE.to_vec(),
+			chain.head_hash().unwrap(),
+		)
+		.unwrap();
+
+		assert_eq!(trusted_ids(&reloaded), vec![ALICE.to_vec(), BOB.to_vec()]);
+		assert_eq!(reloaded.head_hash().unwrap(), chain.head_hash().unwrap());
+	}
+
+	#[test]
+	fn a_reloaded_chain_cannot_sign_or_change_the_chain() {
+		let chain = alice_and_bob_chain();
+		let reloaded = TrustedPasskeyChain::reload(
+			chain.steps().unwrap(),
+			ALICE.to_vec(),
+			chain.head_hash().unwrap(),
+		)
+		.unwrap();
+
+		assert_eq!(error_code(reloaded.sign(b"wallet".to_vec())), "unlock_failed");
+		assert_eq!(
+			error_code(reloaded.create_next_step_removing_passkey(BOB.to_vec())),
+			"unlock_failed"
+		);
 	}
 
 	#[test]
@@ -435,5 +514,12 @@ mod tests {
 			.collect();
 		ids.sort();
 		ids
+	}
+
+	fn error_code<T>(result: Result<T, UniffiError>) -> String {
+		match result {
+			Ok(_) => panic!("expected an error"),
+			Err(UniffiError::Failed { code, .. }) => code,
+		}
 	}
 }

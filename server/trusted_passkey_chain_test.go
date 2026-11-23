@@ -887,7 +887,7 @@ func newTestPasskey(name string) *testPasskey {
 }
 
 func (p *testPasskey) entry() map[string]any {
-	return map[string]any{"credential_id": p.id, "signing_public_key": p.public}
+	return map[string]any{"credential_id": p.id, "chain_signing_public_key": p.public}
 }
 
 // Signs in the r‖s format that Rust and WebCrypto produce.
@@ -941,7 +941,7 @@ func firstStepWithKey(t testing.TB, id, key []byte) []byte {
 	b := marshal(t, map[string]any{
 		"prev": nil,
 		"passkeys": []any{
-			map[string]any{"credential_id": id, "signing_public_key": key},
+			map[string]any{"credential_id": id, "chain_signing_public_key": key},
 		},
 	})
 	return packWithSignatures(t, b, []Signature{{CredentialId: id, Sig: make([]byte, 64)}})

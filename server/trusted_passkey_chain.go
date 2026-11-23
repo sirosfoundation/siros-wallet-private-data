@@ -205,7 +205,7 @@ func (c *TrustedPasskeyChain) Append(
 }
 
 func verifyBodySignature(key Passkey, sig Signature, body []byte) error {
-	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), key.SigningPublicKey)
+	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), key.ChainSigningPublicKey)
 	if err != nil {
 		return err
 	}
@@ -232,8 +232,8 @@ type ParsedStepBody struct {
 }
 
 type Passkey struct {
-	CredentialId     []byte `cbor:"credential_id" json:"credential_id"`
-	SigningPublicKey []byte `cbor:"signing_public_key" json:"signing_public_key"`
+	CredentialId          []byte `cbor:"credential_id" json:"credential_id"`
+	ChainSigningPublicKey []byte `cbor:"chain_signing_public_key" json:"chain_signing_public_key"`
 }
 
 type PackedStep struct {

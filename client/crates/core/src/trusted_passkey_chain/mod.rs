@@ -10,7 +10,7 @@ pub use resources::Error;
 
 pub use chain::{
 	Chain, DataSignature, create_chain, create_next_step_adding_passkey,
-	create_next_step_removing_passkey, load_chain, unlock_passkey,
+	create_next_step_removing_passkey, load_chain, reload_chain, unlock_passkey,
 };
-pub use passkey::{Passkey, Signer};
+pub use passkey::{ChainSigner, DataSigner, Passkey, PasskeySigners};
 pub use step::PackedStep;

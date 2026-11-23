@@ -1,10 +1,12 @@
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
-use super::passkey::{Passkey, Signer};
+use super::passkey::Passkey;
 use super::step::{PackedStep, ParsedStep, StepBody, build_step};
 use crate::deps::crypto::Crypto;
 use crate::trusted_passkey_chain::passkey::SIGN_DATA_LABEL;
 use crate::trusted_passkey_chain::resources::{Error, Result};
+use crate::trusted_passkey_chain::{ChainSigner, DataSigner, PasskeySigners};
 
 #[derive(Default)]
 pub struct Chain {
@@ -80,7 +82,7 @@ impl Chain {
 	pub async fn sign<C: Crypto>(
 		&self,
 		crypto: &C,
-		signer: &Signer,
+		signer: &DataSigner,
 		data: &[u8],
 	) -> Result<DataSignature> {
 		self.check_writable()?;
@@ -135,7 +137,7 @@ impl Chain {
 
 		Ok(
 			crypto
-				.verify(&passkey.signing_public_key, &data, signature)
+				.verify(&passkey.data_signing_public_key, &data, signature)
 				.await?,
 		)
 	}
@@ -167,14 +169,12 @@ impl Chain {
 pub async fn create_chain<C: Crypto>(
 	crypto: &C,
 	passkey: Passkey,
-	signing_key: &[u8],
+	signer: ChainSigner,
 ) -> Result<(Chain, PackedStep)> {
-	let credential_id = passkey.credential_id.clone();
 	let step_body = StepBody {
 		prev: None,
 		passkeys: vec![passkey],
 	};
-	let signer = Signer::new(credential_id, signing_key.to_vec());
 
 	let step = build_step(crypto, &step_body, &[signer]).await?;
 
@@ -196,7 +196,7 @@ pub async fn unlock_passkey<C: Crypto>(
 	steps: &[PackedStep],
 	credential_id: &[u8],
 	prf_output: &[u8],
-) -> Result<(Passkey, Signer, Vec<u8>)> {
+) -> Result<(Passkey, PasskeySigners, Vec<u8>)> {
 	for step in steps {
 		let Ok(parsed) = ParsedStep::parse(step.clone()) else {
 			continue;
@@ -209,10 +209,10 @@ pub async fn unlock_passkey<C: Crypto>(
 		else {
 			continue;
 		};
-		if let Ok((signer, ecdh_private_key)) =
+		if let Ok((signers, ecdh_private_key)) =
 			passkey.unlock(crypto, prf_output).await
 		{
-			return Ok((passkey, signer, ecdh_private_key));
+			return Ok((passkey, signers, ecdh_private_key));
 		}
 	}
 
@@ -241,14 +241,8 @@ pub async fn load_chain<C: Crypto>(
 	append_join_step(crypto, &mut chain, &current_step).await?;
 
 	// 3. call chain.append() for each later step.
-	for (i, step) in future_steps.iter().enumerate() {
-		let result = chain.append(crypto, step.clone()).await;
-		if let Err(error) = result {
-			chain.rejected = future_steps.len() - i;
-			chain.rejected_err = Some(error);
-			break;
-		}
-	}
+	append_future_steps(crypto, &mut chain, future_steps).await;
+
 	// 4. rollback check, if needed
 	if let Some(remembered) = remembered {
 		let step_with_remembered =
@@ -260,15 +254,33 @@ pub async fn load_chain<C: Crypto>(
 	}
 
 	// 5. am I still trusted?
-	if !chain
-		.trusted_passkeys()?
-		.iter()
-		.any(|p| p.credential_id == current_id)
-	{
-		return Err(Error::PasskeyNotTrusted(
-			"this passkey was removed from the chain",
-		));
-	}
+	check_passkey_still_trusted(&chain, current_id)?;
+
+	Ok(chain)
+}
+
+/// Reloads a chain without a passkey unlock, trusting everything up to
+/// the remembered step. Steps after it are checked as in load_chain.
+pub async fn reload_chain<C: Crypto>(
+	crypto: &C,
+	steps: Vec<PackedStep>,
+	current_id: &[u8],
+	remembered: [u8; 32],
+) -> Result<Chain> {
+	// 1. find the remembered step
+	let remembered_step =
+		find_remembered_step(&steps, &remembered).ok_or(Error::RollbackDetected)?;
+	let remembered_and_past_steps = steps[..remembered_step + 1].to_vec();
+	let future_steps = steps[remembered_step + 1..].to_vec();
+
+	// 2. use from_steps for everything up to and including it
+	let mut chain = Chain::from_steps(remembered_and_past_steps)?;
+
+	// 3. append the rest
+	append_future_steps(crypto, &mut chain, future_steps).await;
+
+	// 4. am i still trusted?
+	check_passkey_still_trusted(&chain, current_id)?;
 
 	Ok(chain)
 }
@@ -278,8 +290,8 @@ pub async fn create_next_step_adding_passkey<C: Crypto>(
 	crypto: &C,
 	chain: &Chain,
 	passkey: Passkey,
-	existing_signer: Signer,
-	new_signing_key: &[u8],
+	existing_signer: ChainSigner,
+	new_signer: ChainSigner,
 ) -> Result<PackedStep> {
 	chain.check_writable()?;
 
@@ -298,9 +310,6 @@ pub async fn create_next_step_adding_passkey<C: Crypto>(
 		passkeys,
 	};
 
-	let new_signer =
-		Signer::new(passkey.credential_id.clone(), new_signing_key.to_vec());
-
 	let step =
 		build_step(crypto, &step_body, &[existing_signer, new_signer]).await?;
 
@@ -315,7 +324,7 @@ pub async fn create_next_step_removing_passkey<C: Crypto>(
 	crypto: &C,
 	chain: &Chain,
 	id: &[u8],
-	signer: Signer,
+	signer: ChainSigner,
 ) -> Result<PackedStep> {
 	chain.check_writable()?;
 
@@ -437,7 +446,7 @@ async fn check_new_passkey_signed<C: Crypto>(
 	new_passkey: &Passkey,
 ) -> Result<()> {
 	// reject if the new passkey didn't sign
-	let new_key_signing_key = &new_passkey.signing_public_key;
+	let new_key_signing_key = &new_passkey.chain_signing_public_key;
 	let new_key_signature = next
 		.packed
 		.signatures
@@ -487,7 +496,7 @@ async fn check_signed_by_last_step<C: Crypto>(
 			return Err(Error::InvalidStep("unknown signer"));
 		};
 
-		let current_public_key = &passkey.signing_public_key;
+		let current_public_key = &passkey.chain_signing_public_key;
 
 		let verified = crypto
 			.verify(&current_public_key, &next.packed.body, &signature.sig)
@@ -567,6 +576,53 @@ async fn append_join_step<C: Crypto>(
 	chain.steps.push(parsed);
 
 	Ok(())
+}
+
+/// Append future steps to a chain.
+async fn append_future_steps<C: Crypto>(
+	crypto: &C,
+	chain: &mut Chain,
+	future_steps: Vec<PackedStep>,
+) -> () {
+	for (i, step) in future_steps.iter().enumerate() {
+		let result = chain.append(crypto, step.clone()).await;
+		if let Err(error) = result {
+			chain.rejected = future_steps.len() - i;
+			chain.rejected_err = Some(error);
+			break;
+		}
+	}
+
+	()
+}
+
+/// Check if the current passkey is still trusted in the chain.
+fn check_passkey_still_trusted(chain: &Chain, current_id: &[u8]) -> Result<()> {
+	if !chain
+		.trusted_passkeys()?
+		.iter()
+		.any(|p| p.credential_id == current_id)
+	{
+		return Err(Error::PasskeyNotTrusted(
+			"this passkey was removed from the chain",
+		));
+	}
+	Ok(())
+}
+
+/// Finds the step with the remembered hash
+fn find_remembered_step(
+	steps: &[PackedStep],
+	remembered: &[u8; 32],
+) -> Option<usize> {
+	for (index, step) in steps.iter().enumerate() {
+		let hash = Sha256::digest(&step.body);
+		if hash.to_vec() == remembered {
+			return Some(index);
+		}
+	}
+
+	None
 }
 
 /// A signature over data, with the step it was made under.

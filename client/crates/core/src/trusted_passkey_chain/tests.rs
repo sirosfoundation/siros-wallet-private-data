@@ -121,7 +121,7 @@ mod create_next_step_adding_passkey {
 				&empty,
 				second,
 				signer(1, &first_keys),
-				&second_keys.private,
+				signer(2, &second_keys),
 			)
 			.await;
 
@@ -293,8 +293,8 @@ mod chain_append {
 				&crypto,
 				&chain,
 				b.entry(),
-				a.signer(),
-				&b.keys.private,
+				a.chain_signer(),
+				b.chain_signer(),
 			)
 			.await
 			.unwrap();
@@ -314,10 +314,14 @@ mod chain_append {
 			let s1 = raw_step(&crypto, None, &[&a], &[&a]).await;
 			let s2 = raw_step(&crypto, Some(hash(&s1)), &[&a, &b], &[&a, &b]).await;
 			let mut chain = chain_from(vec![s1, s2]);
-			let step =
-				create_next_step_removing_passkey(&crypto, &chain, &b.id(), a.signer())
-					.await
-					.unwrap();
+			let step = create_next_step_removing_passkey(
+				&crypto,
+				&chain,
+				&b.id(),
+				a.chain_signer(),
+			)
+			.await
+			.unwrap();
 
 			chain.append(&crypto, step).await.unwrap();
 
@@ -402,14 +406,15 @@ mod chain_append {
 			let crypto = crypto();
 			let (mut chain, a) = chain_started_by(&crypto, 1).await;
 			let stranger = member(&crypto, 9).await;
-			let posing_as_a = Signer::new(a.id(), stranger.keys.private.clone());
+			let posing_as_a = ChainSigner::new(a.id(), stranger.keys.private.clone());
 			let body = StepBody {
 				prev: last_hash(&chain),
 				passkeys: vec![a.entry(), stranger.entry()],
 			};
-			let step = build_step(&crypto, &body, &[posing_as_a, stranger.signer()])
-				.await
-				.unwrap();
+			let step =
+				build_step(&crypto, &body, &[posing_as_a, stranger.chain_signer()])
+					.await
+					.unwrap();
 
 			assert_eq!(code(chain.append(&crypto, step).await), "invalid_step");
 		});
@@ -464,16 +469,7 @@ mod chain_append {
 			let s1 = raw_step(&crypto, None, &[&a], &[&a]).await;
 			let s2 = raw_step(&crypto, Some(hash(&s1)), &[&a, &b], &[&a, &b]).await;
 			let mut chain = chain_from(vec![s1, s2]);
-			let replaced_b = Member {
-				entry: Passkey {
-					credential_id: b.id(),
-					..stranger.entry()
-				},
-				keys: KeyPair {
-					private: stranger.keys.private.clone(),
-					public: stranger.keys.public.clone(),
-				},
-			};
+			let replaced_b = stranger.posing_as(b.id());
 			let prev = last_hash(&chain);
 			let step = raw_step(&crypto, prev, &[&a, &replaced_b], &[&a]).await;
 
@@ -492,16 +488,7 @@ mod chain_append {
 			let s1 = raw_step(&crypto, None, &[&a], &[&a]).await;
 			let s2 = raw_step(&crypto, Some(hash(&s1)), &[&a, &b], &[&a, &b]).await;
 			let mut chain = chain_from(vec![s1, s2]);
-			let replaced_b = Member {
-				entry: Passkey {
-					credential_id: b.id(),
-					..stranger.entry()
-				},
-				keys: KeyPair {
-					private: stranger.keys.private.clone(),
-					public: stranger.keys.public.clone(),
-				},
-			};
+			let replaced_b = stranger.posing_as(b.id());
 			let prev = last_hash(&chain);
 			let step =
 				raw_step(&crypto, prev, &[&a, &replaced_b], &[&a, &replaced_b]).await;
@@ -583,16 +570,7 @@ mod load_chain {
 			let crypto = crypto();
 			let c = member(&crypto, 3).await;
 			let stranger = member(&crypto, 9).await;
-			let fake_c = Member {
-				entry: Passkey {
-					credential_id: c.id(),
-					..stranger.entry()
-				},
-				keys: KeyPair {
-					private: stranger.keys.private.clone(),
-					public: stranger.keys.public.clone(),
-				},
-			};
+			let fake_c = stranger.posing_as(c.id());
 			let s1 = raw_step(&crypto, None, &[&fake_c], &[&fake_c]).await;
 
 			let result =
@@ -701,6 +679,93 @@ mod load_chain {
 	}
 }
 
+mod reload_chain {
+	use super::*;
+
+	#[test]
+	fn reloads_the_same_chain_as_load() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, a, _, c) = proposal_example(&crypto).await;
+			let loaded =
+				load_chain(&crypto, steps.clone(), &c.id(), &c.keys.public, None)
+					.await
+					.unwrap();
+			let remembered = last_hash(&loaded).unwrap();
+
+			let reloaded = reload_chain(&crypto, steps, &c.id(), remembered)
+				.await
+				.unwrap();
+
+			assert_eq!(last_hash(&reloaded), last_hash(&loaded));
+			assert_eq!(trusted_ids(&reloaded), vec![a.id(), c.id()]);
+			assert_eq!(reloaded.rejected_steps(), 0);
+		});
+	}
+
+	#[test]
+	fn accepts_valid_steps_after_the_remembered_one() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, a, _, c) = proposal_example(&crypto).await;
+			let step_2 = hash(&steps[1]);
+
+			let chain = reload_chain(&crypto, steps, &c.id(), step_2).await.unwrap();
+
+			assert_eq!(chain.steps.len(), 4);
+			assert_eq!(trusted_ids(&chain), vec![a.id(), c.id()]);
+			assert_eq!(chain.rejected_steps(), 0);
+		});
+	}
+
+	#[test]
+	fn fails_if_the_remembered_step_is_missing() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, _, _, c) = proposal_example(&crypto).await;
+			let step_4 = hash(&steps[3]);
+
+			let result =
+				reload_chain(&crypto, steps[..3].to_vec(), &c.id(), step_4).await;
+
+			assert_eq!(code(result), "rollback_detected");
+		});
+	}
+
+	#[test]
+	fn rejects_a_forged_step_after_the_remembered_one() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (mut steps, a, _, c) = proposal_example(&crypto).await;
+			let step_4 = hash(&steps[3]);
+			let stranger = member(&crypto, 9).await;
+			steps.push(
+				raw_step(&crypto, Some(step_4), &[&a, &c, &stranger], &[&stranger])
+					.await,
+			);
+
+			let chain = reload_chain(&crypto, steps, &c.id(), step_4).await.unwrap();
+
+			assert_eq!(chain.rejected_steps(), 1);
+			assert_eq!(trusted_ids(&chain), vec![a.id(), c.id()]);
+			assert_eq!(code(chain.check_writable()), "steps_rejected");
+		});
+	}
+
+	#[test]
+	fn fails_if_my_passkey_was_removed_after_the_remembered_step() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, _, b, _) = proposal_example(&crypto).await;
+			let step_3 = hash(&steps[2]);
+
+			let result = reload_chain(&crypto, steps, &b.id(), step_3).await;
+
+			assert_eq!(code(result), "passkey_not_trusted");
+		});
+	}
+}
+
 mod chain_rejected_steps {
 	use super::*;
 
@@ -758,8 +823,8 @@ mod chain_rejected_steps {
 				&crypto,
 				&chain,
 				d.entry(),
-				c.signer(),
-				&d.keys.private,
+				c.chain_signer(),
+				d.chain_signer(),
 			)
 			.await;
 
@@ -778,8 +843,8 @@ mod chain_rejected_steps {
 				&crypto,
 				&chain,
 				d.entry(),
-				c.signer(),
-				&d.keys.private,
+				c.chain_signer(),
+				d.chain_signer(),
 			)
 			.await;
 
@@ -793,9 +858,13 @@ mod chain_rejected_steps {
 			let crypto = crypto();
 			let (chain, a, c) = loaded_with_forged_steps(&crypto, 0).await;
 
-			let result =
-				create_next_step_removing_passkey(&crypto, &chain, &a.id(), c.signer())
-					.await;
+			let result = create_next_step_removing_passkey(
+				&crypto,
+				&chain,
+				&a.id(),
+				c.chain_signer(),
+			)
+			.await;
 
 			assert!(result.is_ok());
 		});
@@ -807,9 +876,13 @@ mod chain_rejected_steps {
 			let crypto = crypto();
 			let (chain, a, c) = loaded_with_forged_steps(&crypto, 1).await;
 
-			let result =
-				create_next_step_removing_passkey(&crypto, &chain, &a.id(), c.signer())
-					.await;
+			let result = create_next_step_removing_passkey(
+				&crypto,
+				&chain,
+				&a.id(),
+				c.chain_signer(),
+			)
+			.await;
 
 			assert_eq!(code(result), "steps_rejected");
 		});
@@ -949,7 +1022,10 @@ mod chain_sign {
 			let step_4 = hash(&steps[3]);
 			let chain = chain_from(steps);
 
-			let signed = chain.sign(&crypto, &c.signer(), b"wallet").await.unwrap();
+			let signed = chain
+				.sign(&crypto, &c.data_signer(), b"wallet")
+				.await
+				.unwrap();
 
 			assert_eq!(signed.step_hash, step_4);
 			assert_eq!(signed.credential_id, c.id());
@@ -975,7 +1051,7 @@ mod chain_sign {
 			let (steps, _, b, _) = proposal_example(&crypto).await;
 			let chain = chain_from(steps);
 
-			let result = chain.sign(&crypto, &b.signer(), b"wallet").await;
+			let result = chain.sign(&crypto, &b.data_signer(), b"wallet").await;
 			assert_eq!(code(result), "passkey_not_trusted");
 		});
 	}
@@ -986,7 +1062,7 @@ mod chain_sign {
 			let crypto = crypto();
 			let (chain, _, c) = loaded_with_forged_steps(&crypto, 1).await;
 
-			let result = chain.sign(&crypto, &c.signer(), b"wallet").await;
+			let result = chain.sign(&crypto, &c.data_signer(), b"wallet").await;
 			assert_eq!(code(result), "steps_rejected");
 		});
 	}
@@ -1167,7 +1243,29 @@ mod chain_verify {
 			let step_4 = hash(&steps[3]);
 			let chain = chain_from(steps);
 			let unlabelled = [&step_4[..], b"wallet"].concat();
-			let sig = crypto.sign(&c.keys.private, &unlabelled).await.unwrap();
+			let sig = crypto
+				.sign(&c.data_keys.private, &unlabelled)
+				.await
+				.unwrap();
+
+			assert!(
+				!chain
+					.verify(&crypto, b"wallet", &sig, &c.id(), &step_4)
+					.await
+					.unwrap()
+			);
+		});
+	}
+
+	#[test]
+	fn rejects_a_signature_made_with_the_chain_key() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, _, _, c) = proposal_example(&crypto).await;
+			let step_4 = hash(&steps[3]);
+			let chain = chain_from(steps);
+			let labelled = [SIGN_DATA_LABEL, &step_4[..], b"wallet"].concat();
+			let sig = crypto.sign(&c.keys.private, &labelled).await.unwrap();
 
 			assert!(
 				!chain
@@ -1200,7 +1298,7 @@ mod chain_verify {
 	}
 }
 
-mod signer_sign {
+mod data_signer_sign {
 	use super::*;
 
 	#[test]
@@ -1209,15 +1307,31 @@ mod signer_sign {
 			let crypto = crypto();
 			let c = member(&crypto, 3).await;
 
-			let sig = c.signer().sign(&crypto, b"wallet").await.unwrap();
+			let sig = c.data_signer().sign(&crypto, b"wallet").await.unwrap();
 
 			let labelled = [SIGN_DATA_LABEL, b"wallet"].concat();
 			assert!(
 				crypto
-					.verify(&c.keys.public, &labelled, &sig)
+					.verify(&c.data_keys.public, &labelled, &sig)
 					.await
 					.unwrap()
 			);
+		});
+	}
+}
+
+mod chain_signer_sign {
+	use super::*;
+
+	#[test]
+	fn signs_the_data_without_a_label() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let c = member(&crypto, 3).await;
+
+			let sig = c.chain_signer().sign(&crypto, b"step").await.unwrap();
+
+			assert!(crypto.verify(&c.keys.public, b"step", &sig).await.unwrap());
 		});
 	}
 }
@@ -1235,19 +1349,50 @@ mod passkey_new {
 	}
 
 	#[test]
-	fn signing_key_matches_the_listed_public_key() {
+	fn chain_signing_key_matches_the_listed_public_key() {
 		pollster::block_on(async {
 			let crypto = crypto();
-			let (passkey, signer, _) = new_passkey(&crypto).await;
+			let (passkey, signers, _) = new_passkey(&crypto).await;
 
-			let sig = crypto.sign(&signer.key, b"data").await.unwrap();
+			let sig = signers.chain().sign(&crypto, b"data").await.unwrap();
 
-			assert_eq!(signer.id, CREDENTIAL_ID.to_vec());
+			assert_eq!(signers.chain().id, CREDENTIAL_ID.to_vec());
 			assert!(
 				crypto
-					.verify(&passkey.signing_public_key, b"data", &sig)
+					.verify(&passkey.chain_signing_public_key, b"data", &sig)
 					.await
 					.unwrap()
+			);
+		});
+	}
+
+	#[test]
+	fn data_signing_key_matches_the_listed_public_key() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (passkey, signers, _) = new_passkey(&crypto).await;
+
+			let sig = crypto.sign(&signers.data().key, b"data").await.unwrap();
+
+			assert_eq!(signers.data().id, CREDENTIAL_ID.to_vec());
+			assert!(
+				crypto
+					.verify(&passkey.data_signing_public_key, b"data", &sig)
+					.await
+					.unwrap()
+			);
+		});
+	}
+
+	#[test]
+	fn uses_different_chain_and_data_keys() {
+		pollster::block_on(async {
+			let (passkey, signers, _) = new_passkey(&crypto()).await;
+
+			assert_ne!(signers.chain().key, signers.data().key);
+			assert_ne!(
+				passkey.chain_signing_public_key,
+				passkey.data_signing_public_key
 			);
 		});
 	}
@@ -1280,10 +1425,11 @@ mod passkey_new {
 	#[test]
 	fn never_stores_the_private_keys_in_the_clear() {
 		pollster::block_on(async {
-			let (passkey, signer, ecdh_private) = new_passkey(&crypto()).await;
+			let (passkey, signers, ecdh_private) = new_passkey(&crypto()).await;
 			let packed = pack(&passkey);
 
-			assert!(!contains(&packed, &signer.key));
+			assert!(!contains(&packed, &signers.chain().key));
+			assert!(!contains(&packed, &signers.data().key));
 			assert!(!contains(&packed, &ecdh_private));
 		});
 	}
@@ -1311,8 +1457,8 @@ mod passkey_new {
 
 			assert_ne!(first.hkdf_input, second.hkdf_input);
 			assert_ne!(
-				first.signing_private_key_encrypted,
-				second.signing_private_key_encrypted
+				first.chain_signing_private_key_encrypted,
+				second.chain_signing_private_key_encrypted
 			);
 		});
 	}
@@ -1325,13 +1471,15 @@ mod passkey_unlock {
 	fn returns_the_keys_from_new() {
 		pollster::block_on(async {
 			let crypto = crypto();
-			let (passkey, signer, ecdh_private) = new_passkey(&crypto).await;
+			let (passkey, signers, ecdh_private) = new_passkey(&crypto).await;
 
-			let (unlocked_signer, unlocked_ecdh) =
+			let (unlocked, unlocked_ecdh) =
 				passkey.unlock(&crypto, &PRF_OUTPUT).await.unwrap();
 
-			assert_eq!(unlocked_signer.id, signer.id);
-			assert_eq!(unlocked_signer.key, signer.key);
+			assert_eq!(unlocked.chain().id, signers.chain().id);
+			assert_eq!(unlocked.chain().key, signers.chain().key);
+			assert_eq!(unlocked.data().id, signers.data().id);
+			assert_eq!(unlocked.data().key, signers.data().key);
 			assert_eq!(unlocked_ecdh, ecdh_private);
 		});
 	}
@@ -1342,7 +1490,10 @@ mod passkey_unlock {
 			let crypto = crypto();
 			let (passkey, _, _) = new_passkey(&crypto).await;
 
-			assert_eq!(code(passkey.unlock(&crypto, &[6; 32]).await), "unlock_failed");
+			assert_eq!(
+				code(passkey.unlock(&crypto, &[6; 32]).await),
+				"unlock_failed"
+			);
 		});
 	}
 
@@ -1352,11 +1503,31 @@ mod passkey_unlock {
 			let crypto = crypto();
 			let (passkey, _, _) = new_passkey(&crypto).await;
 			let swapped = Passkey {
-				signing_private_key_encrypted: passkey
+				chain_signing_private_key_encrypted: passkey
 					.ecdh_private_key_encrypted
 					.clone(),
 				ecdh_private_key_encrypted: passkey
-					.signing_private_key_encrypted
+					.chain_signing_private_key_encrypted
+					.clone(),
+				..passkey
+			};
+
+			let result = swapped.unlock(&crypto, &PRF_OUTPUT).await;
+			assert_eq!(code(result), "unlock_failed");
+		});
+	}
+
+	#[test]
+	fn fails_if_the_chain_and_data_keys_are_swapped() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (passkey, _, _) = new_passkey(&crypto).await;
+			let swapped = Passkey {
+				chain_signing_private_key_encrypted: passkey
+					.data_signing_private_key_encrypted
+					.clone(),
+				data_signing_private_key_encrypted: passkey
+					.chain_signing_private_key_encrypted
 					.clone(),
 				..passkey
 			};
@@ -1376,7 +1547,10 @@ mod passkey_unlock {
 				..passkey
 			};
 
-			assert_eq!(code(moved.unlock(&crypto, &PRF_OUTPUT).await), "unlock_failed");
+			assert_eq!(
+				code(moved.unlock(&crypto, &PRF_OUTPUT).await),
+				"unlock_failed"
+			);
 		});
 	}
 
@@ -1400,8 +1574,8 @@ mod passkey_unlock {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let (mut passkey, _, _) = new_passkey(&crypto).await;
-			let last = passkey.signing_private_key_encrypted.len() - 1;
-			passkey.signing_private_key_encrypted[last] ^= 1;
+			let last = passkey.chain_signing_private_key_encrypted.len() - 1;
+			passkey.chain_signing_private_key_encrypted[last] ^= 1;
 
 			let result = passkey.unlock(&crypto, &PRF_OUTPUT).await;
 			assert_eq!(code(result), "unlock_failed");
@@ -1409,13 +1583,29 @@ mod passkey_unlock {
 	}
 
 	#[test]
-	fn fails_if_the_listed_signing_key_is_swapped() {
+	fn fails_if_the_listed_chain_signing_key_is_swapped() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let (passkey, _, _) = new_passkey(&crypto).await;
 			let other = crypto.sign_generate().await.unwrap();
 			let swapped = Passkey {
-				signing_public_key: other.public,
+				chain_signing_public_key: other.public,
+				..passkey
+			};
+
+			let result = swapped.unlock(&crypto, &PRF_OUTPUT).await;
+			assert_eq!(code(result), "unlock_failed");
+		});
+	}
+
+	#[test]
+	fn fails_if_the_listed_data_signing_key_is_swapped() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (passkey, _, _) = new_passkey(&crypto).await;
+			let other = crypto.sign_generate().await.unwrap();
+			let swapped = Passkey {
+				data_signing_public_key: other.public,
 				..passkey
 			};
 
@@ -1453,13 +1643,14 @@ mod unlock_passkey {
 			let s1 = raw_step(&crypto, None, &[&a], &[&a]).await;
 			let s2 = raw_step(&crypto, Some(hash(&s1)), &[&a, &b], &[&a, &b]).await;
 
-			let (passkey, signer, _) =
+			let (passkey, signers, _) =
 				unlock_passkey(&crypto, &[s1, s2], &b.id(), &PRF_OUTPUT)
 					.await
 					.unwrap();
 
 			assert_eq!(passkey.credential_id, b.id());
-			assert_eq!(signer.key, b.keys.private);
+			assert_eq!(signers.chain().key, b.keys.private);
+			assert_eq!(signers.data().key, b.data_keys.private);
 		});
 	}
 
@@ -1495,25 +1686,17 @@ mod unlock_passkey {
 			let crypto = crypto();
 			let c = real_member(&crypto, 3).await;
 			let stranger = real_member(&crypto, 9).await;
-			let fake_c = Member {
-				entry: Passkey {
-					credential_id: c.id(),
-					..stranger.entry()
-				},
-				keys: KeyPair {
-					private: stranger.keys.private.clone(),
-					public: stranger.keys.public.clone(),
-				},
-			};
+			let fake_c = stranger.posing_as(c.id());
 			let s1 = raw_step(&crypto, None, &[&fake_c], &[&fake_c]).await;
 			let s2 = raw_step(&crypto, Some(hash(&s1)), &[&c], &[&c]).await;
 
-			let (_, signer, _) =
+			let (_, signers, _) =
 				unlock_passkey(&crypto, &[s1, s2], &c.id(), &PRF_OUTPUT)
 					.await
 					.unwrap();
 
-			assert_eq!(signer.key, c.keys.private);
+			assert_eq!(signers.chain().key, c.keys.private);
+			assert_eq!(signers.data().key, c.data_keys.private);
 		});
 	}
 }
@@ -1557,8 +1740,10 @@ fn passkey(id: u8) -> Passkey {
 		credential_id: vec![id; 16],
 		prf_input: vec![id; 32],
 		hkdf_input: vec![id; 32],
-		signing_public_key: vec![id; 65],
-		signing_private_key_encrypted: vec![id; 60],
+		chain_signing_public_key: vec![id; 65],
+		chain_signing_private_key_encrypted: vec![id; 60],
+		data_signing_public_key: vec![id; 65],
+		data_signing_private_key_encrypted: vec![id; 60],
 		ecdh_public_key: vec![id; 65],
 		ecdh_private_key_encrypted: vec![id; 60],
 	}
@@ -1575,12 +1760,12 @@ fn signature(id: u8) -> Signature {
 async fn passkey_with_keys(crypto: &TestCrypto, id: u8) -> (Passkey, KeyPair) {
 	let keys = crypto.sign_generate().await.unwrap();
 	let mut entry = passkey(id);
-	entry.signing_public_key = keys.public.clone();
+	entry.chain_signing_public_key = keys.public.clone();
 	(entry, keys)
 }
 
-fn signer(id: u8, keys: &KeyPair) -> Signer {
-	Signer::new(vec![id; 16], keys.private.clone())
+fn signer(id: u8, keys: &KeyPair) -> ChainSigner {
+	ChainSigner::new(vec![id; 16], keys.private.clone())
 }
 
 /// A new chain with passkey 1, the step it returned, and passkey 1's keys.
@@ -1589,7 +1774,7 @@ async fn one_passkey_chain(
 ) -> (Chain, PackedStep, KeyPair) {
 	let (first, keys) = passkey_with_keys(crypto, 1).await;
 	let (chain, packed) =
-		create_chain(crypto, first, &keys.private).await.unwrap();
+		create_chain(crypto, first, signer(1, &keys)).await.unwrap();
 	(chain, packed, keys)
 }
 
@@ -1604,7 +1789,7 @@ async fn adding_step(
 		&chain,
 		second,
 		signer(1, &first_keys),
-		&second_keys.private,
+		signer(2, &second_keys),
 	)
 	.await
 	.unwrap();
@@ -1669,9 +1854,11 @@ async fn verifies(
 }
 
 /// A passkey with real signing keys, for building chains by hand.
+/// `keys` is the chain signing key pair, `data_keys` the data signing one.
 struct Member {
 	entry: Passkey,
 	keys: KeyPair,
+	data_keys: KeyPair,
 }
 
 impl Member {
@@ -1683,19 +1870,48 @@ impl Member {
 		self.entry.credential_id.clone()
 	}
 
-	fn signer(&self) -> Signer {
-		Signer::new(self.id(), self.keys.private.clone())
+	fn chain_signer(&self) -> ChainSigner {
+		ChainSigner::new(self.id(), self.keys.private.clone())
+	}
+
+	fn data_signer(&self) -> DataSigner {
+		DataSigner::new(self.id(), self.data_keys.private.clone())
+	}
+
+	/// This member's keys and entry, listed under another credential ID.
+	fn posing_as(&self, id: Vec<u8>) -> Member {
+		Member {
+			entry: Passkey {
+				credential_id: id,
+				..self.entry()
+			},
+			keys: copy_keys(&self.keys),
+			data_keys: copy_keys(&self.data_keys),
+		}
 	}
 }
 
 async fn member(crypto: &TestCrypto, id: u8) -> Member {
-	let (entry, keys) = passkey_with_keys(crypto, id).await;
-	Member { entry, keys }
+	let (mut entry, keys) = passkey_with_keys(crypto, id).await;
+	let data_keys = crypto.sign_generate().await.unwrap();
+	entry.data_signing_public_key = data_keys.public.clone();
+	Member {
+		entry,
+		keys,
+		data_keys,
+	}
+}
+
+fn copy_keys(keys: &KeyPair) -> KeyPair {
+	KeyPair {
+		private: keys.private.clone(),
+		public: keys.public.clone(),
+	}
 }
 
 async fn chain_started_by(crypto: &TestCrypto, id: u8) -> (Chain, Member) {
 	let first = member(crypto, id).await;
-	let (chain, _) = create_chain(crypto, first.entry(), &first.keys.private)
+	let (chain, _) = create_chain(crypto, first.entry(), first.chain_signer())
 		.await
 		.unwrap();
 	(chain, first)
@@ -1712,7 +1928,8 @@ async fn raw_step(
 		prev,
 		passkeys: listed.iter().map(|m| m.entry()).collect(),
 	};
-	let signers: Vec<Signer> = signed_by.iter().map(|m| m.signer()).collect();
+	let signers: Vec<ChainSigner> =
+		signed_by.iter().map(|m| m.chain_signer()).collect();
 	build_step(crypto, &body, &signers).await.unwrap()
 }
 
@@ -1754,7 +1971,9 @@ fn trusted_ids(chain: &Chain) -> Vec<Vec<u8>> {
 }
 
 /// A real passkey made with `Passkey::new` from the fixed test inputs.
-async fn new_passkey(crypto: &TestCrypto) -> (Passkey, Signer, Vec<u8>) {
+async fn new_passkey(
+	crypto: &TestCrypto,
+) -> (Passkey, PasskeySigners, Vec<u8>) {
 	Passkey::new(
 		crypto,
 		CREDENTIAL_ID.to_vec(),
@@ -1804,7 +2023,7 @@ async fn sign_under(
 	data: &[u8],
 ) -> Vec<u8> {
 	let signed = [&step[..], data].concat();
-	member.signer().sign(crypto, &signed).await.unwrap()
+	member.data_signer().sign(crypto, &signed).await.unwrap()
 }
 
 /// The error code of a result that should have failed.
@@ -1817,16 +2036,21 @@ fn code<T>(result: Result<T, Error>) -> &'static str {
 
 /// Like `member(id)`, but made with `Passkey::new`, so it unlocks with `PRF_OUTPUT`.
 async fn real_member(crypto: &TestCrypto, id: u8) -> Member {
-	let (entry, signer, _) =
+	let (entry, signers, _) =
 		Passkey::new(crypto, vec![id; 16], PRF_INPUT.to_vec(), &PRF_OUTPUT)
 			.await
 			.unwrap();
-	let public = entry.signing_public_key.clone();
+	let keys = KeyPair {
+		private: signers.chain().key.clone(),
+		public: entry.chain_signing_public_key.clone(),
+	};
+	let data_keys = KeyPair {
+		private: signers.data().key.clone(),
+		public: entry.data_signing_public_key.clone(),
+	};
 	Member {
 		entry,
-		keys: KeyPair {
-			private: signer.key,
-			public,
-		},
+		keys,
+		data_keys,
 	}
 }

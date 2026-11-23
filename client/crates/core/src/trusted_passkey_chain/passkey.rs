@@ -19,10 +19,16 @@ pub struct Passkey {
 	pub(super) hkdf_input: Vec<u8>,
 
 	#[serde(with = "serde_bytes")]
-	pub(super) signing_public_key: Vec<u8>,
+	pub(super) chain_signing_public_key: Vec<u8>,
 
 	#[serde(with = "serde_bytes")]
-	pub(super) signing_private_key_encrypted: Vec<u8>,
+	pub(super) chain_signing_private_key_encrypted: Vec<u8>,
+
+	#[serde(with = "serde_bytes")]
+	pub(super) data_signing_public_key: Vec<u8>,
+
+	#[serde(with = "serde_bytes")]
+	pub(super) data_signing_private_key_encrypted: Vec<u8>,
 
 	#[serde(with = "serde_bytes")]
 	pub(super) ecdh_public_key: Vec<u8>,
@@ -40,17 +46,23 @@ impl Passkey {
 		credential_id: Vec<u8>,
 		prf_input: Vec<u8>,
 		prf_output: &[u8],
-	) -> Result<(Self, Signer, Vec<u8>)> {
-		let signing = crypto.sign_generate().await?;
+	) -> Result<(Self, PasskeySigners, Vec<u8>)> {
+		let chain_signing = crypto.sign_generate().await?;
+		let data_signing = crypto.sign_generate().await?;
 		let ecdh = crypto.ecdh_generate().await?;
 
 		// fresh salt for HKDF, stored so we can derive the same key later
 		let hkdf_input = crypto.random(32).await?;
 		let wrapping_key = crypto.hkdf(prf_output, &hkdf_input, HKDF_INFO).await?;
 
-		let signing_aad = derive_aad(&credential_id, b"sign");
-		let signing_private_key_encrypted = crypto
-			.encrypt(&wrapping_key, &signing.private, &signing_aad)
+		let chain_signing_aad = derive_aad(&credential_id, b"chain-sign");
+		let chain_signing_private_key_encrypted = crypto
+			.encrypt(&wrapping_key, &chain_signing.private, &chain_signing_aad)
+			.await?;
+
+		let data_signing_aad = derive_aad(&credential_id, b"data-sign");
+		let data_signing_private_key_encrypted = crypto
+			.encrypt(&wrapping_key, &data_signing.private, &data_signing_aad)
 			.await?;
 
 		let ecdh_aad = derive_aad(&credential_id, b"ecdh");
@@ -62,17 +74,22 @@ impl Passkey {
 			credential_id: credential_id.clone(),
 			prf_input,
 			hkdf_input,
-			signing_public_key: signing.public,
-			signing_private_key_encrypted,
+			chain_signing_public_key: chain_signing.public,
+			chain_signing_private_key_encrypted,
+			data_signing_public_key: data_signing.public,
+			data_signing_private_key_encrypted,
 			ecdh_public_key: ecdh.public,
 			ecdh_private_key_encrypted,
 		};
 
-		let signer = Signer::new(credential_id, signing.private);
+		let signers = PasskeySigners::new(
+			ChainSigner::new(credential_id.clone(), chain_signing.private),
+			DataSigner::new(credential_id.clone(), data_signing.private),
+		);
 
 		let ecdh_private_key = ecdh.private;
 
-		Ok((passkey, signer, ecdh_private_key))
+		Ok((passkey, signers, ecdh_private_key))
 	}
 
 	/// Unlock the passkey to get signing and ECDH keys.
@@ -80,29 +97,59 @@ impl Passkey {
 		&self,
 		crypto: &C,
 		prf_output: &[u8],
-	) -> Result<(Signer, Vec<u8>)> {
+	) -> Result<(PasskeySigners, Vec<u8>)> {
 		let wrapping_key =
 			crypto.hkdf(prf_output, &self.hkdf_input, HKDF_INFO).await?;
 
-		// decrypt signing key
-		let signing_aad = derive_aad(&self.credential_id, b"sign");
-		let private_signing_key = crypto
+		// decrypt chain signing key
+		let chain_signing_aad = derive_aad(&self.credential_id, b"chain-sign");
+		let private_chain_signing_key = crypto
 			.decrypt(
 				&wrapping_key,
-				&self.signing_private_key_encrypted,
-				&signing_aad,
+				&self.chain_signing_private_key_encrypted,
+				&chain_signing_aad,
 			)
 			.await
-			.map_err(|_| Error::UnlockFailed("can't decrypt the signing key"))?;
+			.map_err(|_| {
+				Error::UnlockFailed("can't decrypt the chain signing key")
+			})?;
 
-		// make sure private signing key matches public signing key
-		let input = derive_aad(&self.credential_id, b"sign-test");
-		let signature = crypto.sign(&private_signing_key, &input).await?;
-		let sign_result = crypto
-			.verify(&self.signing_public_key, &input, &signature)
+		// make sure private chain signing key matches public signing key
+		let chain_input = derive_aad(&self.credential_id, b"chain-sign-test");
+		let chain_signature = crypto
+			.sign(&private_chain_signing_key, &chain_input)
 			.await?;
-		if !sign_result {
-			return Err(Error::UnlockFailed("signing key doesn't match"));
+		let chain_sign_result = crypto
+			.verify(
+				&self.chain_signing_public_key,
+				&chain_input,
+				&chain_signature,
+			)
+			.await?;
+		if !chain_sign_result {
+			return Err(Error::UnlockFailed("chain signing key doesn't match"));
+		}
+
+		// decrypt data signing key
+		let data_signing_aad = derive_aad(&self.credential_id, b"data-sign");
+		let private_data_signing_key = crypto
+			.decrypt(
+				&wrapping_key,
+				&self.data_signing_private_key_encrypted,
+				&data_signing_aad,
+			)
+			.await
+			.map_err(|_| Error::UnlockFailed("can't decrypt the data signing key"))?;
+
+		// make sure private data signing key matches public signing key
+		let data_input = derive_aad(&self.credential_id, b"data-sign-test");
+		let data_signature =
+			crypto.sign(&private_data_signing_key, &data_input).await?;
+		let data_sign_result = crypto
+			.verify(&self.data_signing_public_key, &data_input, &data_signature)
+			.await?;
+		if !data_sign_result {
+			return Err(Error::UnlockFailed("data signing key doesn't match"));
 		}
 
 		// decrypt ECDH key
@@ -124,18 +171,24 @@ impl Passkey {
 			return Err(Error::UnlockFailed("ECDH key doesn't match"));
 		}
 
-		Ok((
-			Signer::new(self.credential_id.clone(), private_signing_key),
-			private_ecdh_key,
-		))
+		let signers = PasskeySigners::new(
+			ChainSigner::new(self.credential_id.clone(), private_chain_signing_key),
+			DataSigner::new(self.credential_id.clone(), private_data_signing_key),
+		);
+
+		Ok((signers, private_ecdh_key))
 	}
 
 	pub fn credential_id(&self) -> &Vec<u8> {
 		&self.credential_id
 	}
 
-	pub fn signing_public_key(&self) -> &Vec<u8> {
-		&self.signing_public_key
+	pub fn chain_signing_public_key(&self) -> &Vec<u8> {
+		&self.chain_signing_public_key
+	}
+
+	pub fn data_signing_public_key(&self) -> &Vec<u8> {
+		&self.data_signing_public_key
 	}
 
 	pub fn ecdh_public_key(&self) -> &Vec<u8> {
@@ -144,12 +197,51 @@ impl Passkey {
 }
 
 #[derive(Clone)]
-pub struct Signer {
+pub struct PasskeySigners {
+	chain: ChainSigner,
+	data: DataSigner,
+}
+
+impl PasskeySigners {
+	pub fn new(chain: ChainSigner, data: DataSigner) -> Self {
+		Self { chain, data }
+	}
+
+	pub fn chain(&self) -> &ChainSigner {
+		&self.chain
+	}
+	pub fn data(&self) -> &DataSigner {
+		&self.data
+	}
+}
+
+#[derive(Clone)]
+pub struct ChainSigner {
 	pub(super) id: Vec<u8>,
 	pub(super) key: Vec<u8>,
 }
 
-impl Signer {
+impl ChainSigner {
+	pub fn new(id: Vec<u8>, key: Vec<u8>) -> Self {
+		Self { id, key }
+	}
+
+	pub(super) async fn sign<C: Crypto>(
+		&self,
+		crypto: &C,
+		data: &[u8],
+	) -> Result<Vec<u8>> {
+		Ok(crypto.sign(&self.key, data).await?)
+	}
+}
+
+#[derive(Clone)]
+pub struct DataSigner {
+	pub(super) id: Vec<u8>,
+	pub(super) key: Vec<u8>,
+}
+
+impl DataSigner {
 	pub fn new(id: Vec<u8>, key: Vec<u8>) -> Self {
 		Self { id, key }
 	}
