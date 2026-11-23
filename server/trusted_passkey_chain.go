@@ -6,13 +6,9 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/sha256"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"math/big"
-	"net/http"
-	"strings"
 
 	cbor "github.com/fxamacker/cbor/v2"
 )
@@ -23,29 +19,6 @@ const ChainStepSizeLimit = 64 << 10
 // signature can't be reused as any other kind of signature. Must match
 // SIGN_STEP_LABEL in the Rust client.
 var StepSignLabel = []byte("wallet-step-v1")
-
-// Client errors
-var (
-	ErrStepNotNext         = errors.New("step is not next")
-	ErrStepTooLarge        = errors.New("step too large")
-	ErrStepUnmarshal       = errors.New("step cant be unmarshaled")
-	ErrStepBodyUnmarshal   = errors.New("step body cant be unmarshaled")
-	ErrStepNotEnoughSigs   = errors.New("step needs at least 1 signature")
-	ErrStepIsFirstWithPrev = errors.New("step is first but has prev")
-	ErrPrevMismatch        = errors.New("prev doesn't match")
-	ErrStepMissingPrev     = errors.New("step missing prev")
-	ErrStepNotSignedByPrev = errors.New("step not signed by a passkey from the previous step")
-	ErrStepBadSignature    = errors.New("step has an invalid signature")
-	ErrStepAlreadyAppended = errors.New("step is already in the chain")
-	ErrUnauthorized        = errors.New("unauthorized")
-	ErrMethodNotAllowed    = errors.New("method not allowed")
-)
-
-// Server errors
-var (
-	ErrStoredStepCorrupt = errors.New("stored step corrupt")
-	ErrCouldntGetSteps   = errors.New("couldn't get steps")
-)
 
 type TrustedPasskeyChainStorage interface {
 	// Steps returns the account's steps, oldest first.
@@ -192,7 +165,7 @@ func (c *TrustedPasskeyChain) Append(
 			}
 
 			// also verify the signatures
-			err = verifyBodySignature(passkey, sig, packedStep.Body)
+			err = passkey.VerifyChainSignature(StepSignLabel, packedStep.Body, sig.Sig)
 			if err != nil {
 				return ErrStepBadSignature
 			}
@@ -209,36 +182,47 @@ func (c *TrustedPasskeyChain) Append(
 	return c.storage.Append(ctx, account, n, step)
 }
 
-func verifyBodySignature(key Passkey, sig Signature, body []byte) error {
-	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), key.ChainSigningPublicKey)
-	if err != nil {
-		return err
-	}
-
-	hash := sha256.Sum256(append(append([]byte{}, StepSignLabel...), body...))
-
-	if len(sig.Sig) != 64 {
-		return ErrStepBadSignature
-	}
-
-	r := new(big.Int).SetBytes(sig.Sig[:len(sig.Sig)/2])
-	s := new(big.Int).SetBytes(sig.Sig[len(sig.Sig)/2:])
-
-	ok := ecdsa.Verify(pub, hash[:], r, s)
-	if !ok {
-		return ErrStepBadSignature
-	}
-	return nil
-}
-
 type ParsedStepBody struct {
 	Prev     *[32]byte `cbor:"prev" json:"prev"`
 	Passkeys []Passkey `cbor:"passkeys" json:"passkeys"`
 }
 
+func (b *ParsedStepBody) FindPasskey(id []byte) *Passkey {
+	for _, pk := range b.Passkeys {
+		if bytes.Equal(pk.CredentialId, id) {
+			return &pk
+		}
+	}
+	return nil
+}
+
 type Passkey struct {
 	CredentialId          []byte `cbor:"credential_id" json:"credential_id"`
 	ChainSigningPublicKey []byte `cbor:"chain_signing_public_key" json:"chain_signing_public_key"`
+}
+
+// checks an r‖s signature over label || data, made with the passkey's
+// chain signing key.
+// The label must match the one the client signed with.
+func (p *Passkey) VerifyChainSignature(label, data, sig []byte) error {
+	if len(sig) != 64 {
+		return errBadSignature
+	}
+
+	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), p.ChainSigningPublicKey)
+	if err != nil {
+		return errBadSignature
+	}
+
+	hash := sha256.Sum256(append(append([]byte{}, label...), data...))
+
+	r := new(big.Int).SetBytes(sig[:32])
+	s := new(big.Int).SetBytes(sig[32:])
+
+	if !ecdsa.Verify(pub, hash[:], r, s) {
+		return errBadSignature
+	}
+	return nil
 }
 
 type PackedStep struct {
@@ -249,53 +233,4 @@ type PackedStep struct {
 type Signature struct {
 	CredentialId []byte `cbor:"credential_id" json:"credential_id"`
 	Sig          []byte `cbor:"sig" json:"sig"`
-}
-
-// What a client gets back for each error: a status and a fixed code to match on.
-// Anything not listed is a 500 "internal_error", without details.
-var errorResponses = []struct {
-	err    error
-	status int
-	code   string
-}{
-	{ErrStepNotNext, http.StatusConflict, "step_not_next"},
-	{ErrPrevMismatch, http.StatusConflict, "prev_mismatch"},
-	{ErrStepAlreadyAppended, http.StatusConflict, "step_already_appended"},
-	{ErrStepTooLarge, http.StatusRequestEntityTooLarge, "step_too_large"},
-	{ErrStepUnmarshal, http.StatusBadRequest, "step_unreadable"},
-	{ErrStepBodyUnmarshal, http.StatusBadRequest, "step_body_unreadable"},
-	{ErrStepNotEnoughSigs, http.StatusBadRequest, "step_unsigned"},
-	{ErrStepIsFirstWithPrev, http.StatusBadRequest, "first_step_has_prev"},
-	{ErrStepMissingPrev, http.StatusBadRequest, "step_missing_prev"},
-	{ErrStepNotSignedByPrev, http.StatusBadRequest, "step_not_signed_by_prev"},
-	{ErrStepBadSignature, http.StatusBadRequest, "step_bad_signature"},
-	{ErrUnauthorized, http.StatusUnauthorized, "unauthorized"},
-	{ErrMethodNotAllowed, http.StatusMethodNotAllowed, "method_not_allowed"},
-}
-
-func MapError(err error) (status int, code string) {
-	for _, r := range errorResponses {
-		if errors.Is(err, r.err) {
-			return r.status, r.code
-		}
-	}
-	return http.StatusInternalServerError, "internal_error"
-}
-
-// WriteError answers with {"error": "<code>"}, in CBOR if the request accepts
-// it, otherwise JSON.
-func WriteError(w http.ResponseWriter, r *http.Request, err error) {
-	status, code := MapError(err)
-	body := map[string]string{"error": code}
-
-	var data []byte
-	if strings.Contains(r.Header.Get("Accept"), "application/cbor") {
-		w.Header().Set("Content-Type", "application/cbor")
-		data, _ = cbor.Marshal(body)
-	} else {
-		w.Header().Set("Content-Type", "application/json")
-		data, _ = json.Marshal(body)
-	}
-	w.WriteHeader(status)
-	w.Write(data)
 }
