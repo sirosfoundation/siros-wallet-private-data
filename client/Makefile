@@ -1,4 +1,4 @@
-.PHONY: build build-web test
+.PHONY: build build-web test format
 
 build: build-web
 
@@ -8,3 +8,6 @@ build-web:
 
 test:
 	cargo test -p siros-wallet-private-data -p siros-wallet-private-data-web -p siros-wallet-private-data-uniffi
+
+format:
+	cargo fmt

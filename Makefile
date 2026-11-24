@@ -1,4 +1,4 @@
-.PHONY: test test-client test-server test-fuzz build-client changeset prerelease-enter prerelease-exit version tag
+.PHONY: test test-client test-server test-fuzz build-client changeset prerelease-enter prerelease-exit version tag format
 
 test: test-client test-server
 
@@ -13,6 +13,10 @@ test-server-fuzz:
 
 build-client:
 	$(MAKE) -C client build
+
+format:
+	$(MAKE) -C client format
+	$(MAKE) -C server format
 
 changeset:
 	pnpm exec changeset add
