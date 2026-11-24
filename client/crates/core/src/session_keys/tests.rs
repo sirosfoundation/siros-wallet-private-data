@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use super::Error;
 use super::keys::Keys;
 use super::permit::Permit;
+use super::signature::{DataSignature, sign, verify};
 use crate::deps::crypto::Crypto;
 use crate::deps::test_clock::TestClock;
 use crate::deps::test_crypto::TestCrypto;
@@ -12,7 +13,7 @@ use crate::resources::CoreError;
 use crate::trusted_passkey_chain::{
 	Chain, ChainSigner, Passkey, PasskeySigners, create_chain,
 	create_next_step_adding_passkey, create_next_step_removing_passkey,
-	load_chain, permit_signed_bytes,
+	load_chain, permit_signed_bytes, reload_chain,
 };
 
 const NOW: u64 = 1_800_000_000;
@@ -1115,6 +1116,737 @@ mod session_permit_matches {
 	}
 }
 
+mod data_signature_sign {
+	use super::*;
+
+	#[test]
+	fn signs_under_the_chains_last_step() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+
+			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
+
+			assert_eq!(signed.step_hash, chain.head_hash().unwrap());
+			let data = verify(
+				&crypto,
+				&chain,
+				&permit,
+				&signed.step_hash,
+				b"wallet",
+				&signed.signature,
+			)
+			.await
+			.unwrap();
+			assert_eq!(data.credential_id(), &a.id());
+		});
+	}
+
+	#[test]
+	fn covers_the_label_the_data_the_step_and_the_permit() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+
+			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
+
+			let expected = data_bytes(&signed.step_hash, &permit.hash(), b"wallet");
+			assert!(
+				crypto
+					.verify(keys.signing_public_key(), &expected, &signed.signature)
+					.await
+					.unwrap()
+			);
+		});
+	}
+
+	#[test]
+	fn is_made_with_the_session_key_not_the_passkeys_chain_key() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+
+			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
+
+			let expected = data_bytes(&signed.step_hash, &permit.hash(), b"wallet");
+			assert!(
+				!crypto
+					.verify(
+						a.passkey.chain_signing_public_key(),
+						&expected,
+						&signed.signature
+					)
+					.await
+					.unwrap()
+			);
+		});
+	}
+
+	#[test]
+	fn signs_empty_data() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+
+			let signed = sign_now(&crypto, &chain, &keys, &permit, b"").await;
+
+			assert!(
+				verify(&crypto, &chain, &permit, &signed.step_hash, b"", &signed.signature)
+					.await
+					.is_ok()
+			);
+		});
+	}
+
+	#[test]
+	fn signs_under_the_new_head_after_a_step_is_added() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let b = member(&crypto, 2).await;
+			let mut chain = chain_started_by(&crypto, &a).await;
+			let step_1 = chain.head_hash().unwrap();
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+			add(&crypto, &mut chain, &a, &b).await;
+
+			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
+
+			assert_ne!(signed.step_hash, step_1);
+			assert_eq!(signed.step_hash, chain.head_hash().unwrap());
+		});
+	}
+
+	#[test]
+	fn works_on_a_chain_reloaded_without_a_passkey() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+			let reloaded = reload_chain(
+				&crypto,
+				chain.packed_steps(),
+				&a.id(),
+				chain.head_hash().unwrap(),
+			)
+			.await
+			.unwrap();
+
+			let signed = sign_now(&crypto, &reloaded, &keys, &permit, b"wallet").await;
+
+			assert!(
+				verify(
+					&crypto,
+					&reloaded,
+					&permit,
+					&signed.step_hash,
+					b"wallet",
+					&signed.signature
+				)
+				.await
+				.is_ok()
+			);
+		});
+	}
+
+	#[test]
+	fn refuses_when_steps_were_rejected() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (rejected, a) = chain_with_a_rejected_step(&crypto).await;
+			let clean = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &clean, &a).await;
+
+			let result =
+				sign(&crypto, &clock(), &rejected, &keys, &permit, b"wallet").await;
+
+			assert_eq!(code(result), "steps_rejected");
+		});
+	}
+
+	#[test]
+	fn refuses_a_permit_for_other_keys() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (_, permit) = session(&crypto, &chain, &a).await;
+			let other = Keys::generate(&crypto).await.unwrap();
+
+			let result =
+				sign(&crypto, &clock(), &chain, &other, &permit, b"wallet").await;
+
+			assert_eq!(code(result), "invalid_permit");
+		});
+	}
+
+	#[test]
+	fn refuses_a_permit_that_has_expired() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+
+			let result = sign(
+				&crypto,
+				&TestClock(EXPIRES_AT + 1),
+				&chain,
+				&keys,
+				&permit,
+				b"wallet",
+			)
+			.await;
+
+			assert_eq!(code(result), "permit_expired");
+		});
+	}
+
+	#[test]
+	fn still_signs_in_the_permits_last_second() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+
+			let result = sign(
+				&crypto,
+				&TestClock(EXPIRES_AT),
+				&chain,
+				&keys,
+				&permit,
+				b"wallet",
+			)
+			.await;
+
+			assert!(result.is_ok());
+		});
+	}
+
+	#[test]
+	fn refuses_when_the_permits_passkey_was_removed() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let b = member(&crypto, 2).await;
+			let mut chain = chain_started_by(&crypto, &a).await;
+			add(&crypto, &mut chain, &a, &b).await;
+			let (keys, permit) = session(&crypto, &chain, &b).await;
+			remove(&crypto, &mut chain, &a, &b).await;
+
+			let result =
+				sign(&crypto, &clock(), &chain, &keys, &permit, b"wallet").await;
+
+			assert_eq!(code(result), "passkey_not_trusted");
+		});
+	}
+
+	#[test]
+	fn refuses_a_permit_from_a_passkey_never_in_the_chain() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let stranger = member(&crypto, 9).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let strangers_chain = chain_started_by(&crypto, &stranger).await;
+			let (keys, permit) = session(&crypto, &strangers_chain, &stranger).await;
+
+			let result =
+				sign(&crypto, &clock(), &chain, &keys, &permit, b"wallet").await;
+
+			assert_eq!(code(result), "passkey_not_trusted");
+		});
+	}
+
+	#[test]
+	fn refuses_a_forged_permit_naming_its_keys() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+			let mut raw = raw(&permit);
+			raw.signature = vec![0; 64];
+
+			let result =
+				sign(&crypto, &clock(), &chain, &keys, &from_raw(&raw), b"wallet").await;
+
+			assert_eq!(code(result), "invalid_permit");
+		});
+	}
+
+	#[test]
+	fn refuses_a_permit_signed_by_another_key_under_a_trusted_id() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+			let wrong_key = crypto.sign_generate().await.unwrap();
+			let mut raw = raw(&permit);
+			raw.signature = crypto
+				.sign(&wrong_key.private, &permit_signed_bytes(&raw.data))
+				.await
+				.unwrap();
+
+			let result =
+				sign(&crypto, &clock(), &chain, &keys, &from_raw(&raw), b"wallet").await;
+
+			assert_eq!(code(result), "invalid_permit");
+		});
+	}
+
+	#[test]
+	fn refuses_a_permit_changed_after_signing() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+			let changed = with_data(&permit, |d| d.expires_at += 1);
+
+			let result =
+				sign(&crypto, &clock(), &chain, &keys, &changed, b"wallet").await;
+
+			assert_eq!(code(result), "invalid_permit");
+		});
+	}
+}
+
+mod data_signature_verify {
+	use super::*;
+
+	#[test]
+	fn returns_what_the_permit_says() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
+
+			let data = verify(
+				&crypto,
+				&chain,
+				&permit,
+				&signed.step_hash,
+				b"wallet",
+				&signed.signature,
+			)
+			.await
+			.unwrap();
+
+			assert_eq!(data.credential_id(), &a.id());
+			assert_eq!(data.signing_public_key(), keys.signing_public_key());
+			assert_eq!(data.ecdh_public_key(), keys.ecdh_public_key());
+			assert_eq!(data.expires_at(), EXPIRES_AT);
+		});
+	}
+
+	#[test]
+	fn rejects_different_data() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
+
+			let result = verify(
+				&crypto,
+				&chain,
+				&permit,
+				&signed.step_hash,
+				b"forged",
+				&signed.signature,
+			)
+			.await;
+
+			assert_eq!(code(result), "invalid_signature");
+		});
+	}
+
+	/// The passkey is still trusted in the later step, so only the step in the
+	/// signed bytes stops this.
+	#[test]
+	fn rejects_a_signature_moved_to_a_later_step() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let b = member(&crypto, 2).await;
+			let mut chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
+			add(&crypto, &mut chain, &a, &b).await;
+			let step_2 = chain.head_hash().unwrap();
+
+			let moved =
+				verify(&crypto, &chain, &permit, &step_2, b"wallet", &signed.signature)
+					.await;
+			let original = verify(
+				&crypto,
+				&chain,
+				&permit,
+				&signed.step_hash,
+				b"wallet",
+				&signed.signature,
+			)
+			.await;
+
+			assert_eq!(code(moved), "invalid_signature");
+			assert!(original.is_ok());
+		});
+	}
+
+	/// Both permits name the same session key, so only the permit in the signed
+	/// bytes stops this.
+	#[test]
+	fn rejects_a_signature_moved_to_another_permit_for_the_same_keys() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+			let other_permit = Permit::create(
+				&crypto,
+				&TestClock(NOW + 1),
+				&chain,
+				a.signers.chain(),
+				&keys,
+				VALID_FOR,
+			)
+			.await
+			.unwrap();
+			assert_ne!(other_permit.hash(), permit.hash());
+			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
+
+			let result = verify(
+				&crypto,
+				&chain,
+				&other_permit,
+				&signed.step_hash,
+				b"wallet",
+				&signed.signature,
+			)
+			.await;
+
+			assert_eq!(code(result), "invalid_signature");
+		});
+	}
+
+	#[test]
+	fn rejects_a_signature_claimed_by_another_sessions_permit() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+			let (_, other_permit) = session(&crypto, &chain, &a).await;
+			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
+
+			let result = verify(
+				&crypto,
+				&chain,
+				&other_permit,
+				&signed.step_hash,
+				b"wallet",
+				&signed.signature,
+			)
+			.await;
+
+			assert_eq!(code(result), "invalid_signature");
+		});
+	}
+
+	#[test]
+	fn rejects_a_changed_signature() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
+			let mut changed = signed.signature.clone();
+			let last = changed.len() - 1;
+			changed[last] ^= 1;
+
+			let result =
+				verify(&crypto, &chain, &permit, &signed.step_hash, b"wallet", &changed)
+					.await;
+
+			assert_eq!(code(result), "invalid_signature");
+		});
+	}
+
+	#[test]
+	fn rejects_malformed_signatures() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
+			let malformed = [
+				("empty", vec![]),
+				("one byte short", signed.signature[..63].to_vec()),
+				("one byte long", [&signed.signature[..], &[0]].concat()),
+				("all zeros", vec![0; 64]),
+			];
+
+			for (name, signature) in malformed {
+				let result =
+					verify(&crypto, &chain, &permit, &signed.step_hash, b"wallet", &signature)
+						.await;
+
+				assert_eq!(code(result), "invalid_signature", "{name}");
+			}
+		});
+	}
+
+	#[test]
+	fn rejects_a_signature_made_by_another_key() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (_, permit) = session(&crypto, &chain, &a).await;
+			let step = chain.head_hash().unwrap();
+			let other = crypto.sign_generate().await.unwrap();
+			let signature = crypto
+				.sign(&other.private, &data_bytes(&step, &permit.hash(), b"wallet"))
+				.await
+				.unwrap();
+
+			let result =
+				verify(&crypto, &chain, &permit, &step, b"wallet", &signature).await;
+
+			assert_eq!(code(result), "invalid_signature");
+		});
+	}
+
+	#[test]
+	fn rejects_a_signature_without_the_data_label() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+			let step = chain.head_hash().unwrap();
+			let unlabelled = [&b"wallet"[..], &step[..], &permit.hash()[..]].concat();
+			let as_permit = [
+				&b"wallet-session-permit-v1"[..],
+				&b"wallet"[..],
+				&step[..],
+				&permit.hash()[..],
+			]
+			.concat();
+
+			for (name, bytes) in [("no label", unlabelled), ("permit label", as_permit)] {
+				let signature = crypto
+					.sign(keys.signing_private_key(), &bytes)
+					.await
+					.unwrap();
+
+				let result =
+					verify(&crypto, &chain, &permit, &step, b"wallet", &signature).await;
+
+				assert_eq!(code(result), "invalid_signature", "{name}");
+			}
+		});
+	}
+
+	#[test]
+	fn rejects_a_permit_signature_reused_as_a_data_signature() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (_, permit) = session(&crypto, &chain, &a).await;
+			let raw = raw(&permit);
+
+			let result = verify(
+				&crypto,
+				&chain,
+				&permit,
+				&chain.head_hash().unwrap(),
+				&raw.data,
+				&raw.signature,
+			)
+			.await;
+
+			assert_eq!(code(result), "invalid_signature");
+		});
+	}
+
+	/// The data signature is genuine, made with the session key over the forged
+	/// permit's own hash. Only the permit check stops it.
+	#[test]
+	fn rejects_a_forged_permit_even_with_a_matching_data_signature() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+			let mut raw = raw(&permit);
+			raw.signature = vec![0; 64];
+			let forged = from_raw(&raw);
+			let step = chain.head_hash().unwrap();
+			let signature = crypto
+				.sign(
+					keys.signing_private_key(),
+					&data_bytes(&step, &forged.hash(), b"wallet"),
+				)
+				.await
+				.unwrap();
+
+			let result =
+				verify(&crypto, &chain, &forged, &step, b"wallet", &signature).await;
+
+			assert_eq!(code(result), "invalid_permit");
+		});
+	}
+
+	#[test]
+	fn rejects_a_step_that_is_not_in_the_chain() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
+
+			let result =
+				verify(&crypto, &chain, &permit, &[0; 32], b"wallet", &signed.signature)
+					.await;
+
+			assert_eq!(code(result), "invalid_permit");
+		});
+	}
+
+	#[test]
+	fn accepts_a_removed_passkeys_signature_only_under_a_step_it_was_in() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let b = member(&crypto, 2).await;
+			let mut chain = chain_started_by(&crypto, &a).await;
+			add(&crypto, &mut chain, &a, &b).await;
+			let (keys, permit) = session(&crypto, &chain, &b).await;
+			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
+			remove(&crypto, &mut chain, &a, &b).await;
+			let step_3 = chain.head_hash().unwrap();
+
+			let then = verify(
+				&crypto,
+				&chain,
+				&permit,
+				&signed.step_hash,
+				b"wallet",
+				&signed.signature,
+			)
+			.await;
+			let now =
+				verify(&crypto, &chain, &permit, &step_3, b"wallet", &signed.signature)
+					.await;
+
+			assert!(then.is_ok());
+			assert_eq!(code(now), "invalid_permit");
+		});
+	}
+
+	#[test]
+	fn rejects_a_step_from_before_the_passkey_joined() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let b = member(&crypto, 2).await;
+			let mut chain = chain_started_by(&crypto, &a).await;
+			let step_1 = chain.head_hash().unwrap();
+			add(&crypto, &mut chain, &a, &b).await;
+			let (keys, permit) = session(&crypto, &chain, &b).await;
+			let signature = crypto
+				.sign(
+					keys.signing_private_key(),
+					&data_bytes(&step_1, &permit.hash(), b"wallet"),
+				)
+				.await
+				.unwrap();
+
+			let result =
+				verify(&crypto, &chain, &permit, &step_1, b"wallet", &signature).await;
+
+			assert_eq!(code(result), "invalid_permit");
+		});
+	}
+
+	#[test]
+	fn does_not_check_expiry() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let keys = Keys::generate(&crypto).await.unwrap();
+			let expired =
+				Permit::create(&crypto, &TestClock(0), &chain, a.signers.chain(), &keys, 0)
+					.await
+					.unwrap();
+			let step = chain.head_hash().unwrap();
+			let signature = crypto
+				.sign(
+					keys.signing_private_key(),
+					&data_bytes(&step, &expired.hash(), b"wallet"),
+				)
+				.await
+				.unwrap();
+
+			let result =
+				verify(&crypto, &chain, &expired, &step, b"wallet", &signature).await;
+
+			assert!(result.is_ok());
+		});
+	}
+
+	#[test]
+	fn works_on_a_chain_reloaded_without_a_passkey() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
+			let reloaded = reload_chain(
+				&crypto,
+				chain.packed_steps(),
+				&a.id(),
+				chain.head_hash().unwrap(),
+			)
+			.await
+			.unwrap();
+
+			let result = verify(
+				&crypto,
+				&reloaded,
+				&permit,
+				&signed.step_hash,
+				b"wallet",
+				&signed.signature,
+			)
+			.await;
+
+			assert!(result.is_ok());
+		});
+	}
+}
+
 mod session_permit_from_bytes {
 	use super::*;
 
@@ -1271,6 +2003,36 @@ async fn permit_by(
 ) -> Permit {
 	let keys = Keys::generate(crypto).await.unwrap();
 	create(crypto, chain, signer, &keys).await.unwrap()
+}
+
+/// Fresh session keys and a permit for them, signed by `signer`.
+async fn session(
+	crypto: &TestCrypto,
+	chain: &Chain,
+	signer: &Member,
+) -> (Keys, Permit) {
+	let keys = Keys::generate(crypto).await.unwrap();
+	let permit = create(crypto, chain, signer, &keys).await.unwrap();
+	(keys, permit)
+}
+
+/// Signs `data` with the session, at the test clock's time.
+async fn sign_now(
+	crypto: &TestCrypto,
+	chain: &Chain,
+	keys: &Keys,
+	permit: &Permit,
+	data: &[u8],
+) -> DataSignature {
+	sign(crypto, &clock(), chain, keys, permit, data)
+		.await
+		.unwrap()
+}
+
+/// What a data signature covers, written out by hand so the tests pin the
+/// format: the label, the data, the step, then the permit.
+fn data_bytes(step: &[u8; 32], permit_hash: &[u8; 32], data: &[u8]) -> Vec<u8> {
+	[&b"wallet-data-v1"[..], data, &step[..], &permit_hash[..]].concat()
 }
 
 /// Same wire format as `Keys`, with public fields for tampering.

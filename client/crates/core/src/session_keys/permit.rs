@@ -2,12 +2,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-	deps::{clock::Clock, crypto::Crypto},
-	session_keys::{
-		keys::Keys,
-		resources::{Error, Result},
-	},
-	trusted_passkey_chain::{Chain, ChainSigner, permit_signed_bytes},
+	deps::{clock::Clock, crypto::Crypto}, session_keys::{
+		keys::Keys, resources::{Error, Result},
+	}, trusted_passkey_chain::{Chain, ChainSigner, permit_signed_bytes},
 };
 
 /// The session permit is a public document signed by a trusted passkey,

@@ -45,8 +45,10 @@ const SESSION_KEYS_ERROR_CODES_TS: &str = r#"
  */
 export type SessionKeysErrorCode =
 	| "invalid_permit"
+	| "permit_expired"
 	| "invalid_keys"
 	| "passkey_not_trusted"
+	| "invalid_signature"
 	| "invalid_input"
 	| "internal"
 	| TrustedPasskeyChainErrorCode;
@@ -154,8 +156,10 @@ mod tests {
 	fn one_of_each_session_keys_error() -> Vec<SessionKeysError> {
 		let errors = vec![
 			SessionKeysError::InvalidPermit(""),
+			SessionKeysError::PermitExpired,
 			SessionKeysError::InvalidKeys(""),
 			SessionKeysError::PasskeyNotTrusted(""),
+			SessionKeysError::InvalidSignature(""),
 			SessionKeysError::InvalidInput(""),
 			SessionKeysError::Internal(String::new()),
 		];
@@ -163,8 +167,10 @@ mod tests {
 			// No `_` arm: a new variant won't compile until it's handled here.
 			match error {
 				SessionKeysError::InvalidPermit(_)
+				| SessionKeysError::PermitExpired
 				| SessionKeysError::InvalidKeys(_)
 				| SessionKeysError::PasskeyNotTrusted(_)
+				| SessionKeysError::InvalidSignature(_)
 				| SessionKeysError::InvalidInput(_)
 				| SessionKeysError::Internal(_) => {}
 				SessionKeysError::Chain(_) => {}

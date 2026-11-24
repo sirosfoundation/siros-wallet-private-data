@@ -10,12 +10,18 @@ pub enum Error {
 	/// or has a bad signature
 	#[error("invalid permit: {0}")]
 	InvalidPermit(&'static str),
+	/// the permit is expired
+	#[error("permit expired")]
+	PermitExpired,
 	/// the session keys can't be parsed or are mismatched.
 	#[error("invalid keys: {0}")]
 	InvalidKeys(&'static str),
 	/// the passkey isn't trusted in the chain's last step
 	#[error("passkey not trusted: {0}")]
 	PasskeyNotTrusted(&'static str),
+	/// a signature didn't verify
+	#[error("invalid signature: {0}")]
+	InvalidSignature(&'static str),
 	/// an error from the trusted passkey chain, passed through
 	#[error(transparent)]
 	Chain(#[from] ChainError),
@@ -31,8 +37,10 @@ impl CoreError for Error {
 	fn code(&self) -> &'static str {
 		match self {
 			Self::InvalidPermit(_) => "invalid_permit",
+			Self::PermitExpired => "permit_expired",
 			Self::InvalidKeys(_) => "invalid_keys",
 			Self::PasskeyNotTrusted(_) => "passkey_not_trusted",
+			Self::InvalidSignature(_) => "invalid_signature",
 			Self::Chain(error) => error.code(),
 			Self::InvalidInput(_) => "invalid_input",
 			Self::Internal(_) => "internal",
