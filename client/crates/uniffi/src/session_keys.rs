@@ -594,7 +594,7 @@ mod tests {
 
 		let result = keys.sign_data(&chain, &permit, b"wallet".to_vec());
 
-		assert_eq!(error_code(result), "passkey_not_trusted");
+		assert_eq!(error_code(result), "invalid_permit");
 	}
 
 	#[test]
