@@ -101,7 +101,7 @@ func MapError(err error) (status int, code string) {
 
 // WriteError answers with {"error": "<code>"}, in CBOR if the request accepts
 // it, otherwise JSON.
-func WriteError(w http.ResponseWriter, r *http.Request, err error) {
+func WriteError(w http.ResponseWriter, r *http.Request, err error) (int, error) {
 	status, code := MapError(err)
 	body := map[string]string{"error": code}
 
@@ -114,5 +114,5 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 		data, _ = json.Marshal(body)
 	}
 	w.WriteHeader(status)
-	w.Write(data)
+	return w.Write(data)
 }

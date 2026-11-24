@@ -555,7 +555,7 @@ func TestMapError(t *testing.T) {
 
 func TestWriteErrorAnswersInJSONByDefault(t *testing.T) {
 	recorder := httptest.NewRecorder()
-	WriteError(recorder, request(""), ErrStepAlreadyAppended)
+	_, _ = WriteError(recorder, request(""), ErrStepAlreadyAppended)
 
 	if recorder.Code != http.StatusConflict {
 		t.Fatalf("got status %d, want 409", recorder.Code)
@@ -574,7 +574,7 @@ func TestWriteErrorAnswersInJSONByDefault(t *testing.T) {
 
 func TestWriteErrorAnswersInCBORWhenAsked(t *testing.T) {
 	recorder := httptest.NewRecorder()
-	WriteError(recorder, request("application/cbor"), ErrStepAlreadyAppended)
+	_, _ = WriteError(recorder, request("application/cbor"), ErrStepAlreadyAppended)
 
 	if recorder.Code != http.StatusConflict {
 		t.Fatalf("got status %d, want 409", recorder.Code)
@@ -595,7 +595,7 @@ func TestWriteErrorHidesServerErrorDetails(t *testing.T) {
 	for _, accept := range []string{"", "application/cbor"} {
 		recorder := httptest.NewRecorder()
 		err := fmt.Errorf("%w: disk on fire at /var/db", ErrCouldntGetSteps)
-		WriteError(recorder, request(accept), err)
+		_, _ = WriteError(recorder, request(accept), err)
 
 		if recorder.Code != http.StatusInternalServerError {
 			t.Fatalf("%q: got status %d, want 500", accept, recorder.Code)

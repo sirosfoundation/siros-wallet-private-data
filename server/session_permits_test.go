@@ -774,7 +774,7 @@ func TestMapErrorMapsPermitErrors(t *testing.T) {
 func TestWriteErrorHidesPermitStorageDetails(t *testing.T) {
 	for _, err := range []error{ErrCouldntGetPermits, ErrCouldntStorePermit, ErrCouldntDeletePermit} {
 		recorder := httptest.NewRecorder()
-		WriteError(recorder, request(""), fmt.Errorf("%w: disk on fire at /var/db", err))
+		_, _ = WriteError(recorder, request(""), fmt.Errorf("%w: disk on fire at /var/db", err))
 
 		if recorder.Code != http.StatusInternalServerError {
 			t.Fatalf("%v: got status %d, want 500", err, recorder.Code)

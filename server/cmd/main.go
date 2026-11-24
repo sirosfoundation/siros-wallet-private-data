@@ -78,7 +78,7 @@ func fail(w http.ResponseWriter, r *http.Request, err error) {
 	if status, _ := privatedata.MapError(err); status >= 500 {
 		logger.Error("request failed", "err", err)
 	}
-	privatedata.WriteError(w, r, err)
+	_, _ = privatedata.WriteError(w, r, err)
 }
 
 func writeRes(w http.ResponseWriter, r *http.Request, value any) {
@@ -93,13 +93,13 @@ func writeRes(w http.ResponseWriter, r *http.Request, value any) {
 func writeCBOR(w http.ResponseWriter, value any) {
 	w.Header().Set("Content-Type", "application/cbor")
 	data, _ := cbor.Marshal(value)
-	w.Write(data)
+	_, _ = w.Write(data)
 }
 
 func writeJSON(w http.ResponseWriter, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	data, _ := json.Marshal(value)
-	w.Write(data)
+	_, _ = w.Write(data)
 }
 
 // fake auth: the account is whatever the X-Account header says.
