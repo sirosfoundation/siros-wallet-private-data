@@ -2,6 +2,7 @@ use siros_wallet_private_data::session_keys::{
 	Error,
 	keys::Keys,
 	permit::{Permit, PermitData},
+	signature::{sign, verify},
 };
 use siros_wallet_private_data_crypto::RustCrypto;
 
@@ -29,6 +30,29 @@ impl SessionKeys {
 		})
 	}
 
+	/// Refuses anything that would let a stale or untrusted session write.
+	pub fn sign_data(
+		&self,
+		chain: &TrustedPasskeyChain,
+		permit: &SessionPermit,
+		data: Vec<u8>,
+	) -> Result<DataSignature, UniffiError> {
+		let crypto = RustCrypto;
+		let clock = UniffiClock;
+		let chain = chain.chain()?;
+
+		pollster::block_on(async {
+			let signature =
+				sign(&crypto, &clock, &chain, &self.inner, &permit.inner, &data)
+					.await?;
+
+			Ok(DataSignature {
+				signature: signature.signature,
+				step_hash: signature.step_hash.to_vec(),
+			})
+		})
+	}
+
 	/// The session's signing key.
 	pub fn signing_public_key(&self) -> Vec<u8> {
 		self.inner.signing_public_key().to_vec()
@@ -44,7 +68,7 @@ impl SessionKeys {
 		Ok(self.inner.to_bytes()?)
 	}
 
-	/// Deserialize and validates session keys. Errors if invalid.
+	/// Checks the private keys match, so a broken store fails here.
 	#[uniffi::constructor]
 	pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, UniffiError> {
 		let crypto = RustCrypto;
@@ -64,8 +88,7 @@ pub struct SessionPermit {
 
 #[uniffi::export]
 impl SessionPermit {
-	/// Creates a permit for `keys`, signed by this device's passkey. `chain`
-	/// must come from `create` or `load` (a passkey login), not `reload`.
+	/// Needs a chain from a passkey login: the passkey's chain key signs it.
 	#[uniffi::constructor]
 	pub fn create(
 		chain: &TrustedPasskeyChain,
@@ -92,9 +115,7 @@ impl SessionPermit {
 		})
 	}
 
-	/// Checks the permit against the chain step an object names: that step must
-	/// list the passkey, and the passkey must have signed the permit. Doesn't
-	/// check expiry, so old objects keep working.
+	/// Ignores expiry, so old objects keep working.
 	pub fn verify_self(
 		&self,
 		chain: &TrustedPasskeyChain,
@@ -112,14 +133,36 @@ impl SessionPermit {
 		})
 	}
 
-	/// The permit's ID: SHA-256 of its data. Object headers tag each session's
-	/// wrapped CEK with it. The signature is left out, since an ECDSA signature
-	/// can be changed without the key and would change the ID.
+	/// Ignores expiry, so old objects keep working. Callers must still refuse an
+	/// object naming an older step than one they've accepted.
+	pub fn verify_data(
+		&self,
+		chain: &TrustedPasskeyChain,
+		step_hash: Vec<u8>,
+		data: Vec<u8>,
+		signature: Vec<u8>,
+	) -> Result<SessionPermitData, UniffiError> {
+		let crypto = RustCrypto;
+		let chain = chain.chain()?;
+		let step_hash = <[u8; 32]>::try_from(step_hash.as_slice())
+			.map_err(|_| Error::InvalidInput("step hash must be 32 bytes"))?;
+
+		pollster::block_on(async {
+			let result =
+				verify(&crypto, &chain, &self.inner, &step_hash, &data, &signature)
+					.await?;
+
+			Ok(SessionPermitData { inner: result })
+		})
+	}
+
+	/// The permit's ID. Leaves out the signature, which can change without the
+	/// key.
 	pub fn hash(&self) -> Vec<u8> {
 		self.inner.hash().to_vec()
 	}
 
-	/// Whether this permit is for `keys`.
+	/// Doesn't check the signature: use `verify_self` too.
 	pub fn matches(&self, keys: &SessionKeys) -> Result<bool, UniffiError> {
 		Ok(self.inner.matches(&keys.inner)?)
 	}
@@ -138,8 +181,8 @@ impl SessionPermit {
 	}
 }
 
-/// What a session permit says. Only trust it once `verify_self` returned it.
-/// Never changed after it's made, so it needs no lock to be shared.
+/// Only trust it once `verify_self` returned it. Never changed, so it needs no
+/// lock.
 #[derive(uniffi::Object)]
 pub struct SessionPermitData {
 	inner: PermitData,
@@ -168,6 +211,13 @@ impl SessionPermitData {
 	}
 }
 
+/// Carries the step, since readers check the signature against it.
+#[derive(uniffi::Record)]
+pub struct DataSignature {
+	pub signature: Vec<u8>,
+	pub step_hash: Vec<u8>,
+}
+
 #[cfg(test)]
 mod tests {
 	use std::time::{SystemTime, UNIX_EPOCH};
@@ -175,8 +225,10 @@ mod tests {
 	use super::*;
 
 	const ALICE: &[u8] = b"alice-credential";
+	const BOB: &[u8] = b"bob-credential";
 	const PRF_INPUT: &[u8] = &[1; 32];
 	const ALICE_PRF_OUTPUT: &[u8] = &[2; 32];
+	const BOB_PRF_OUTPUT: &[u8] = &[3; 32];
 	const DAY: u64 = 24 * 60 * 60;
 
 	#[test]
@@ -394,6 +446,208 @@ mod tests {
 		);
 	}
 
+	#[test]
+	fn signed_data_verifies_and_names_the_signing_passkey() {
+		let chain = alice_chain();
+		let (keys, permit) = session(&chain);
+
+		let signed = keys.sign_data(&chain, &permit, b"wallet".to_vec()).unwrap();
+
+		assert_eq!(signed.step_hash, chain.head_hash().unwrap());
+		let data = permit
+			.verify_data(
+				&chain,
+				signed.step_hash,
+				b"wallet".to_vec(),
+				signed.signature,
+			)
+			.unwrap();
+		assert_eq!(data.credential_id(), ALICE.to_vec());
+		assert_eq!(data.signing_public_key(), keys.signing_public_key());
+	}
+
+	#[test]
+	fn signs_and_verifies_after_a_reload_without_a_passkey() {
+		let chain = alice_chain();
+		let (keys, permit) = session(&chain);
+		let keys = SessionKeys::from_bytes(keys.to_bytes().unwrap()).unwrap();
+		let permit = SessionPermit::from_bytes(permit.to_bytes().unwrap()).unwrap();
+		let reloaded = TrustedPasskeyChain::reload(
+			chain.steps().unwrap(),
+			ALICE.to_vec(),
+			chain.head_hash().unwrap(),
+		)
+		.unwrap();
+
+		let signed = keys
+			.sign_data(&reloaded, &permit, b"wallet".to_vec())
+			.unwrap();
+
+		assert!(
+			permit
+				.verify_data(
+					&reloaded,
+					signed.step_hash,
+					b"wallet".to_vec(),
+					signed.signature
+				)
+				.is_ok()
+		);
+	}
+
+	#[test]
+	fn verify_data_rejects_changed_data() {
+		let chain = alice_chain();
+		let (keys, permit) = session(&chain);
+		let signed = keys.sign_data(&chain, &permit, b"wallet".to_vec()).unwrap();
+
+		let result = permit.verify_data(
+			&chain,
+			signed.step_hash,
+			b"forged".to_vec(),
+			signed.signature,
+		);
+
+		assert_eq!(error_code(result), "invalid_signature");
+	}
+
+	#[test]
+	fn verify_data_rejects_a_changed_signature() {
+		let chain = alice_chain();
+		let (keys, permit) = session(&chain);
+		let signed = keys.sign_data(&chain, &permit, b"wallet".to_vec()).unwrap();
+		let mut changed = signed.signature;
+		changed[0] ^= 1;
+
+		let result =
+			permit.verify_data(&chain, signed.step_hash, b"wallet".to_vec(), changed);
+
+		assert_eq!(error_code(result), "invalid_signature");
+	}
+
+	#[test]
+	fn verify_data_rejects_another_sessions_permit() {
+		let chain = alice_chain();
+		let (keys, permit) = session(&chain);
+		let (_, other_permit) = session(&chain);
+		let signed = keys.sign_data(&chain, &permit, b"wallet".to_vec()).unwrap();
+
+		let result = other_permit.verify_data(
+			&chain,
+			signed.step_hash,
+			b"wallet".to_vec(),
+			signed.signature,
+		);
+
+		assert_eq!(error_code(result), "invalid_signature");
+	}
+
+	#[test]
+	fn verify_data_rejects_a_step_hash_of_the_wrong_length() {
+		let chain = alice_chain();
+		let (keys, permit) = session(&chain);
+		let signed = keys.sign_data(&chain, &permit, b"wallet".to_vec()).unwrap();
+
+		for length in [0, 31, 33] {
+			let result = permit.verify_data(
+				&chain,
+				vec![0; length],
+				b"wallet".to_vec(),
+				signed.signature.clone(),
+			);
+			assert_eq!(error_code(result), "invalid_input", "{length} bytes");
+		}
+	}
+
+	#[test]
+	fn verify_data_rejects_a_step_that_is_not_in_the_chain() {
+		let chain = alice_chain();
+		let (keys, permit) = session(&chain);
+		let signed = keys.sign_data(&chain, &permit, b"wallet".to_vec()).unwrap();
+
+		let result = permit.verify_data(
+			&chain,
+			vec![0; 32],
+			b"wallet".to_vec(),
+			signed.signature,
+		);
+
+		assert_eq!(error_code(result), "invalid_permit");
+	}
+
+	#[test]
+	fn sign_data_refuses_a_permit_for_other_keys() {
+		let chain = alice_chain();
+		let (_, permit) = session(&chain);
+		let other = SessionKeys::generate().unwrap();
+
+		let result = other.sign_data(&chain, &permit, b"wallet".to_vec());
+
+		assert_eq!(error_code(result), "invalid_permit");
+	}
+
+	#[test]
+	fn sign_data_refuses_a_permit_from_another_chain() {
+		let chain = alice_chain();
+		let other_chain = alice_chain();
+		let (keys, permit) = session(&other_chain);
+
+		let result = keys.sign_data(&chain, &permit, b"wallet".to_vec());
+
+		assert_eq!(error_code(result), "passkey_not_trusted");
+	}
+
+	#[test]
+	fn sign_data_refuses_once_the_passkey_was_removed() {
+		let chain = alice_and_bob_chain();
+		let bob = TrustedPasskeyChain::load(
+			chain.steps().unwrap(),
+			BOB.to_vec(),
+			BOB_PRF_OUTPUT.to_vec(),
+			None,
+		)
+		.unwrap();
+		let (keys, permit) = session(&bob);
+		let step = chain
+			.create_next_step_removing_passkey(BOB.to_vec())
+			.unwrap();
+		chain.append(step.clone()).unwrap();
+		bob.append(step).unwrap();
+
+		let result = keys.sign_data(&bob, &permit, b"wallet".to_vec());
+
+		assert_eq!(error_code(result), "passkey_not_trusted");
+	}
+
+	#[test]
+	fn a_removed_passkeys_old_signature_still_verifies() {
+		let chain = alice_and_bob_chain();
+		let bob = TrustedPasskeyChain::load(
+			chain.steps().unwrap(),
+			BOB.to_vec(),
+			BOB_PRF_OUTPUT.to_vec(),
+			None,
+		)
+		.unwrap();
+		let (keys, permit) = session(&bob);
+		let signed = keys.sign_data(&bob, &permit, b"wallet".to_vec()).unwrap();
+		let step = chain
+			.create_next_step_removing_passkey(BOB.to_vec())
+			.unwrap();
+		chain.append(step).unwrap();
+
+		assert!(
+			permit
+				.verify_data(
+					&chain,
+					signed.step_hash,
+					b"wallet".to_vec(),
+					signed.signature
+				)
+				.is_ok()
+		);
+	}
+
 	fn alice_chain() -> TrustedPasskeyChain {
 		TrustedPasskeyChain::create(
 			ALICE.to_vec(),
@@ -401,6 +655,26 @@ mod tests {
 			ALICE_PRF_OUTPUT.to_vec(),
 		)
 		.unwrap()
+	}
+
+	fn alice_and_bob_chain() -> TrustedPasskeyChain {
+		let chain = alice_chain();
+		let step = chain
+			.create_next_step_adding_passkey(
+				BOB.to_vec(),
+				PRF_INPUT.to_vec(),
+				BOB_PRF_OUTPUT.to_vec(),
+			)
+			.unwrap();
+		chain.append(step).unwrap();
+		chain
+	}
+
+	/// A day-long session for `chain`'s passkey.
+	fn session(chain: &TrustedPasskeyChain) -> (SessionKeys, SessionPermit) {
+		let keys = SessionKeys::generate().unwrap();
+		let permit = SessionPermit::create(chain, &keys, DAY).unwrap();
+		(keys, permit)
 	}
 
 	fn now() -> u64 {

@@ -4,11 +4,9 @@ use std::collections::HashSet;
 use super::passkey::Passkey;
 use super::step::{PackedStep, ParsedStep, StepBody, build_step};
 use crate::deps::crypto::Crypto;
-use crate::trusted_passkey_chain::passkey::{
-	SIGN_DATA_LABEL, step_signed_bytes,
-};
+use crate::trusted_passkey_chain::passkey::step_signed_bytes;
 use crate::trusted_passkey_chain::resources::{Error, Result};
-use crate::trusted_passkey_chain::{ChainSigner, DataSigner, PasskeySigners};
+use crate::trusted_passkey_chain::{ChainSigner, PasskeySigners};
 
 #[derive(Default)]
 pub struct Chain {
@@ -102,61 +100,6 @@ impl Chain {
 			.passkeys
 			.iter()
 			.find(|p| p.credential_id == credential_id)
-	}
-
-	/// Signs `data` under the last step. The step's hash is part of the signed
-	/// bytes, so the signature can't be moved to another step.
-	pub async fn sign<C: Crypto>(
-		&self,
-		crypto: &C,
-		signer: &DataSigner,
-		data: &[u8],
-	) -> Result<DataSignature> {
-		self.check_writable()?;
-
-		let step_hash = self.head_hash()?;
-		if !self
-			.trusted_passkeys()?
-			.iter()
-			.any(|p| p.credential_id == signer.id)
-		{
-			return Err(Error::PasskeyNotTrusted(
-				"this passkey is no longer trusted",
-			));
-		}
-
-		let signed = [&step_hash[..], data].concat();
-		let signature = signer.sign(crypto, &signed).await?;
-
-		Ok(DataSignature {
-			signature,
-			credential_id: signer.id.clone(),
-			step_hash,
-		})
-	}
-
-	/// Checks a signature made by `sign` with the signer's key from the step
-	/// `step_hash` names. Callers must still reject objects naming a step older
-	/// than one they've already accepted.
-	pub async fn verify<C: Crypto>(
-		&self,
-		crypto: &C,
-		data: &[u8],
-		signature: &[u8],
-		credential_id: &[u8],
-		step_hash: &[u8; 32],
-	) -> Result<bool> {
-		let Some(passkey) = self.passkey_in_step(step_hash, credential_id) else {
-			return Ok(false);
-		};
-
-		let data = [SIGN_DATA_LABEL, &step_hash[..], data].concat();
-
-		Ok(
-			crypto
-				.verify(&passkey.data_signing_public_key, &data, signature)
-				.await?,
-		)
 	}
 
 	pub fn check_writable(&self) -> Result<()> {
@@ -649,11 +592,4 @@ fn find_remembered_step(
 	}
 
 	None
-}
-
-/// A signature over data, with the step it was made under.
-pub struct DataSignature {
-	pub signature: Vec<u8>,
-	pub credential_id: Vec<u8>,
-	pub step_hash: [u8; 32],
 }

@@ -2,6 +2,7 @@ use siros_wallet_private_data::session_keys::{
 	Error,
 	keys::Keys,
 	permit::{Permit, PermitData},
+	signature::{sign, verify},
 };
 
 use wasm_bindgen::prelude::*;
@@ -13,6 +14,7 @@ use crate::{
 
 use crate::trusted_passkey_chain::TrustedPasskeyChain;
 
+/// Kept only for the session, so a reload needs no passkey prompt.
 #[wasm_bindgen]
 pub struct SessionKeys {
 	inner: Keys,
@@ -27,6 +29,33 @@ impl SessionKeys {
 		let keys = Keys::generate(&crypto).await.map_err(js_error)?;
 
 		Ok(Self { inner: keys })
+	}
+
+	/// Refuses anything that would let a stale or untrusted session write.
+	#[wasm_bindgen(js_name = signData)]
+	pub async fn sign_data(
+		&self,
+		chain: &TrustedPasskeyChain,
+		permit: &SessionPermit,
+		data: &[u8],
+	) -> Result<DataSignature, JsValue> {
+		let crypto = web_crypto()?;
+		let clock = web_clock();
+		let signature = sign(
+			&crypto,
+			&clock,
+			chain.inner(),
+			&self.inner,
+			&permit.inner,
+			data,
+		)
+		.await
+		.map_err(js_error)?;
+
+		Ok(DataSignature {
+			signature: signature.signature,
+			step_hash: signature.step_hash.to_vec(),
+		})
 	}
 
 	/// The session's signing key.
@@ -47,7 +76,7 @@ impl SessionKeys {
 		self.inner.to_bytes().map_err(js_error)
 	}
 
-	/// Deserialize and validates session keys. Errors if invalid.
+	/// Checks the private keys match, so a broken store fails here.
 	#[wasm_bindgen(js_name = fromBytes)]
 	pub async fn from_bytes(data: &[u8]) -> Result<Self, JsValue> {
 		let crypto = web_crypto()?;
@@ -57,6 +86,7 @@ impl SessionKeys {
 	}
 }
 
+/// Public: writers need it to encrypt to the session.
 #[wasm_bindgen]
 pub struct SessionPermit {
 	inner: Permit,
@@ -64,9 +94,7 @@ pub struct SessionPermit {
 
 #[wasm_bindgen]
 impl SessionPermit {
-	/// Creates a permit for `keys`, signed by this device's passkey. `chain`
-	/// must come from `create` or `load` (a passkey login), not `reload`.
-	/// `validForSecs` is a whole number of seconds.
+	/// Needs a chain from a passkey login: the passkey's chain key signs it.
 	pub async fn create(
 		chain: &TrustedPasskeyChain,
 		keys: &SessionKeys,
@@ -88,9 +116,7 @@ impl SessionPermit {
 		Ok(Self { inner: permit })
 	}
 
-	/// Checks the permit against the chain step an object names: that step must
-	/// list the passkey, and the passkey must have signed the permit. Doesn't
-	/// check expiry, so old objects keep working.
+	/// Ignores expiry, so old objects keep working.
 	#[wasm_bindgen(js_name = verifySelf)]
 	pub async fn verify_self(
 		&self,
@@ -112,14 +138,43 @@ impl SessionPermit {
 		Ok(SessionPermitData { inner: data })
 	}
 
-	/// The permit's ID: SHA-256 of its data. Object headers tag each session's
-	/// wrapped CEK with it. The signature is left out, since an ECDSA signature
-	/// can be changed without the key and would change the ID.
+	/// Ignores expiry, so old objects keep working. Callers must still refuse an
+	/// object naming an older step than one they've accepted.
+	#[wasm_bindgen(js_name = verifyData)]
+	pub async fn verify_data(
+		&self,
+		chain: &TrustedPasskeyChain,
+		#[wasm_bindgen(js_name = stepHash)] step_hash: Vec<u8>,
+		data: &[u8],
+		signature: &[u8],
+	) -> Result<SessionPermitData, JsValue> {
+		let crypto = web_crypto()?;
+		let step_hash =
+			<[u8; 32]>::try_from(step_hash.as_slice()).map_err(|_| {
+				js_error(Error::InvalidInput("step hash must be 32 bytes"))
+			})?;
+
+		let result = verify(
+			&crypto,
+			chain.inner(),
+			&self.inner,
+			&step_hash,
+			data,
+			signature,
+		)
+		.await
+		.map_err(js_error)?;
+
+		Ok(SessionPermitData { inner: result })
+	}
+
+	/// The permit's ID. Leaves out the signature, which can change without the
+	/// key.
 	pub fn hash(&self) -> Vec<u8> {
 		self.inner.hash().to_vec()
 	}
 
-	/// Whether this permit is for `keys`.
+	/// Doesn't check the signature: use `verifySelf` too.
 	pub fn matches(&self, keys: &SessionKeys) -> Result<bool, JsValue> {
 		self.inner.matches(&keys.inner).map_err(js_error)
 	}
@@ -164,10 +219,17 @@ impl SessionPermitData {
 		self.inner.ecdh_public_key().to_vec()
 	}
 
-	/// Unix time in seconds after which writers stop using the permit. A JS
-	/// number: exact up to `Number.MAX_SAFE_INTEGER`, far past any real expiry.
+	/// Unix seconds. A number, not a bigint, to compare with `Date.now()`.
 	#[wasm_bindgen(getter, js_name = expiresAt)]
 	pub fn expires_at(&self) -> f64 {
 		self.inner.expires_at() as f64
 	}
+}
+
+/// Carries the step, since readers check the signature against it.
+#[wasm_bindgen(getter_with_clone)]
+pub struct DataSignature {
+	pub signature: Vec<u8>,
+	#[wasm_bindgen(js_name = stepHash)]
+	pub step_hash: Vec<u8>,
 }

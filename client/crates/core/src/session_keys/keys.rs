@@ -1,8 +1,6 @@
 use crate::{
-	deps::{crypto::Crypto},
-	session_keys::{
-		resources::{Error, Result},
-	},
+	deps::crypto::Crypto,
+	session_keys::resources::{Error, Result},
 };
 use serde::{Deserialize, Serialize};
 

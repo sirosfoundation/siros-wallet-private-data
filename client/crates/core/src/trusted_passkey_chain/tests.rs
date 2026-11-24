@@ -1012,315 +1012,6 @@ mod chain_packed_steps {
 	}
 }
 
-mod chain_sign {
-	use super::*;
-
-	#[test]
-	fn signs_under_the_last_step() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let (steps, _, _, c) = proposal_example(&crypto).await;
-			let step_4 = hash(&steps[3]);
-			let chain = chain_from(steps);
-
-			let signed = chain
-				.sign(&crypto, &c.data_signer(), b"wallet")
-				.await
-				.unwrap();
-
-			assert_eq!(signed.step_hash, step_4);
-			assert_eq!(signed.credential_id, c.id());
-			assert!(
-				chain
-					.verify(
-						&crypto,
-						b"wallet",
-						&signed.signature,
-						&signed.credential_id,
-						&signed.step_hash
-					)
-					.await
-					.unwrap()
-			);
-		});
-	}
-
-	#[test]
-	fn refuses_a_passkey_that_is_no_longer_trusted() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let (steps, _, b, _) = proposal_example(&crypto).await;
-			let chain = chain_from(steps);
-
-			let result = chain.sign(&crypto, &b.data_signer(), b"wallet").await;
-			assert_eq!(code(result), "passkey_not_trusted");
-		});
-	}
-
-	#[test]
-	fn refuses_when_steps_were_rejected() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let (chain, _, c) = loaded_with_forged_steps(&crypto, 1).await;
-
-			let result = chain.sign(&crypto, &c.data_signer(), b"wallet").await;
-			assert_eq!(code(result), "steps_rejected");
-		});
-	}
-}
-
-mod chain_verify {
-	use super::*;
-
-	#[test]
-	fn accepts_a_signature_from_a_trusted_passkey() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let (steps, _, _, c) = proposal_example(&crypto).await;
-			let step_4 = hash(&steps[3]);
-			let chain = chain_from(steps);
-			let sig = sign_under(&crypto, &c, &step_4, b"wallet").await;
-
-			assert!(
-				chain
-					.verify(&crypto, b"wallet", &sig, &c.id(), &step_4)
-					.await
-					.unwrap()
-			);
-		});
-	}
-
-	#[test]
-	fn accepts_a_removed_passkeys_signature_under_a_step_it_was_in() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let (steps, _, b, _) = proposal_example(&crypto).await;
-			let step_2 = hash(&steps[1]);
-			let chain = chain_from(steps);
-			let sig = sign_under(&crypto, &b, &step_2, b"wallet").await;
-
-			assert!(
-				chain
-					.verify(&crypto, b"wallet", &sig, &b.id(), &step_2)
-					.await
-					.unwrap()
-			);
-		});
-	}
-
-	#[test]
-	fn rejects_a_removed_passkeys_signature_under_a_later_step() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let (steps, _, b, _) = proposal_example(&crypto).await;
-			let step_4 = hash(&steps[3]);
-			let chain = chain_from(steps);
-			let sig = sign_under(&crypto, &b, &step_4, b"wallet").await;
-
-			assert!(
-				!chain
-					.verify(&crypto, b"wallet", &sig, &b.id(), &step_4)
-					.await
-					.unwrap()
-			);
-		});
-	}
-
-	#[test]
-	fn rejects_a_signer_named_under_a_step_before_it_joined() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let (steps, _, _, c) = proposal_example(&crypto).await;
-			let step_2 = hash(&steps[1]);
-			let chain = chain_from(steps);
-			let sig = sign_under(&crypto, &c, &step_2, b"wallet").await;
-
-			assert!(
-				!chain
-					.verify(&crypto, b"wallet", &sig, &c.id(), &step_2)
-					.await
-					.unwrap()
-			);
-		});
-	}
-
-	#[test]
-	fn rejects_a_signature_moved_to_another_step() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let (steps, a, _, _) = proposal_example(&crypto).await;
-			let step_2 = hash(&steps[1]);
-			let step_4 = hash(&steps[3]);
-			let chain = chain_from(steps);
-			let sig = sign_under(&crypto, &a, &step_2, b"wallet").await;
-
-			assert!(
-				!chain
-					.verify(&crypto, b"wallet", &sig, &a.id(), &step_4)
-					.await
-					.unwrap()
-			);
-		});
-	}
-
-	#[test]
-	fn rejects_a_step_that_is_not_in_the_chain() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let (steps, _, _, c) = proposal_example(&crypto).await;
-			let chain = chain_from(steps);
-			let unknown = [0; 32];
-			let sig = sign_under(&crypto, &c, &unknown, b"wallet").await;
-
-			assert!(
-				!chain
-					.verify(&crypto, b"wallet", &sig, &c.id(), &unknown)
-					.await
-					.unwrap()
-			);
-		});
-	}
-
-	#[test]
-	fn rejects_a_signature_from_an_unknown_passkey() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let (steps, _, _, _) = proposal_example(&crypto).await;
-			let step_4 = hash(&steps[3]);
-			let stranger = member(&crypto, 9).await;
-			let chain = chain_from(steps);
-			let sig = sign_under(&crypto, &stranger, &step_4, b"wallet").await;
-
-			assert!(
-				!chain
-					.verify(&crypto, b"wallet", &sig, &stranger.id(), &step_4)
-					.await
-					.unwrap()
-			);
-		});
-	}
-
-	#[test]
-	fn rejects_a_signature_claimed_by_another_passkey() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let (steps, a, _, c) = proposal_example(&crypto).await;
-			let step_4 = hash(&steps[3]);
-			let chain = chain_from(steps);
-			let sig = sign_under(&crypto, &c, &step_4, b"wallet").await;
-
-			assert!(
-				!chain
-					.verify(&crypto, b"wallet", &sig, &a.id(), &step_4)
-					.await
-					.unwrap()
-			);
-		});
-	}
-
-	#[test]
-	fn rejects_a_signature_over_different_data() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let (steps, _, _, c) = proposal_example(&crypto).await;
-			let step_4 = hash(&steps[3]);
-			let chain = chain_from(steps);
-			let sig = sign_under(&crypto, &c, &step_4, b"wallet").await;
-
-			assert!(
-				!chain
-					.verify(&crypto, b"forged", &sig, &c.id(), &step_4)
-					.await
-					.unwrap()
-			);
-		});
-	}
-
-	#[test]
-	fn rejects_a_signature_without_the_label() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let (steps, _, _, c) = proposal_example(&crypto).await;
-			let step_4 = hash(&steps[3]);
-			let chain = chain_from(steps);
-			let unlabelled = [&step_4[..], b"wallet"].concat();
-			let sig = crypto
-				.sign(&c.data_keys.private, &unlabelled)
-				.await
-				.unwrap();
-
-			assert!(
-				!chain
-					.verify(&crypto, b"wallet", &sig, &c.id(), &step_4)
-					.await
-					.unwrap()
-			);
-		});
-	}
-
-	#[test]
-	fn rejects_a_signature_made_with_the_chain_key() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let (steps, _, _, c) = proposal_example(&crypto).await;
-			let step_4 = hash(&steps[3]);
-			let chain = chain_from(steps);
-			let labelled = [SIGN_DATA_LABEL, &step_4[..], b"wallet"].concat();
-			let sig = crypto.sign(&c.keys.private, &labelled).await.unwrap();
-
-			assert!(
-				!chain
-					.verify(&crypto, b"wallet", &sig, &c.id(), &step_4)
-					.await
-					.unwrap()
-			);
-		});
-	}
-
-	#[test]
-	fn rejects_a_step_signature_reused_as_a_data_signature() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let (steps, _, _, c) = proposal_example(&crypto).await;
-			let last = steps[3].clone();
-			let step_4 = hash(&last);
-			let chain = chain_from(steps);
-
-			// Step 4 is signed by C alone.
-			let sig = &last.signatures[0].sig;
-
-			assert!(
-				!chain
-					.verify(&crypto, &last.body, sig, &c.id(), &step_4)
-					.await
-					.unwrap()
-			);
-		});
-	}
-}
-
-mod data_signer_sign {
-	use super::*;
-
-	#[test]
-	fn signs_the_data_with_the_label_in_front() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let c = member(&crypto, 3).await;
-
-			let sig = c.data_signer().sign(&crypto, b"wallet").await.unwrap();
-
-			let labelled = [SIGN_DATA_LABEL, b"wallet"].concat();
-			assert!(
-				crypto
-					.verify(&c.data_keys.public, &labelled, &sig)
-					.await
-					.unwrap()
-			);
-		});
-	}
-}
-
 mod chain_signer_sign_step {
 	use super::*;
 
@@ -1419,37 +1110,6 @@ mod passkey_new {
 	}
 
 	#[test]
-	fn data_signing_key_matches_the_listed_public_key() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let (passkey, signers, _) = new_passkey(&crypto).await;
-
-			let sig = crypto.sign(&signers.data().key, b"data").await.unwrap();
-
-			assert_eq!(signers.data().id, CREDENTIAL_ID.to_vec());
-			assert!(
-				crypto
-					.verify(&passkey.data_signing_public_key, b"data", &sig)
-					.await
-					.unwrap()
-			);
-		});
-	}
-
-	#[test]
-	fn uses_different_chain_and_data_keys() {
-		pollster::block_on(async {
-			let (passkey, signers, _) = new_passkey(&crypto()).await;
-
-			assert_ne!(signers.chain().key, signers.data().key);
-			assert_ne!(
-				passkey.chain_signing_public_key,
-				passkey.data_signing_public_key
-			);
-		});
-	}
-
-	#[test]
 	fn ecdh_key_matches_the_listed_public_key() {
 		pollster::block_on(async {
 			let crypto = crypto();
@@ -1481,7 +1141,6 @@ mod passkey_new {
 			let packed = pack(&passkey);
 
 			assert!(!contains(&packed, &signers.chain().key));
-			assert!(!contains(&packed, &signers.data().key));
 			assert!(!contains(&packed, &ecdh_private));
 		});
 	}
@@ -1530,8 +1189,6 @@ mod passkey_unlock {
 
 			assert_eq!(unlocked.chain().id, signers.chain().id);
 			assert_eq!(unlocked.chain().key, signers.chain().key);
-			assert_eq!(unlocked.data().id, signers.data().id);
-			assert_eq!(unlocked.data().key, signers.data().key);
 			assert_eq!(unlocked_ecdh, ecdh_private);
 		});
 	}
@@ -1559,26 +1216,6 @@ mod passkey_unlock {
 					.ecdh_private_key_encrypted
 					.clone(),
 				ecdh_private_key_encrypted: passkey
-					.chain_signing_private_key_encrypted
-					.clone(),
-				..passkey
-			};
-
-			let result = swapped.unlock(&crypto, &PRF_OUTPUT).await;
-			assert_eq!(code(result), "unlock_failed");
-		});
-	}
-
-	#[test]
-	fn fails_if_the_chain_and_data_keys_are_swapped() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let (passkey, _, _) = new_passkey(&crypto).await;
-			let swapped = Passkey {
-				chain_signing_private_key_encrypted: passkey
-					.data_signing_private_key_encrypted
-					.clone(),
-				data_signing_private_key_encrypted: passkey
 					.chain_signing_private_key_encrypted
 					.clone(),
 				..passkey
@@ -1651,22 +1288,6 @@ mod passkey_unlock {
 	}
 
 	#[test]
-	fn fails_if_the_listed_data_signing_key_is_swapped() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let (passkey, _, _) = new_passkey(&crypto).await;
-			let other = crypto.sign_generate().await.unwrap();
-			let swapped = Passkey {
-				data_signing_public_key: other.public,
-				..passkey
-			};
-
-			let result = swapped.unlock(&crypto, &PRF_OUTPUT).await;
-			assert_eq!(code(result), "unlock_failed");
-		});
-	}
-
-	#[test]
 	fn fails_if_the_listed_ecdh_key_is_swapped() {
 		pollster::block_on(async {
 			let crypto = crypto();
@@ -1702,7 +1323,6 @@ mod unlock_passkey {
 
 			assert_eq!(passkey.credential_id, b.id());
 			assert_eq!(signers.chain().key, b.keys.private);
-			assert_eq!(signers.data().key, b.data_keys.private);
 		});
 	}
 
@@ -1748,7 +1368,6 @@ mod unlock_passkey {
 					.unwrap();
 
 			assert_eq!(signers.chain().key, c.keys.private);
-			assert_eq!(signers.data().key, c.data_keys.private);
 		});
 	}
 }
@@ -1794,8 +1413,6 @@ fn passkey(id: u8) -> Passkey {
 		hkdf_input: vec![id; 32],
 		chain_signing_public_key: vec![id; 65],
 		chain_signing_private_key_encrypted: vec![id; 60],
-		data_signing_public_key: vec![id; 65],
-		data_signing_private_key_encrypted: vec![id; 60],
 		ecdh_public_key: vec![id; 65],
 		ecdh_private_key_encrypted: vec![id; 60],
 	}
@@ -1908,7 +1525,6 @@ async fn verifies(
 struct Member {
 	entry: Passkey,
 	keys: KeyPair,
-	data_keys: KeyPair,
 }
 
 impl Member {
@@ -1924,10 +1540,6 @@ impl Member {
 		ChainSigner::new(self.id(), self.keys.private.clone())
 	}
 
-	fn data_signer(&self) -> DataSigner {
-		DataSigner::new(self.id(), self.data_keys.private.clone())
-	}
-
 	/// This member's keys and entry, listed under another credential ID.
 	fn posing_as(&self, id: Vec<u8>) -> Member {
 		Member {
@@ -1936,20 +1548,13 @@ impl Member {
 				..self.entry()
 			},
 			keys: copy_keys(&self.keys),
-			data_keys: copy_keys(&self.data_keys),
 		}
 	}
 }
 
 async fn member(crypto: &TestCrypto, id: u8) -> Member {
-	let (mut entry, keys) = passkey_with_keys(crypto, id).await;
-	let data_keys = crypto.sign_generate().await.unwrap();
-	entry.data_signing_public_key = data_keys.public.clone();
-	Member {
-		entry,
-		keys,
-		data_keys,
-	}
+	let (entry, keys) = passkey_with_keys(crypto, id).await;
+	Member { entry, keys }
 }
 
 fn copy_keys(keys: &KeyPair) -> KeyPair {
@@ -2065,17 +1670,6 @@ async fn removing_a(
 	raw_step(crypto, Some(chain.head_hash().unwrap()), &[c], &[c]).await
 }
 
-/// Signs `data` the way `Chain::sign` does, but under any step.
-async fn sign_under(
-	crypto: &TestCrypto,
-	member: &Member,
-	step: &[u8; 32],
-	data: &[u8],
-) -> Vec<u8> {
-	let signed = [&step[..], data].concat();
-	member.data_signer().sign(crypto, &signed).await.unwrap()
-}
-
 /// The error code of a result that should have failed.
 fn code<T>(result: Result<T, Error>) -> &'static str {
 	match result {
@@ -2094,13 +1688,5 @@ async fn real_member(crypto: &TestCrypto, id: u8) -> Member {
 		private: signers.chain().key.clone(),
 		public: entry.chain_signing_public_key.clone(),
 	};
-	let data_keys = KeyPair {
-		private: signers.data().key.clone(),
-		public: entry.data_signing_public_key.clone(),
-	};
-	Member {
-		entry,
-		keys,
-		data_keys,
-	}
+	Member { entry, keys }
 }

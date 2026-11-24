@@ -1,7 +1,7 @@
 use std::sync::{Mutex, MutexGuard};
 
 use siros_wallet_private_data::trusted_passkey_chain::{
-	Chain, ChainSigner, DataSigner, Error, PackedStep, Passkey, create_chain,
+	Chain, ChainSigner, Error, PackedStep, Passkey, create_chain,
 	create_next_step_adding_passkey, create_next_step_removing_passkey,
 	load_chain, reload_chain, unlock_passkey,
 };
@@ -15,7 +15,6 @@ pub struct TrustedPasskeyChain {
 	inner: Mutex<Chain>,
 	crypto: RustCrypto,
 	chain_signer: Option<ChainSigner>,
-	data_signer: Option<DataSigner>,
 }
 
 #[uniffi::export]
@@ -40,7 +39,6 @@ impl TrustedPasskeyChain {
 				inner: Mutex::new(chain),
 				crypto,
 				chain_signer: Some(signers.chain().clone()),
-				data_signer: Some(signers.data().clone()),
 			};
 
 			Ok(created)
@@ -89,7 +87,6 @@ impl TrustedPasskeyChain {
 				inner: Mutex::new(chain),
 				crypto,
 				chain_signer: Some(current_signers.chain().clone()),
-				data_signer: Some(current_signers.data().clone()),
 			};
 
 			Ok(created)
@@ -120,7 +117,6 @@ impl TrustedPasskeyChain {
 				inner: Mutex::new(chain),
 				crypto,
 				chain_signer: None,
-				data_signer: None,
 			})
 		})
 	}
@@ -174,40 +170,6 @@ impl TrustedPasskeyChain {
 			.collect::<Result<Vec<_>, _>>()?;
 
 		Ok(steps)
-	}
-
-	/// Signs data with this device's passkey under the last step
-	pub fn sign(&self, data: Vec<u8>) -> Result<DataSignature, UniffiError> {
-		let signed = pollster::block_on(self.chain()?.sign(
-			&self.crypto,
-			self.data_signer()?,
-			&data,
-		))?;
-
-		Ok(DataSignature {
-			signature: signed.signature,
-			credential_id: signed.credential_id,
-			step_hash: signed.step_hash.to_vec(),
-		})
-	}
-
-	/// Verifies a signature with the signer's key from the named step
-	pub fn verify(
-		&self,
-		data: Vec<u8>,
-		signature: Vec<u8>,
-		credential_id: Vec<u8>,
-		step_hash: Vec<u8>,
-	) -> Result<bool, UniffiError> {
-		let step_hash = <[u8; 32]>::try_from(step_hash.as_slice())
-			.map_err(|_| Error::InvalidInput("step hash must be 32 bytes"))?;
-		Ok(pollster::block_on(self.chain()?.verify(
-			&self.crypto,
-			&data,
-			&signature,
-			&credential_id,
-			&step_hash,
-		))?)
 	}
 
 	/// Creates the next step with a new passkey.
@@ -270,27 +232,12 @@ impl TrustedPasskeyChain {
 			"changing the chain needs a passkey unlock",
 		))
 	}
-
-	/// The data signer. Set after a passkey unlock.
-	pub(crate) fn data_signer(&self) -> Result<&DataSigner, Error> {
-		self
-			.data_signer
-			.as_ref()
-			.ok_or(Error::UnlockFailed("no data signing key, unlock first"))
-	}
 }
 
 #[derive(uniffi::Record)]
 pub struct TrustedPasskey {
 	pub credential_id: Vec<u8>,
 	pub ecdh_public_key: Vec<u8>,
-}
-
-#[derive(uniffi::Record)]
-pub struct DataSignature {
-	pub signature: Vec<u8>,
-	pub credential_id: Vec<u8>,
-	pub step_hash: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -338,7 +285,7 @@ mod tests {
 	}
 
 	#[test]
-	fn a_reloaded_chain_cannot_sign_or_change_the_chain() {
+	fn a_reloaded_chain_cannot_change_the_chain() {
 		let chain = alice_and_bob_chain();
 		let reloaded = TrustedPasskeyChain::reload(
 			chain.steps().unwrap(),
@@ -347,10 +294,6 @@ mod tests {
 		)
 		.unwrap();
 
-		assert_eq!(
-			error_code(reloaded.sign(b"wallet".to_vec())),
-			"unlock_failed"
-		);
 		assert_eq!(
 			error_code(reloaded.create_next_step_removing_passkey(BOB.to_vec())),
 			"unlock_failed"
@@ -425,45 +368,6 @@ mod tests {
 		chain.append(step).unwrap();
 
 		assert_eq!(trusted_ids(&chain), vec![ALICE.to_vec()]);
-	}
-
-	#[test]
-	fn a_signature_verifies_against_the_chain() {
-		let chain = alice_chain();
-		let signed = chain.sign(b"wallet".to_vec()).unwrap();
-
-		assert_eq!(signed.credential_id, ALICE.to_vec());
-		assert_eq!(signed.step_hash, chain.head_hash().unwrap());
-		assert!(
-			chain
-				.verify(
-					b"wallet".to_vec(),
-					signed.signature.clone(),
-					signed.credential_id.clone(),
-					signed.step_hash.clone()
-				)
-				.unwrap()
-		);
-		assert!(
-			!chain
-				.verify(
-					b"tampered".to_vec(),
-					signed.signature,
-					signed.credential_id,
-					signed.step_hash
-				)
-				.unwrap()
-		);
-	}
-
-	#[test]
-	fn verify_rejects_a_step_hash_of_the_wrong_length() {
-		let chain = alice_chain();
-		let signature = chain.sign(b"wallet".to_vec()).unwrap().signature;
-
-		let result =
-			chain.verify(b"wallet".to_vec(), signature, ALICE.to_vec(), vec![0; 31]);
-		assert!(result.is_err());
 	}
 
 	#[test]

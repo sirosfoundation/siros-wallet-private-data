@@ -1,6 +1,6 @@
 use js_sys::Uint8Array;
 use siros_wallet_private_data::trusted_passkey_chain::{
-	Chain, ChainSigner, DataSigner, Error, PackedStep, Passkey, create_chain,
+	Chain, ChainSigner, Error, PackedStep, Passkey, create_chain,
 	create_next_step_adding_passkey, create_next_step_removing_passkey,
 	load_chain, reload_chain, unlock_passkey,
 };
@@ -15,7 +15,6 @@ pub struct TrustedPasskeyChain {
 	inner: Chain,
 	crypto: WebCrypto,
 	chain_signer: Option<ChainSigner>,
-	data_signer: Option<DataSigner>,
 }
 
 impl TrustedPasskeyChain {
@@ -30,13 +29,6 @@ impl TrustedPasskeyChain {
 			js_error(Error::UnlockFailed(
 				"changing the chain needs a passkey unlock",
 			))
-		})
-	}
-
-	/// The data signer. Set after a passkey unlock.
-	pub(crate) fn data_signer(&self) -> Result<&DataSigner, JsValue> {
-		self.data_signer.as_ref().ok_or_else(|| {
-			js_error(Error::UnlockFailed("no data signing key, unlock first"))
 		})
 	}
 }
@@ -64,7 +56,6 @@ impl TrustedPasskeyChain {
 			inner: chain,
 			crypto,
 			chain_signer: Some(signers.chain().clone()),
-			data_signer: Some(signers.data().clone()),
 		};
 
 		Ok(created)
@@ -113,7 +104,6 @@ impl TrustedPasskeyChain {
 			inner: chain,
 			crypto,
 			chain_signer: Some(current_signers.chain().clone()),
-			data_signer: Some(current_signers.data().clone()),
 		};
 
 		Ok(created)
@@ -145,7 +135,6 @@ impl TrustedPasskeyChain {
 			inner: chain,
 			crypto,
 			chain_signer: None,
-			data_signer: None,
 		})
 	}
 
@@ -210,40 +199,6 @@ impl TrustedPasskeyChain {
 		Ok(steps)
 	}
 
-	/// Signs data with this device's passkey under the last step
-	pub async fn sign(&self, data: Vec<u8>) -> Result<DataSignature, JsValue> {
-		let signed = self
-			.inner
-			.sign(&self.crypto, self.data_signer()?, &data)
-			.await
-			.map_err(js_error)?;
-
-		Ok(DataSignature {
-			signature: signed.signature,
-			credential_id: signed.credential_id,
-			step_hash: signed.step_hash.to_vec(),
-		})
-	}
-
-	/// Verifies a signature with the signer's key from the named step
-	pub async fn verify(
-		&self,
-		data: Vec<u8>,
-		signature: Vec<u8>,
-		#[wasm_bindgen(js_name = credentialId)] credential_id: Vec<u8>,
-		#[wasm_bindgen(js_name = stepHash)] step_hash: Vec<u8>,
-	) -> Result<bool, JsValue> {
-		let step_hash =
-			<[u8; 32]>::try_from(step_hash.as_slice()).map_err(|_| {
-				js_error(Error::InvalidInput("step hash must be 32 bytes"))
-			})?;
-		self
-			.inner
-			.verify(&self.crypto, &data, &signature, &credential_id, &step_hash)
-			.await
-			.map_err(js_error)
-	}
-
 	/// Creates the next step with a new passkey.
 	/// Does not append it to the chain.
 	#[wasm_bindgen(js_name = createNextStepAddingPasskey)]
@@ -301,13 +256,4 @@ pub struct TrustedPasskey {
 	pub credential_id: Vec<u8>,
 	#[wasm_bindgen(js_name = ecdhPublicKey)]
 	pub ecdh_public_key: Vec<u8>,
-}
-
-#[wasm_bindgen(getter_with_clone)]
-pub struct DataSignature {
-	pub signature: Vec<u8>,
-	#[wasm_bindgen(js_name = credentialId)]
-	pub credential_id: Vec<u8>,
-	#[wasm_bindgen(js_name = stepHash)]
-	pub step_hash: Vec<u8>,
 }

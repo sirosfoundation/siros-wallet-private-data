@@ -442,28 +442,6 @@ mod session_permit_create {
 	}
 
 	#[test]
-	fn is_not_signed_by_the_data_key() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let a = member(&crypto, 1).await;
-			let chain = chain_started_by(&crypto, &a).await;
-			let raw = raw(&permit_by(&crypto, &chain, &a).await);
-
-			let labelled = permit_signed_bytes(&raw.data);
-			assert!(
-				!crypto
-					.verify(
-						a.passkey.data_signing_public_key(),
-						&labelled,
-						&raw.signature
-					)
-					.await
-					.unwrap()
-			);
-		});
-	}
-
-	#[test]
 	fn fails_for_a_passkey_never_in_the_chain() {
 		pollster::block_on(async {
 			let crypto = crypto();
@@ -1199,9 +1177,16 @@ mod data_signature_sign {
 			let signed = sign_now(&crypto, &chain, &keys, &permit, b"").await;
 
 			assert!(
-				verify(&crypto, &chain, &permit, &signed.step_hash, b"", &signed.signature)
-					.await
-					.is_ok()
+				verify(
+					&crypto,
+					&chain,
+					&permit,
+					&signed.step_hash,
+					b"",
+					&signed.signature
+				)
+				.await
+				.is_ok()
 			);
 		});
 	}
@@ -1240,7 +1225,8 @@ mod data_signature_sign {
 			.await
 			.unwrap();
 
-			let signed = sign_now(&crypto, &reloaded, &keys, &permit, b"wallet").await;
+			let signed =
+				sign_now(&crypto, &reloaded, &keys, &permit, b"wallet").await;
 
 			assert!(
 				verify(
@@ -1378,7 +1364,8 @@ mod data_signature_sign {
 			raw.signature = vec![0; 64];
 
 			let result =
-				sign(&crypto, &clock(), &chain, &keys, &from_raw(&raw), b"wallet").await;
+				sign(&crypto, &clock(), &chain, &keys, &from_raw(&raw), b"wallet")
+					.await;
 
 			assert_eq!(code(result), "invalid_permit");
 		});
@@ -1399,7 +1386,8 @@ mod data_signature_sign {
 				.unwrap();
 
 			let result =
-				sign(&crypto, &clock(), &chain, &keys, &from_raw(&raw), b"wallet").await;
+				sign(&crypto, &clock(), &chain, &keys, &from_raw(&raw), b"wallet")
+					.await;
 
 			assert_eq!(code(result), "invalid_permit");
 		});
@@ -1489,9 +1477,15 @@ mod data_signature_verify {
 			add(&crypto, &mut chain, &a, &b).await;
 			let step_2 = chain.head_hash().unwrap();
 
-			let moved =
-				verify(&crypto, &chain, &permit, &step_2, b"wallet", &signed.signature)
-					.await;
+			let moved = verify(
+				&crypto,
+				&chain,
+				&permit,
+				&step_2,
+				b"wallet",
+				&signed.signature,
+			)
+			.await;
 			let original = verify(
 				&crypto,
 				&chain,
@@ -1579,9 +1573,15 @@ mod data_signature_verify {
 			let last = changed.len() - 1;
 			changed[last] ^= 1;
 
-			let result =
-				verify(&crypto, &chain, &permit, &signed.step_hash, b"wallet", &changed)
-					.await;
+			let result = verify(
+				&crypto,
+				&chain,
+				&permit,
+				&signed.step_hash,
+				b"wallet",
+				&changed,
+			)
+			.await;
 
 			assert_eq!(code(result), "invalid_signature");
 		});
@@ -1603,9 +1603,15 @@ mod data_signature_verify {
 			];
 
 			for (name, signature) in malformed {
-				let result =
-					verify(&crypto, &chain, &permit, &signed.step_hash, b"wallet", &signature)
-						.await;
+				let result = verify(
+					&crypto,
+					&chain,
+					&permit,
+					&signed.step_hash,
+					b"wallet",
+					&signature,
+				)
+				.await;
 
 				assert_eq!(code(result), "invalid_signature", "{name}");
 			}
@@ -1622,7 +1628,10 @@ mod data_signature_verify {
 			let step = chain.head_hash().unwrap();
 			let other = crypto.sign_generate().await.unwrap();
 			let signature = crypto
-				.sign(&other.private, &data_bytes(&step, &permit.hash(), b"wallet"))
+				.sign(
+					&other.private,
+					&data_bytes(&step, &permit.hash(), b"wallet"),
+				)
 				.await
 				.unwrap();
 
@@ -1650,7 +1659,9 @@ mod data_signature_verify {
 			]
 			.concat();
 
-			for (name, bytes) in [("no label", unlabelled), ("permit label", as_permit)] {
+			for (name, bytes) in
+				[("no label", unlabelled), ("permit label", as_permit)]
+			{
 				let signature = crypto
 					.sign(keys.signing_private_key(), &bytes)
 					.await
@@ -1724,9 +1735,15 @@ mod data_signature_verify {
 			let (keys, permit) = session(&crypto, &chain, &a).await;
 			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
 
-			let result =
-				verify(&crypto, &chain, &permit, &[0; 32], b"wallet", &signed.signature)
-					.await;
+			let result = verify(
+				&crypto,
+				&chain,
+				&permit,
+				&[0; 32],
+				b"wallet",
+				&signed.signature,
+			)
+			.await;
 
 			assert_eq!(code(result), "invalid_permit");
 		});
@@ -1754,9 +1771,15 @@ mod data_signature_verify {
 				&signed.signature,
 			)
 			.await;
-			let now =
-				verify(&crypto, &chain, &permit, &step_3, b"wallet", &signed.signature)
-					.await;
+			let now = verify(
+				&crypto,
+				&chain,
+				&permit,
+				&step_3,
+				b"wallet",
+				&signed.signature,
+			)
+			.await;
 
 			assert!(then.is_ok());
 			assert_eq!(code(now), "invalid_permit");
@@ -1795,10 +1818,16 @@ mod data_signature_verify {
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let keys = Keys::generate(&crypto).await.unwrap();
-			let expired =
-				Permit::create(&crypto, &TestClock(0), &chain, a.signers.chain(), &keys, 0)
-					.await
-					.unwrap();
+			let expired = Permit::create(
+				&crypto,
+				&TestClock(0),
+				&chain,
+				a.signers.chain(),
+				&keys,
+				0,
+			)
+			.await
+			.unwrap();
 			let step = chain.head_hash().unwrap();
 			let signature = crypto
 				.sign(
