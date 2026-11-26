@@ -157,21 +157,6 @@ impl Passkey {
 }
 
 #[derive(Clone)]
-pub struct PasskeySigners {
-	chain: ChainSigner,
-}
-
-impl PasskeySigners {
-	pub fn new(chain: ChainSigner) -> Self {
-		Self { chain }
-	}
-
-	pub fn chain(&self) -> &ChainSigner {
-		&self.chain
-	}
-}
-
-#[derive(Clone)]
 pub struct ChainSigner {
 	pub(super) id: Vec<u8>,
 	pub(super) key: Vec<u8>,
