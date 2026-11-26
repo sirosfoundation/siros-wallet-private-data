@@ -22,6 +22,9 @@ pub enum Error {
 	/// a signature didn't verify
 	#[error("invalid signature: {0}")]
 	InvalidSignature(&'static str),
+	/// unsupported version
+	#[error("unsupported version: {0}")]
+	UnsupportedVersion(u8),
 	/// an error from the trusted passkey chain, passed through
 	#[error(transparent)]
 	Chain(#[from] ChainError),
@@ -41,6 +44,7 @@ impl CoreError for Error {
 			Self::InvalidKeys(_) => "invalid_keys",
 			Self::PasskeyNotTrusted(_) => "passkey_not_trusted",
 			Self::InvalidSignature(_) => "invalid_signature",
+			Self::UnsupportedVersion(_) => "unsupported_version",
 			Self::Chain(error) => error.code(),
 			Self::InvalidInput(_) => "invalid_input",
 			Self::Internal(_) => "internal",

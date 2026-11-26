@@ -11,31 +11,33 @@ import (
 
 // Chain client errors
 var (
-	ErrStepNotNext         = errors.New("step is not next")
-	ErrStepTooLarge        = errors.New("step too large")
-	ErrStepUnmarshal       = errors.New("step cant be unmarshaled")
-	ErrStepBodyUnmarshal   = errors.New("step body cant be unmarshaled")
-	ErrStepNotEnoughSigs   = errors.New("step needs at least 1 signature")
-	ErrStepIsFirstWithPrev = errors.New("step is first but has prev")
-	ErrPrevMismatch        = errors.New("prev doesn't match")
-	ErrStepMissingPrev     = errors.New("step missing prev")
-	ErrStepNotSignedByPrev = errors.New("step not signed by a passkey from the previous step")
-	ErrStepBadSignature    = errors.New("step has an invalid signature")
-	ErrStepAlreadyAppended = errors.New("step is already in the chain")
+	ErrStepNotNext            = errors.New("step is not next")
+	ErrStepTooLarge           = errors.New("step too large")
+	ErrStepUnmarshal          = errors.New("step cant be unmarshaled")
+	ErrStepBodyUnmarshal      = errors.New("step body cant be unmarshaled")
+	ErrStepNotEnoughSigs      = errors.New("step needs at least 1 signature")
+	ErrStepIsFirstWithPrev    = errors.New("step is first but has prev")
+	ErrPrevMismatch           = errors.New("prev doesn't match")
+	ErrStepMissingPrev        = errors.New("step missing prev")
+	ErrStepNotSignedByPrev    = errors.New("step not signed by a passkey from the previous step")
+	ErrStepBadSignature       = errors.New("step has an invalid signature")
+	ErrStepAlreadyAppended    = errors.New("step is already in the chain")
+	ErrStepUnsupportedVersion = errors.New("unsupported step version")
 )
 
 // Session permit client errors
 var (
-	ErrPermitTooLarge      = errors.New("permit too large")
-	ErrPermitUnmarshal     = errors.New("permit cant be unmarshaled")
-	ErrPermitDataUnmarshal = errors.New("permit data cant be unmarshaled")
-	ErrPermitExpired       = errors.New("permit is expired")
-	ErrPermitTooLongLived  = errors.New("permit expires too far in the future")
-	ErrPermitNoChain       = errors.New("account has no chain to check the permit against")
-	ErrPermitNotTrusted    = errors.New("permit signer isn't in the chain's last step")
-	ErrPermitBadSignature  = errors.New("permit has an invalid signature")
-	ErrPermitBadKey        = errors.New("permit has a bad key")
-	ErrPermitHashInvalid   = errors.New("permit hash isn't 32 bytes of hex")
+	ErrPermitTooLarge           = errors.New("permit too large")
+	ErrPermitUnmarshal          = errors.New("permit cant be unmarshaled")
+	ErrPermitDataUnmarshal      = errors.New("permit data cant be unmarshaled")
+	ErrPermitExpired            = errors.New("permit is expired")
+	ErrPermitTooLongLived       = errors.New("permit expires too far in the future")
+	ErrPermitNoChain            = errors.New("account has no chain to check the permit against")
+	ErrPermitNotTrusted         = errors.New("permit signer isn't in the chain's last step")
+	ErrPermitBadSignature       = errors.New("permit has an invalid signature")
+	ErrPermitBadKey             = errors.New("permit has a bad key")
+	ErrPermitHashInvalid        = errors.New("permit hash isn't 32 bytes of hex")
+	ErrPermitUnsupportedVersion = errors.New("unsupported permit version")
 )
 
 // Request errors
@@ -88,6 +90,8 @@ var errorResponses = []struct {
 	{ErrPermitHashInvalid, http.StatusBadRequest, "permit_hash_invalid"},
 	{ErrUnauthorized, http.StatusUnauthorized, "unauthorized"},
 	{ErrMethodNotAllowed, http.StatusMethodNotAllowed, "method_not_allowed"},
+	{ErrStepUnsupportedVersion, http.StatusBadRequest, "step_unsupported_version"},
+	{ErrPermitUnsupportedVersion, http.StatusBadRequest, "permit_unsupported_version"},
 }
 
 func MapError(err error) (status int, code string) {

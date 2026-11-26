@@ -15,6 +15,9 @@ pub enum Error {
 	/// a step can't be parsed or breaks the rules
 	#[error("invalid step: {0}")]
 	InvalidStep(&'static str),
+	/// unsupported version
+	#[error("unsupported version: {0}")]
+	UnsupportedVersion(u8),
 	/// the PRF output doesn't unlock the keys
 	#[error("unlock failed: {0}")]
 	UnlockFailed(&'static str),
@@ -36,6 +39,7 @@ impl CoreError for Error {
 			Error::UnlockFailed(_) => "unlock_failed",
 			Error::Internal(_) => "internal",
 			Error::InvalidInput(_) => "invalid_input",
+			Error::UnsupportedVersion(_) => "unsupported_version",
 		}
 	}
 

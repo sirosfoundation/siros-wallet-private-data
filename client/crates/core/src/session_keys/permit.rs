@@ -10,6 +10,8 @@ use crate::{
 	trusted_passkey_chain::{Chain, ChainSigner, permit_signed_bytes},
 };
 
+pub const PERMIT_VERSION_1: u8 = 1;
+
 /// The session permit is a public document signed by a trusted passkey,
 /// authorizing a client's session keys to be used to lock data to.
 #[derive(Serialize, Deserialize)]
@@ -34,6 +36,7 @@ impl Permit {
 	) -> Result<Self> {
 		// 1. assemble the permit data
 		let data = PermitData {
+			version: PERMIT_VERSION_1,
 			credential_id: signer.id().to_vec(),
 			signing_public_key: keys.signing_public_key().to_vec(),
 			ecdh_public_key: keys.ecdh_public_key().to_vec(),
@@ -77,6 +80,11 @@ impl Permit {
 		step_hash: &[u8; 32],
 	) -> Result<PermitData> {
 		let data = self.data()?;
+
+		if data.version != PERMIT_VERSION_1 {
+			return Err(Error::UnsupportedVersion(data.version));
+		}
+
 		let Some(passkey) = chain.passkey_in_step(step_hash, &data.credential_id)
 		else {
 			return Err(Error::InvalidPermit(
@@ -137,6 +145,9 @@ impl Permit {
 
 #[derive(Serialize, Deserialize)]
 pub struct PermitData {
+	/// Permit version number
+	#[serde(default)]
+	version: u8,
 	/// The credential ID of the passkey.
 	#[serde(with = "serde_bytes")]
 	credential_id: Vec<u8>,

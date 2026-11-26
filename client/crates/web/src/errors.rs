@@ -29,6 +29,7 @@ export type TrustedPasskeyChainErrorCode =
 	| "passkey_not_trusted"
 	| "steps_rejected"
 	| "invalid_step"
+	| "unsupported_version"
 	| "unlock_failed"
 	| "invalid_input"
 	| "internal";
@@ -49,6 +50,7 @@ export type SessionKeysErrorCode =
 	| "invalid_keys"
 	| "passkey_not_trusted"
 	| "invalid_signature"
+	| "unsupported_version"
 	| "invalid_input"
 	| "internal"
 	| TrustedPasskeyChainErrorCode;
@@ -128,6 +130,7 @@ mod tests {
 		let errors = vec![
 			ChainError::RollbackDetected,
 			ChainError::PasskeyNotTrusted(""),
+			ChainError::UnsupportedVersion(1),
 			ChainError::StepsRejected {
 				rejected: 1,
 				reason: Box::new(ChainError::InvalidStep("")),
@@ -144,6 +147,7 @@ mod tests {
 				| ChainError::PasskeyNotTrusted(_)
 				| ChainError::StepsRejected { .. }
 				| ChainError::InvalidStep(_)
+				| ChainError::UnsupportedVersion(_)
 				| ChainError::UnlockFailed(_)
 				| ChainError::InvalidInput(_)
 				| ChainError::Internal(_) => {}
@@ -160,6 +164,7 @@ mod tests {
 			SessionKeysError::InvalidKeys(""),
 			SessionKeysError::PasskeyNotTrusted(""),
 			SessionKeysError::InvalidSignature(""),
+			SessionKeysError::UnsupportedVersion(1),
 			SessionKeysError::InvalidInput(""),
 			SessionKeysError::Internal(String::new()),
 		];
@@ -172,7 +177,8 @@ mod tests {
 				| SessionKeysError::PasskeyNotTrusted(_)
 				| SessionKeysError::InvalidSignature(_)
 				| SessionKeysError::InvalidInput(_)
-				| SessionKeysError::Internal(_) => {}
+				| SessionKeysError::Internal(_)
+				| SessionKeysError::UnsupportedVersion(_) => {}
 				SessionKeysError::Chain(_) => {}
 			}
 		}

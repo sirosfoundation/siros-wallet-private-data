@@ -1,3 +1,4 @@
+use ciborium::value::Value;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -393,6 +394,7 @@ mod chain_append {
 			let honest = raw_step(&crypto, prev, &[&a, &b], &[&a, &b]).await;
 			let step = PackedStep {
 				body: pack(&StepBody {
+					version: 1,
 					prev,
 					passkeys: vec![a.entry(), b.entry(), stranger.entry()],
 				}),
@@ -411,6 +413,7 @@ mod chain_append {
 			let stranger = member(&crypto, 9).await;
 			let posing_as_a = ChainSigner::new(a.id(), stranger.keys.private.clone());
 			let body = StepBody {
+				version: 1,
 				prev: last_hash(&chain),
 				passkeys: vec![a.entry(), stranger.entry()],
 			};
@@ -1524,6 +1527,154 @@ mod unlocked_unwrap_key {
 	}
 }
 
+mod step_version {
+	use super::*;
+
+	#[test]
+	fn a_new_chains_first_step_is_version_1() {
+		pollster::block_on(async {
+			let (_, packed, _) = one_passkey_chain(&crypto()).await;
+
+			assert_eq!(version_in(&packed), Some(version(1)));
+		});
+	}
+
+	#[test]
+	fn a_step_adding_a_passkey_is_version_1() {
+		pollster::block_on(async {
+			let (_, step, _, _) = adding_step(&crypto()).await;
+
+			assert_eq!(version_in(&step.packed), Some(version(1)));
+		});
+	}
+
+	#[test]
+	fn a_step_removing_a_passkey_is_version_1() {
+		pollster::block_on(async {
+			let (_, step, _) = removing_step(&crypto()).await;
+
+			assert_eq!(version_in(&step.packed), Some(version(1)));
+		});
+	}
+
+	#[test]
+	fn the_version_is_in_the_signed_and_hashed_bytes() {
+		// Signatures and the hash cover exactly `body`, so a version found in
+		// those bytes can't be changed without breaking both.
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (_, step, first_keys, _) = adding_step(&crypto).await;
+
+			assert_eq!(version_in(&step.packed), Some(version(1)));
+			assert!(verifies(&crypto, &first_keys, &step, 0).await);
+			assert_eq!(step.hash, hash(&step.packed));
+		});
+	}
+
+	#[test]
+	fn append_rejects_a_correctly_signed_step_with_an_unknown_version() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			for unknown in [0, 2, 255] {
+				let (mut chain, a) = chain_started_by(&crypto, 1).await;
+				let step =
+					versioned_step(&crypto, &chain, &a, Some(version(unknown))).await;
+
+				let result = chain.append(&crypto, step).await;
+
+				assert_eq!(code(result), "unsupported_version", "version {unknown}");
+				assert_eq!(chain.steps.len(), 1);
+			}
+		});
+	}
+
+	#[test]
+	fn append_rejects_a_correctly_signed_step_without_a_version() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (mut chain, a) = chain_started_by(&crypto, 1).await;
+			let step = versioned_step(&crypto, &chain, &a, None).await;
+
+			let result = chain.append(&crypto, step).await;
+
+			assert_eq!(code(result), "unsupported_version");
+			assert_eq!(chain.steps.len(), 1);
+		});
+	}
+
+	#[test]
+	fn append_rejects_a_version_that_is_not_a_number() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (mut chain, a) = chain_started_by(&crypto, 1).await;
+			let step =
+				versioned_step(&crypto, &chain, &a, Some(Value::Text("1".into())))
+					.await;
+
+			let result = chain.append(&crypto, step).await;
+
+			assert_eq!(code(result), "invalid_step");
+			assert_eq!(chain.steps.len(), 1);
+		});
+	}
+
+	#[test]
+	fn load_keeps_reading_up_to_a_step_from_a_newer_version() {
+		// An old client meeting a newer client's step reads on from the last
+		// step it understands, and only writing is blocked.
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (mut steps, a, _, c) = proposal_example(&crypto).await;
+			let newer =
+				versioned_raw_step(&crypto, Some(hash(&steps[3])), &[&a, &c], &[&c], 2)
+					.await;
+			steps.push(newer);
+
+			let chain = load_chain(&crypto, steps, &c.id(), &c.keys.public, None)
+				.await
+				.unwrap();
+
+			assert_eq!(chain.rejected_steps(), 1);
+			assert_eq!(trusted_ids(&chain), vec![a.id(), c.id()]);
+			assert_eq!(rejection_code(&chain), Some("unsupported_version"));
+		});
+	}
+
+	#[test]
+	fn load_fails_if_the_step_my_passkey_joined_in_has_an_unknown_version() {
+		// The join step is the anchor every later step is checked against, so
+		// there's nothing to fall back to.
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let first = versioned_raw_step(&crypto, None, &[&a], &[&a], 2).await;
+
+			let result =
+				load_chain(&crypto, vec![first], &a.id(), &a.keys.public, None).await;
+
+			assert_eq!(code(result), "unsupported_version");
+		});
+	}
+
+	#[test]
+	fn reload_keeps_reading_up_to_a_step_from_a_newer_version() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (mut steps, a, _, c) = proposal_example(&crypto).await;
+			let step_4 = hash(&steps[3]);
+			steps.push(
+				versioned_raw_step(&crypto, Some(step_4), &[&a, &c], &[&c], 2).await,
+			);
+
+			let chain = reload_chain(&crypto, steps, &c.id(), step_4).await.unwrap();
+
+			assert_eq!(chain.rejected_steps(), 1);
+			assert_eq!(trusted_ids(&chain), vec![a.id(), c.id()]);
+			assert_eq!(rejection_code(&chain), Some("unsupported_version"));
+		});
+	}
+}
+
 // ==================================================================
 // Helpers
 // ==================================================================
@@ -1545,6 +1696,7 @@ fn pack<T: Serialize>(value: &T) -> Vec<u8> {
 
 fn step_body() -> StepBody {
 	StepBody {
+		version: 1,
 		prev: Some([7; 32]),
 		passkeys: vec![passkey(1), passkey(2)],
 	}
@@ -1733,6 +1885,7 @@ async fn raw_step(
 	signed_by: &[&Member],
 ) -> PackedStep {
 	let body = StepBody {
+		version: 1,
 		prev,
 		passkeys: listed.iter().map(|m| m.entry()).collect(),
 	};
@@ -1868,4 +2021,85 @@ async fn real_member(crypto: &TestCrypto, id: u8) -> Member {
 		public: entry.chain_signing_public_key.clone(),
 	};
 	Member { entry, keys }
+}
+
+fn version(n: u64) -> Value {
+	Value::Integer(n.into())
+}
+
+/// The `version` field as written in the step's body bytes, if there is one.
+fn version_in(step: &PackedStep) -> Option<Value> {
+	let body: Value = ciborium::from_reader(step.body.as_slice()).unwrap();
+	let Value::Map(fields) = body else {
+		panic!("step body isn't a CBOR map");
+	};
+	fields
+		.into_iter()
+		.find(|(key, _)| matches!(key, Value::Text(name) if name == "version"))
+		.map(|(_, value)| value)
+}
+
+/// Like `StepBody`, but the version can be anything, or missing.
+#[derive(Serialize)]
+struct RawStepBody {
+	#[serde(skip_serializing_if = "Option::is_none")]
+	version: Option<Value>,
+	prev: Option<[u8; 32]>,
+	passkeys: Vec<Passkey>,
+}
+
+/// A step that would be accepted on `chain` if it weren't for its version: it
+/// links to the last step, and `by` and a new passkey both sign it.
+async fn versioned_step(
+	crypto: &TestCrypto,
+	chain: &Chain,
+	by: &Member,
+	version: Option<Value>,
+) -> PackedStep {
+	let new = member(crypto, 2).await;
+	let body = pack(&RawStepBody {
+		version,
+		prev: last_hash(chain),
+		passkeys: vec![by.entry(), new.entry()],
+	});
+	signed_body(crypto, body, &[by, &new]).await
+}
+
+/// `raw_step` with another version number.
+async fn versioned_raw_step(
+	crypto: &TestCrypto,
+	prev: Option<[u8; 32]>,
+	listed: &[&Member],
+	signed_by: &[&Member],
+	n: u64,
+) -> PackedStep {
+	let body = pack(&RawStepBody {
+		version: Some(version(n)),
+		prev,
+		passkeys: listed.iter().map(|m| m.entry()).collect(),
+	});
+	signed_body(crypto, body, signed_by).await
+}
+
+async fn signed_body(
+	crypto: &TestCrypto,
+	body: Vec<u8>,
+	signed_by: &[&Member],
+) -> PackedStep {
+	let mut signatures = Vec::new();
+	for m in signed_by {
+		signatures.push(Signature {
+			credential_id: m.id(),
+			sig: m.chain_signer().sign_step(crypto, &body).await.unwrap(),
+		});
+	}
+	PackedStep { body, signatures }
+}
+
+/// Why a loaded chain stopped accepting steps, as an error code.
+fn rejection_code(chain: &Chain) -> Option<&'static str> {
+	match chain.check_writable() {
+		Err(Error::StepsRejected { reason, .. }) => Some(reason.code()),
+		_ => None,
+	}
 }

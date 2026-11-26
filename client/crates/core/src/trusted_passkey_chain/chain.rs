@@ -7,6 +7,7 @@ use crate::deps::crypto::Crypto;
 use crate::trusted_passkey_chain::ChainSigner;
 use crate::trusted_passkey_chain::passkey::step_signed_bytes;
 use crate::trusted_passkey_chain::resources::{Error, Result};
+use crate::trusted_passkey_chain::step::STEP_VERSION_1;
 use crate::trusted_passkey_chain::unlocked::Unlocked;
 
 #[derive(Default)]
@@ -133,6 +134,7 @@ pub async fn create_chain<C: Crypto>(
 	signer: ChainSigner,
 ) -> Result<(Chain, PackedStep)> {
 	let step_body = StepBody {
+		version: STEP_VERSION_1,
 		prev: None,
 		passkeys: vec![passkey],
 	};
@@ -265,6 +267,7 @@ pub async fn create_next_step_adding_passkey<C: Crypto>(
 	passkeys.push(passkey.clone());
 
 	let step_body = StepBody {
+		version: STEP_VERSION_1,
 		prev: Some(last_hash),
 		passkeys,
 	};
@@ -306,6 +309,7 @@ pub async fn create_next_step_removing_passkey<C: Crypto>(
 	}
 
 	let step_body = StepBody {
+		version: STEP_VERSION_1,
 		prev: Some(last_hash),
 		passkeys,
 	};
@@ -330,6 +334,8 @@ async fn check_new_step<C: Crypto>(
 	if let Some(new_passkey) = &new_passkey {
 		check_new_passkey_signed(crypto, next, new_passkey).await?;
 	}
+
+	check_correct_version(next)?;
 
 	check_signed_by_last_step(crypto, prev, next, &new_passkey).await?;
 
@@ -436,6 +442,13 @@ async fn check_new_passkey_signed<C: Crypto>(
 	Ok(())
 }
 
+fn check_correct_version(next: &ParsedStep) -> Result<()> {
+	if next.body.version != STEP_VERSION_1 {
+		return Err(Error::UnsupportedVersion(next.body.version));
+	}
+	Ok(())
+}
+
 async fn check_signed_by_last_step<C: Crypto>(
 	crypto: &C,
 	prev: &ParsedStep,
@@ -508,6 +521,9 @@ async fn find_join_step<C: Crypto>(
 						if !verified {
 							return Err(Error::InvalidStep("invalid signature"));
 						}
+
+						check_correct_version(&parsed)?;
+
 						return Ok(index);
 					}
 					None => continue,

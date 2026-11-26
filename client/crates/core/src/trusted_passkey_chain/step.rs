@@ -12,6 +12,8 @@ use crate::{
 	},
 };
 
+pub const STEP_VERSION_1: u8 = 1;
+
 /// Construct a chain step
 pub(super) async fn build_step<C: Crypto>(
 	crypto: &C,
@@ -113,6 +115,8 @@ pub struct Signature {
 
 #[derive(Serialize, Deserialize)]
 pub struct StepBody {
+	#[serde(default)]
+	pub(super) version: u8,
 	pub(super) prev: Option<[u8; 32]>,
 	pub(super) passkeys: Vec<Passkey>,
 }

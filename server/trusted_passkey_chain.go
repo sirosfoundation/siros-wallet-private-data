@@ -14,6 +14,7 @@ import (
 )
 
 const ChainStepSizeLimit = 64 << 10
+const StepVersion1 = 1
 
 // StepSignLabel is put in front of a step body before signing, so a step
 // signature can't be reused as any other kind of signature. Must match
@@ -112,6 +113,11 @@ func (c *TrustedPasskeyChain) Append(
 		}
 	}
 
+	// check version
+	if parsedBody.Version != StepVersion1 {
+		return ErrStepUnsupportedVersion
+	}
+
 	if n == 0 {
 		// If first step, prev must be nil
 		if parsedBody.Prev != nil {
@@ -183,6 +189,7 @@ func (c *TrustedPasskeyChain) Append(
 }
 
 type ParsedStepBody struct {
+	Version  uint8     `cbor:"version" json:"version"`
 	Prev     *[32]byte `cbor:"prev" json:"prev"`
 	Passkeys []Passkey `cbor:"passkeys" json:"passkeys"`
 }

@@ -16,6 +16,7 @@ import (
 
 const PermitSizeLimit = 1024
 const PermitMaxLifeTime = 30 * time.Hour // A bit over 24h, just in case
+const PermitVersion1 = 1
 
 // PermitSignLabel is put in front of a session permit's data before signing.
 // Must match SIGN_PERMIT_LABEL in the Rust client.
@@ -115,6 +116,11 @@ func (s *SessionPermits) AddPermit(
 	_, err = ecdh.P256().NewPublicKey(parsedData.ECDHPublicKey)
 	if err != nil {
 		return ErrPermitBadKey
+	}
+
+	// check version
+	if parsedData.Version != PermitVersion1 {
+		return ErrPermitUnsupportedVersion
 	}
 
 	// check signature
@@ -243,6 +249,7 @@ func (p *ParsedSessionPermit) Hash() string {
 }
 
 type ParsedSessionPermitData struct {
+	Version          uint8  `cbor:"version" json:"version"`
 	CredentialID     []byte `cbor:"credential_id" json:"credential_id"`
 	SigningPublicKey []byte `cbor:"signing_public_key" json:"signing_public_key"`
 	ECDHPublicKey    []byte `cbor:"ecdh_public_key" json:"ecdh_public_key"`

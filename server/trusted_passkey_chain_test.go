@@ -190,6 +190,50 @@ func TestAppendRejectsInvalidSteps(t *testing.T) {
 			step:     first,
 			want:     ErrStepAlreadyAppended,
 		},
+		{
+			name: "first step without a version",
+			step: pack(t, bodyWith(t, nil, "x", func(b map[string]any) {
+				delete(b, "version")
+			})),
+			want: ErrStepUnsupportedVersion,
+		},
+		{
+			name: "first step with version 0",
+			step: pack(t, bodyWith(t, nil, "x", func(b map[string]any) {
+				b["version"] = 0
+			})),
+			want: ErrStepUnsupportedVersion,
+		},
+		{
+			name: "first step with version 2",
+			step: pack(t, bodyWith(t, nil, "x", func(b map[string]any) {
+				b["version"] = 2
+			})),
+			want: ErrStepUnsupportedVersion,
+		},
+		{
+			name:     "later step with version 2, signed by the last step's passkey",
+			existing: [][]byte{first},
+			step: pack(t, bodyWith(t, rustPrev(bodyHash(t, first)), "x", func(b map[string]any) {
+				b["version"] = 2
+			})),
+			want: ErrStepUnsupportedVersion,
+		},
+		{
+			name:     "later step without a version, signed by the last step's passkey",
+			existing: [][]byte{first},
+			step: pack(t, bodyWith(t, rustPrev(bodyHash(t, first)), "x", func(b map[string]any) {
+				delete(b, "version")
+			})),
+			want: ErrStepUnsupportedVersion,
+		},
+		{
+			name: "version is text",
+			step: pack(t, bodyWith(t, nil, "x", func(b map[string]any) {
+				b["version"] = "1"
+			})),
+			want: ErrStepBodyUnmarshal,
+		},
 	}
 
 	for _, tc := range cases {
@@ -201,6 +245,25 @@ func TestAppendRejectsInvalidSteps(t *testing.T) {
 				t.Fatalf("got %v, want %v", err, tc.want)
 			}
 			assertStored(t, storage, account, tc.existing...)
+		})
+	}
+}
+
+func TestUnsupportedVersionsAreClientErrors(t *testing.T) {
+	cases := []struct {
+		err  error
+		code string
+	}{
+		{ErrStepUnsupportedVersion, "step_unsupported_version"},
+		{ErrPermitUnsupportedVersion, "permit_unsupported_version"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.code, func(t *testing.T) {
+			status, code := MapError(tc.err)
+			if status != http.StatusBadRequest || code != tc.code {
+				t.Fatalf("got %d %q, want %d %q", status, code, http.StatusBadRequest, tc.code)
+			}
 		})
 	}
 }
@@ -824,12 +887,21 @@ func body(t testing.TB, prev any, label string) []byte {
 
 func bodyMap(prev any, label string) map[string]any {
 	return map[string]any{
-		"prev": prev,
+		"version": 1,
+		"prev":    prev,
 		"passkeys": []any{
 			owner().entry(),
 			map[string]any{"credential_id": []byte(label)},
 		},
 	}
+}
+
+// Like body, with change applied to the fields before encoding.
+func bodyWith(t testing.TB, prev any, label string, change func(map[string]any)) []byte {
+	t.Helper()
+	fields := bodyMap(prev, label)
+	change(fields)
+	return marshal(t, fields)
 }
 
 func pack(t testing.TB, body []byte) []byte {
@@ -919,7 +991,7 @@ func passkeysBody(t testing.TB, prev any, listed ...*testPasskey) []byte {
 	for i, p := range listed {
 		entries[i] = p.entry()
 	}
-	return marshal(t, map[string]any{"prev": prev, "passkeys": entries})
+	return marshal(t, map[string]any{"version": 1, "prev": prev, "passkeys": entries})
 }
 
 func linkedBody(t testing.TB, prev []byte, listed ...*testPasskey) []byte {
@@ -940,7 +1012,8 @@ func signed(t testing.TB, body []byte, signers ...*testPasskey) []byte {
 func firstStepWithKey(t testing.TB, id, key []byte) []byte {
 	t.Helper()
 	b := marshal(t, map[string]any{
-		"prev": nil,
+		"version": 1,
+		"prev":    nil,
 		"passkeys": []any{
 			map[string]any{"credential_id": id, "chain_signing_public_key": key},
 		},

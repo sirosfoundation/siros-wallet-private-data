@@ -176,6 +176,18 @@ func TestAddPermitRejectsInvalidPermits(t *testing.T) {
 		{"cbor but not a map", marshal(t, 42), ErrPermitUnmarshal},
 		{"data is not a byte string", marshal(t, map[string]any{"data": 42, "signature": aliceSig}), ErrPermitUnmarshal},
 		{"data is not permit data", encodePermit(t, []byte("nope"), aliceSig), ErrPermitDataUnmarshal},
+		{"missing version", permitFrom(t, alice, func(d map[string]any) {
+			delete(d, "version")
+		}), ErrPermitUnsupportedVersion},
+		{"version 0", permitFrom(t, alice, func(d map[string]any) {
+			d["version"] = 0
+		}), ErrPermitUnsupportedVersion},
+		{"version 2", permitFrom(t, alice, func(d map[string]any) {
+			d["version"] = 2
+		}), ErrPermitUnsupportedVersion},
+		{"version is text", permitFrom(t, alice, func(d map[string]any) {
+			d["version"] = "1"
+		}), ErrPermitDataUnmarshal},
 		{"expiry overflows int64", permitFrom(t, alice, func(d map[string]any) {
 			d["expires_at"] = uint64(math.MaxUint64)
 		}), ErrPermitDataUnmarshal},
@@ -988,6 +1000,7 @@ func newSessionKeys(t testing.TB) sessionKeys {
 // The permit data fields, shaped like the Rust client's SessionPermitData.
 func permitData(credentialID []byte, keys sessionKeys, expiresAt any) map[string]any {
 	return map[string]any{
+		"version":            1,
 		"credential_id":      credentialID,
 		"signing_public_key": keys.signing,
 		"ecdh_public_key":    keys.ecdh,

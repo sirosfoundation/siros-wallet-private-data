@@ -2489,6 +2489,164 @@ mod wrap_key_for_account_recipients {
 	}
 }
 
+mod permit_version {
+	use super::*;
+
+	#[test]
+	fn a_new_permit_is_version_1() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let permit = permit_by(&crypto, &chain, &a).await;
+
+			let data: RawPermitData = unpack(&raw(&permit).data);
+
+			assert_eq!(data.version, Some(version(1)));
+		});
+	}
+
+	#[test]
+	fn the_version_is_in_the_signed_and_hashed_bytes() {
+		// The signature and the hash cover exactly `data`, so changing the
+		// version after signing breaks the permit.
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let permit = permit_by(&crypto, &chain, &a).await;
+			let raw = raw(&permit);
+			let data: RawPermitData = unpack(&raw.data);
+
+			assert_eq!(data.version, Some(version(1)));
+			assert!(
+				crypto
+					.verify(
+						a.passkey.chain_signing_public_key(),
+						&permit_signed_bytes(&raw.data),
+						&raw.signature
+					)
+					.await
+					.unwrap()
+			);
+			assert_eq!(permit.hash(), <[u8; 32]>::from(Sha256::digest(&raw.data)));
+		});
+	}
+
+	#[test]
+	fn verify_self_rejects_a_correctly_signed_permit_with_an_unknown_version() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let keys = Keys::generate(&crypto).await.unwrap();
+
+			for unknown in [0, 2, 255] {
+				let permit =
+					versioned_permit(&crypto, &a, &keys, Some(version(unknown))).await;
+
+				let result = permit
+					.verify_self(&crypto, &chain, &chain.head_hash().unwrap())
+					.await;
+
+				assert_eq!(code(result), "unsupported_version", "version {unknown}");
+			}
+		});
+	}
+
+	#[test]
+	fn verify_self_rejects_a_correctly_signed_permit_without_a_version() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let keys = Keys::generate(&crypto).await.unwrap();
+			let permit = versioned_permit(&crypto, &a, &keys, None).await;
+
+			let result = permit
+				.verify_self(&crypto, &chain, &chain.head_hash().unwrap())
+				.await;
+
+			assert_eq!(code(result), "unsupported_version");
+		});
+	}
+
+	#[test]
+	fn verify_self_rejects_a_version_that_is_not_a_number() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let keys = Keys::generate(&crypto).await.unwrap();
+			let permit =
+				versioned_permit(&crypto, &a, &keys, Some(Value::Text("1".into())))
+					.await;
+
+			let result = permit
+				.verify_self(&crypto, &chain, &chain.head_hash().unwrap())
+				.await;
+
+			assert_eq!(code(result), "invalid_permit");
+		});
+	}
+
+	#[test]
+	fn verify_rejects_data_signed_under_a_permit_with_an_unknown_version() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let keys = Keys::generate(&crypto).await.unwrap();
+			let permit = versioned_permit(&crypto, &a, &keys, Some(version(2))).await;
+			let step = chain.head_hash().unwrap();
+			let signature = crypto
+				.sign(
+					keys.signing_private_key(),
+					&data_bytes(&step, &permit.hash(), b"wallet"),
+				)
+				.await
+				.unwrap();
+
+			let result =
+				verify(&crypto, &chain, &permit, &step, b"wallet", &signature).await;
+
+			assert_eq!(code(result), "unsupported_version");
+		});
+	}
+
+	#[test]
+	fn sign_refuses_a_permit_with_an_unknown_version() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let keys = Keys::generate(&crypto).await.unwrap();
+			let permit = versioned_permit(&crypto, &a, &keys, Some(version(2))).await;
+
+			let result = sign(&crypto, &clock(), &chain, &keys, &permit, b"wallet").await;
+
+			assert_eq!(code(result), "unsupported_version");
+		});
+	}
+
+	#[test]
+	fn wrapping_skips_a_permit_with_an_unknown_version() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let keys = Keys::generate(&crypto).await.unwrap();
+			let newer = versioned_permit(&crypto, &a, &keys, Some(version(2))).await;
+			let (_, current) = session(&crypto, &chain, &a).await;
+			let expected = vec![current.hash()];
+
+			let wrapped = wrap_now(&crypto, &chain, &[newer, current]).await.unwrap();
+
+			assert_eq!(session_hashes(&wrapped), expected);
+		});
+	}
+}
+
 // ==================================================================
 // Helpers
 // ==================================================================
@@ -2700,8 +2858,11 @@ struct RawPermit {
 }
 
 /// Same wire format as `SessionPermitData`, with public fields for tampering.
+/// The version can be anything, or missing.
 #[derive(Serialize, Deserialize)]
 struct RawPermitData {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	version: Option<Value>,
 	#[serde(with = "serde_bytes")]
 	credential_id: Vec<u8>,
 	#[serde(with = "serde_bytes")]
@@ -2935,6 +3096,7 @@ async fn forged_permit(crypto: &TestCrypto, credential_id: &[u8]) -> Permit {
 	let session = Keys::generate(crypto).await.unwrap();
 	let stranger = crypto.sign_generate().await.unwrap();
 	let data = pack(&RawPermitData {
+		version: Some(version(1)),
 		credential_id: credential_id.to_vec(),
 		signing_public_key: session.signing_public_key().clone(),
 		ecdh_public_key: session.ecdh_public_key().clone(),
@@ -2942,6 +3104,34 @@ async fn forged_permit(crypto: &TestCrypto, credential_id: &[u8]) -> Permit {
 	});
 	let signature = crypto
 		.sign(&stranger.private, &permit_signed_bytes(&data))
+		.await
+		.unwrap();
+	from_raw(&RawPermit { data, signature })
+}
+
+fn version(n: u64) -> Value {
+	Value::Integer(n.into())
+}
+
+/// A permit for `keys` that would check out if it weren't for its version:
+/// properly signed by `signer`'s passkey, with the permit label.
+async fn versioned_permit(
+	crypto: &TestCrypto,
+	signer: &Member,
+	keys: &Keys,
+	version: Option<Value>,
+) -> Permit {
+	let data = pack(&RawPermitData {
+		version,
+		credential_id: signer.id(),
+		signing_public_key: keys.signing_public_key().clone(),
+		ecdh_public_key: keys.ecdh_public_key().clone(),
+		expires_at: EXPIRES_AT,
+	});
+	let signature = signer
+		.unlocked
+		.signer()
+		.sign_permit(crypto, &data)
 		.await
 		.unwrap();
 	from_raw(&RawPermit { data, signature })
