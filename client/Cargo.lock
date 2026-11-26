@@ -962,6 +962,7 @@ name = "siros-wallet-private-data-crypto"
 version = "0.0.0"
 dependencies = [
  "aes-gcm",
+ "aes-kw",
  "hkdf",
  "p256",
  "pollster",
