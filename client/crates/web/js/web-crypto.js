@@ -11,6 +11,7 @@
  */
 
 const KEY_LENGTH = 32;
+const WRAPPED_KEY_LENGTH = KEY_LENGTH + 8;
 const NONCE_LENGTH = 12;
 const TAG_LENGTH = 16;
 const PUBLIC_KEY_LENGTH = 65;
@@ -20,6 +21,8 @@ const MAX_RANDOM_CHUNK = 65536;
 const ECDH = Object.freeze({ name: 'ECDH', namedCurve: 'P-256' });
 const ECDSA = Object.freeze({ name: 'ECDSA', namedCurve: 'P-256' });
 const ECDSA_SHA256 = Object.freeze({ name: 'ECDSA', hash: 'SHA-256' });
+const AES_GCM = Object.freeze({ name: 'AES-GCM', length: 256 });
+const AES_KW = Object.freeze({ name: 'AES-KW', length: 256 });
 
 /**
  * Web Crypto wrapper, imported by the wasm through crypto.rs; keep the two in sync.
@@ -194,8 +197,6 @@ export class WebCrypto {
 		return crypto.subtle.verify(ECDSA_SHA256, key, signature, data);
 	}
 
-	// Not used by the chain yet.
-
 	/**
 	 * SHA-256 digest, 32 bytes.
 	 *
@@ -209,23 +210,70 @@ export class WebCrypto {
 	/**
 	 * AES-KW (RFC 3394) of a 32-byte key under a 32-byte key-encryption key.
 	 *
-	 * @param {Uint8Array} _kek
-	 * @param {Uint8Array} _key
+	 * @param {Uint8Array} kek key-encryption key.
+	 * @param {Uint8Array} key key to wrap.
 	 * @returns {Promise<Uint8Array>} 40 bytes.
 	 */
-	async wrapKey(_kek, _key) {
-		throw new Error('not implemented');
+	async wrapKey(kek, key) {
+		assertBytesValid(kek, 'kek', KEY_LENGTH);
+		assertBytesValid(key, 'key', KEY_LENGTH);
+
+		const cryptoKey = await crypto.subtle.importKey(
+			'raw',
+			key,
+			AES_GCM,
+			true,
+			['encrypt'],
+		);
+
+		const cryptoKek = await crypto.subtle.importKey(
+			'raw',
+			kek,
+			AES_KW,
+			false,
+			['wrapKey'],
+		);
+
+		const res = await crypto.subtle.wrapKey(
+			'raw',
+			cryptoKey,
+			cryptoKek,
+			AES_KW,
+		);
+
+		return new Uint8Array(res);
 	}
 
 	/**
-	 * Undoes {@link WebCrypto#wrapKey}, failing if the key-encryption key is wrong or the data was changed.
+	 * Undoes {@link WebCrypto.wrapKey}, failing if the key-encryption key is wrong or the data was changed.
 	 *
-	 * @param {Uint8Array} _kek
-	 * @param {Uint8Array} _wrapped 40 bytes.
+	 * @param {Uint8Array} kek key-encryption key.
+	 * @param {Uint8Array} wrapped key to unwrap.
 	 * @returns {Promise<Uint8Array>} 32 bytes.
 	 */
-	async unwrapKey(_kek, _wrapped) {
-		throw new Error('not implemented');
+	async unwrapKey(kek, wrapped) {
+		assertBytesValid(kek, 'kek', KEY_LENGTH);
+		assertBytesValid(wrapped, 'wrapped', WRAPPED_KEY_LENGTH);
+
+		const cryptoKek = await crypto.subtle.importKey(
+			'raw',
+			kek,
+			AES_KW,
+			false,
+			['unwrapKey'],
+		);
+
+		const key = await crypto.subtle.unwrapKey(
+			'raw',
+			wrapped,
+			cryptoKek,
+			AES_KW,
+			AES_GCM,
+			true,
+			['encrypt'],
+		);
+
+		return new Uint8Array(await crypto.subtle.exportKey('raw', key));
 	}
 
 	/**
