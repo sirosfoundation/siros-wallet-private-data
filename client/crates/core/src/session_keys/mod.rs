@@ -1,4 +1,3 @@
-pub mod encrypt;
 pub mod keys;
 pub mod permit;
 pub mod signature;

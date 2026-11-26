@@ -2,6 +2,7 @@ mod chain;
 mod passkey;
 mod resources;
 mod step;
+mod unlocked;
 
 #[cfg(test)]
 mod tests;
@@ -15,3 +16,4 @@ pub use chain::{
 pub(crate) use passkey::permit_signed_bytes;
 pub use passkey::{ChainSigner, Passkey, PasskeySigners};
 pub use step::PackedStep;
+pub use unlocked::Unlocked;

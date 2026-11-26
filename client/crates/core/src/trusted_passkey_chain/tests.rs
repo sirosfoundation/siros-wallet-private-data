@@ -5,8 +5,10 @@ use super::chain::*;
 use super::passkey::*;
 use super::resources::Error;
 use super::step::*;
+use super::unlocked::Unlocked;
 use crate::deps::crypto::{Crypto, KeyPair};
 use crate::deps::test_crypto::TestCrypto;
+use crate::encryption::wrap_key;
 use crate::resources::CoreError;
 
 /// =======================================================================
@@ -1094,11 +1096,11 @@ mod passkey_new {
 	fn chain_signing_key_matches_the_listed_public_key() {
 		pollster::block_on(async {
 			let crypto = crypto();
-			let (passkey, signers, _) = new_passkey(&crypto).await;
+			let (passkey, signer, _) = new_passkey(&crypto).await;
 
-			let sig = signers.chain().sign_step(&crypto, b"data").await.unwrap();
+			let sig = signer.sign_step(&crypto, b"data").await.unwrap();
 
-			assert_eq!(signers.chain().id, CREDENTIAL_ID.to_vec());
+			assert_eq!(signer.id, CREDENTIAL_ID.to_vec());
 			let labelled = [SIGN_STEP_LABEL, b"data"].concat();
 			assert!(
 				crypto
@@ -1137,10 +1139,10 @@ mod passkey_new {
 	#[test]
 	fn never_stores_the_private_keys_in_the_clear() {
 		pollster::block_on(async {
-			let (passkey, signers, ecdh_private) = new_passkey(&crypto()).await;
+			let (passkey, signer, ecdh_private) = new_passkey(&crypto()).await;
 			let packed = pack(&passkey);
 
-			assert!(!contains(&packed, &signers.chain().key));
+			assert!(!contains(&packed, &signer.key));
 			assert!(!contains(&packed, &ecdh_private));
 		});
 	}
@@ -1182,14 +1184,13 @@ mod passkey_unlock {
 	fn returns_the_keys_from_new() {
 		pollster::block_on(async {
 			let crypto = crypto();
-			let (passkey, signers, ecdh_private) = new_passkey(&crypto).await;
+			let (passkey, signer, ecdh_private) = new_passkey(&crypto).await;
 
-			let (unlocked, unlocked_ecdh) =
-				passkey.unlock(&crypto, &PRF_OUTPUT).await.unwrap();
+			let unlocked = passkey.unlock(&crypto, &PRF_OUTPUT).await.unwrap();
 
-			assert_eq!(unlocked.chain().id, signers.chain().id);
-			assert_eq!(unlocked.chain().key, signers.chain().key);
-			assert_eq!(unlocked_ecdh, ecdh_private);
+			assert_eq!(unlocked.signer.id, signer.id);
+			assert_eq!(unlocked.signer.key, signer.key);
+			assert_eq!(unlocked.ecdh_private_key, ecdh_private);
 		});
 	}
 
@@ -1316,13 +1317,13 @@ mod unlock_passkey {
 			let s1 = raw_step(&crypto, None, &[&a], &[&a]).await;
 			let s2 = raw_step(&crypto, Some(hash(&s1)), &[&a, &b], &[&a, &b]).await;
 
-			let (passkey, signers, _) =
+			let (passkey, unlocked) =
 				unlock_passkey(&crypto, &[s1, s2], &b.id(), &PRF_OUTPUT)
 					.await
 					.unwrap();
 
 			assert_eq!(passkey.credential_id, b.id());
-			assert_eq!(signers.chain().key, b.keys.private);
+			assert_eq!(unlocked.signer.key, b.keys.private);
 		});
 	}
 
@@ -1362,12 +1363,162 @@ mod unlock_passkey {
 			let s1 = raw_step(&crypto, None, &[&fake_c], &[&fake_c]).await;
 			let s2 = raw_step(&crypto, Some(hash(&s1)), &[&c], &[&c]).await;
 
-			let (_, signers, _) =
+			let (_, unlocked) =
 				unlock_passkey(&crypto, &[s1, s2], &c.id(), &PRF_OUTPUT)
 					.await
 					.unwrap();
 
-			assert_eq!(signers.chain().key, c.keys.private);
+			assert_eq!(unlocked.signer.key, c.keys.private);
+		});
+	}
+}
+
+mod unlocked_unwrap_key {
+	use super::*;
+
+	#[test]
+	fn unwraps_a_key_wrapped_for_the_passkey() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (passkey, unlocked) = new_unlocked(&crypto).await;
+			let (ephemeral, wrapped) =
+				wrap_for(&crypto, &passkey.ecdh_public_key, &CONTENT_KEY).await;
+
+			let key = unlocked
+				.unwrap_key(&crypto, &ephemeral, &wrapped)
+				.await
+				.unwrap();
+
+			assert_eq!(key, CONTENT_KEY);
+		});
+	}
+
+	#[test]
+	fn unwraps_after_a_passkey_login() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (passkey, _) = new_unlocked(&crypto).await;
+			let (ephemeral, wrapped) =
+				wrap_for(&crypto, &passkey.ecdh_public_key, &CONTENT_KEY).await;
+
+			let unlocked = passkey.unlock(&crypto, &PRF_OUTPUT).await.unwrap();
+			let key = unlocked
+				.unwrap_key(&crypto, &ephemeral, &wrapped)
+				.await
+				.unwrap();
+
+			assert_eq!(key, CONTENT_KEY);
+		});
+	}
+
+	#[test]
+	fn unwraps_with_the_key_listed_in_the_chain() {
+		// Writers find the recipient's public key in the chain's last step.
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = real_member(&crypto, 1).await;
+			let b = real_member(&crypto, 2).await;
+			let s1 = raw_step(&crypto, None, &[&a], &[&a]).await;
+			let s2 = raw_step(&crypto, Some(hash(&s1)), &[&a, &b], &[&a, &b]).await;
+			let (_, unlocked) =
+				unlock_passkey(&crypto, &[s1, s2], &b.id(), &PRF_OUTPUT)
+					.await
+					.unwrap();
+			let (ephemeral, wrapped) =
+				wrap_for(&crypto, &b.entry.ecdh_public_key, &CONTENT_KEY).await;
+
+			let key = unlocked
+				.unwrap_key(&crypto, &ephemeral, &wrapped)
+				.await
+				.unwrap();
+
+			assert_eq!(key, CONTENT_KEY);
+		});
+	}
+
+	#[test]
+	fn refuses_a_key_wrapped_for_another_passkey() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (_, unlocked) = new_unlocked(&crypto).await;
+			let (other, _) = new_unlocked(&crypto).await;
+			let (ephemeral, wrapped) =
+				wrap_for(&crypto, &other.ecdh_public_key, &CONTENT_KEY).await;
+
+			let result = unlocked.unwrap_key(&crypto, &ephemeral, &wrapped).await;
+
+			assert_eq!(code(result), "invalid_input");
+		});
+	}
+
+	#[test]
+	fn refuses_the_wrong_ephemeral_public_key() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (passkey, unlocked) = new_unlocked(&crypto).await;
+			let (_, wrapped) =
+				wrap_for(&crypto, &passkey.ecdh_public_key, &CONTENT_KEY).await;
+			let (other_ephemeral, _) =
+				wrap_for(&crypto, &passkey.ecdh_public_key, &CONTENT_KEY).await;
+
+			let result = unlocked
+				.unwrap_key(&crypto, &other_ephemeral, &wrapped)
+				.await;
+
+			assert_eq!(code(result), "invalid_input");
+		});
+	}
+
+	#[test]
+	fn refuses_an_ephemeral_public_key_that_is_not_a_key() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (passkey, unlocked) = new_unlocked(&crypto).await;
+			let (_, wrapped) =
+				wrap_for(&crypto, &passkey.ecdh_public_key, &CONTENT_KEY).await;
+
+			for ephemeral in [vec![], vec![4; 65], [[4].as_slice(), &[0; 64]].concat()]
+			{
+				let result = unlocked.unwrap_key(&crypto, &ephemeral, &wrapped).await;
+				assert_eq!(code(result), "invalid_input");
+			}
+		});
+	}
+
+	#[test]
+	fn refuses_every_changed_byte_of_the_wrapped_key() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (passkey, unlocked) = new_unlocked(&crypto).await;
+			let (ephemeral, wrapped) =
+				wrap_for(&crypto, &passkey.ecdh_public_key, &CONTENT_KEY).await;
+
+			for index in 0..wrapped.len() {
+				let mut changed = wrapped.clone();
+				changed[index] ^= 1;
+				let result = unlocked.unwrap_key(&crypto, &ephemeral, &changed).await;
+				assert_eq!(code(result), "invalid_input", "byte {index}");
+			}
+		});
+	}
+
+	#[test]
+	fn refuses_a_wrapped_key_of_the_wrong_length() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (passkey, unlocked) = new_unlocked(&crypto).await;
+			let (ephemeral, wrapped) =
+				wrap_for(&crypto, &passkey.ecdh_public_key, &CONTENT_KEY).await;
+
+			for length in [0, 32, 39] {
+				let result = unlocked
+					.unwrap_key(&crypto, &ephemeral, &wrapped[..length])
+					.await;
+				assert_eq!(code(result), "invalid_input", "{length} bytes");
+			}
+			let longer = [wrapped.as_slice(), &[0; 8]].concat();
+			let result = unlocked.unwrap_key(&crypto, &ephemeral, &longer).await;
+			assert_eq!(code(result), "invalid_input");
 		});
 	}
 }
@@ -1379,6 +1530,7 @@ mod unlock_passkey {
 const CREDENTIAL_ID: [u8; 16] = [1; 16];
 const PRF_INPUT: [u8; 32] = [4; 32];
 const PRF_OUTPUT: [u8; 32] = [5; 32];
+const CONTENT_KEY: [u8; 32] = [8; 32];
 
 fn crypto() -> TestCrypto {
 	TestCrypto::new(&[0; 32])
@@ -1625,10 +1777,26 @@ fn trusted_ids(chain: &Chain) -> Vec<Vec<u8>> {
 	credential_ids(chain.steps.last().unwrap())
 }
 
-/// A real passkey made with `Passkey::new` from the fixed test inputs.
-async fn new_passkey(
-	crypto: &TestCrypto,
-) -> (Passkey, PasskeySigners, Vec<u8>) {
+/// A real passkey made with `Passkey::new` from the fixed test inputs, with
+/// its signer and ECDH private key.
+async fn new_passkey(crypto: &TestCrypto) -> (Passkey, ChainSigner, Vec<u8>) {
+	let (passkey, unlocked) = Passkey::new(
+		crypto,
+		CREDENTIAL_ID.to_vec(),
+		PRF_INPUT.to_vec(),
+		&PRF_OUTPUT,
+	)
+	.await
+	.unwrap();
+	(passkey, unlocked.signer, unlocked.ecdh_private_key)
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+	haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// A real passkey made with `Passkey::new`, with its unlocked keys.
+async fn new_unlocked(crypto: &TestCrypto) -> (Passkey, Unlocked) {
 	Passkey::new(
 		crypto,
 		CREDENTIAL_ID.to_vec(),
@@ -1639,8 +1807,18 @@ async fn new_passkey(
 	.unwrap()
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-	haystack.windows(needle.len()).any(|w| w == needle)
+/// Wraps `key` for `recipient` the way wallet-frontend does: with a fresh
+/// throwaway key pair. Returns its public half and the wrapped key.
+async fn wrap_for(
+	crypto: &TestCrypto,
+	recipient: &[u8],
+	key: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
+	let ephemeral = crypto.ecdh_generate().await.unwrap();
+	let wrapped = wrap_key(crypto, recipient, &ephemeral.private, key)
+		.await
+		.unwrap();
+	(ephemeral.public, wrapped)
 }
 
 /// The proposal's example loaded as C, with `forged` steps from a stranger at the end.
@@ -1680,12 +1858,12 @@ fn code<T>(result: Result<T, Error>) -> &'static str {
 
 /// Like `member(id)`, but made with `Passkey::new`, so it unlocks with `PRF_OUTPUT`.
 async fn real_member(crypto: &TestCrypto, id: u8) -> Member {
-	let (entry, signers, _) =
+	let (entry, unlocked) =
 		Passkey::new(crypto, vec![id; 16], PRF_INPUT.to_vec(), &PRF_OUTPUT)
 			.await
 			.unwrap();
 	let keys = KeyPair {
-		private: signers.chain().key.clone(),
+		private: unlocked.signer.key.clone(),
 		public: entry.chain_signing_public_key.clone(),
 	};
 	Member { entry, keys }

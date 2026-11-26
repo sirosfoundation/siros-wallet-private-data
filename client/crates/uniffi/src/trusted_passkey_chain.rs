@@ -1,7 +1,7 @@
 use std::sync::{Mutex, MutexGuard};
 
 use siros_wallet_private_data::trusted_passkey_chain::{
-	Chain, ChainSigner, Error, PackedStep, Passkey, create_chain,
+	Chain, ChainSigner, Error, PackedStep, Passkey, Unlocked, create_chain,
 	create_next_step_adding_passkey, create_next_step_removing_passkey,
 	load_chain, reload_chain, unlock_passkey,
 };
@@ -13,8 +13,8 @@ use crate::errors::UniffiError;
 #[derive(uniffi::Object)]
 pub struct TrustedPasskeyChain {
 	inner: Mutex<Chain>,
+	unlocked: Option<Unlocked>,
 	crypto: RustCrypto,
-	chain_signer: Option<ChainSigner>,
 }
 
 #[uniffi::export]
@@ -29,16 +29,16 @@ impl TrustedPasskeyChain {
 		let crypto = RustCrypto;
 
 		pollster::block_on(async {
-			let (passkey, signers, _) =
+			let (passkey, unlocked) =
 				Passkey::new(&crypto, credential_id, prf_input, &prf_output).await?;
 
 			let (chain, _) =
-				create_chain(&crypto, passkey, signers.chain().clone()).await?;
+				create_chain(&crypto, passkey, unlocked.signer().clone()).await?;
 
 			let created = Self {
 				inner: Mutex::new(chain),
 				crypto,
-				chain_signer: Some(signers.chain().clone()),
+				unlocked: Some(unlocked),
 			};
 
 			Ok(created)
@@ -70,7 +70,7 @@ impl TrustedPasskeyChain {
 				}
 			};
 
-			let (current_passkey, current_signers, _current_ecdh_private_key) =
+			let (current_passkey, unlocked) =
 				unlock_passkey(&crypto, &packed_steps, &credential_id, &prf_output)
 					.await?;
 
@@ -85,8 +85,8 @@ impl TrustedPasskeyChain {
 
 			let created = Self {
 				inner: Mutex::new(chain),
+				unlocked: Some(unlocked),
 				crypto,
-				chain_signer: Some(current_signers.chain().clone()),
 			};
 
 			Ok(created)
@@ -115,8 +115,8 @@ impl TrustedPasskeyChain {
 
 			Ok(Self {
 				inner: Mutex::new(chain),
+				unlocked: None,
 				crypto,
-				chain_signer: None,
 			})
 		})
 	}
@@ -182,7 +182,7 @@ impl TrustedPasskeyChain {
 	) -> Result<Vec<u8>, UniffiError> {
 		pollster::block_on(async {
 			let existing_signer = self.chain_signer()?.clone();
-			let (passkey, signers, _) =
+			let (passkey, unlocked) =
 				Passkey::new(&self.crypto, credential_id, prf_input, &prf_output)
 					.await?;
 
@@ -191,7 +191,7 @@ impl TrustedPasskeyChain {
 				&*self.chain()?,
 				passkey,
 				existing_signer,
-				signers.chain().clone(),
+				unlocked.signer().clone(),
 			)
 			.await?;
 
@@ -214,6 +214,26 @@ impl TrustedPasskeyChain {
 
 		Ok(step.to_bytes()?)
 	}
+
+	/// Opens data after a passkey login. A reloaded chain has no passkey key,
+	/// so use the session keys there.
+	pub fn unwrap_key(
+		&self,
+		ephemeral: Vec<u8>,
+		wrapped: Vec<u8>,
+	) -> Result<Vec<u8>, UniffiError> {
+		let Some(unlocked) = &self.unlocked else {
+			return Err(Error::UnlockFailed("no unlocked passkey").into());
+		};
+
+		pollster::block_on(async {
+			let unwrapped_key = unlocked
+				.unwrap_key(&self.crypto, &ephemeral, &wrapped)
+				.await?;
+
+			Ok(unwrapped_key)
+		})
+	}
 }
 
 // Kept out of the exported impl, so UniFFI doesn't try to expose it.
@@ -228,9 +248,13 @@ impl TrustedPasskeyChain {
 	/// The chain signer. Only set after a passkey unlock, never on a restored
 	/// chain.
 	pub(crate) fn chain_signer(&self) -> Result<&ChainSigner, Error> {
-		self.chain_signer.as_ref().ok_or(Error::UnlockFailed(
-			"changing the chain needs a passkey unlock",
-		))
+		let Some(unlocked) = &self.unlocked else {
+			return Err(Error::UnlockFailed(
+				"changing the chain needs a passkey unlock",
+			));
+		};
+
+		Ok(unlocked.signer())
 	}
 }
 
@@ -242,6 +266,9 @@ pub struct TrustedPasskey {
 
 #[cfg(test)]
 mod tests {
+	use siros_wallet_private_data::deps::crypto::Crypto;
+	use siros_wallet_private_data::encryption::wrap_key;
+
 	use super::*;
 
 	const ALICE: &[u8] = b"alice-credential";
@@ -249,6 +276,7 @@ mod tests {
 	const PRF_INPUT: &[u8] = &[1; 32];
 	const ALICE_PRF_OUTPUT: &[u8] = &[2; 32];
 	const BOB_PRF_OUTPUT: &[u8] = &[3; 32];
+	const CONTENT_KEY: [u8; 32] = [5; 32];
 
 	#[test]
 	fn create_trusts_only_the_new_passkey() {
@@ -378,6 +406,70 @@ mod tests {
 		assert_eq!(chain.steps().unwrap().len(), 1);
 	}
 
+	#[test]
+	fn a_created_chain_unwraps_a_key_wrapped_for_its_passkey() {
+		let chain = alice_chain();
+		let (ephemeral, wrapped) = wrap_for(&ecdh_public_key(&chain, ALICE), &CONTENT_KEY);
+
+		assert_eq!(chain.unwrap_key(ephemeral, wrapped).unwrap(), CONTENT_KEY);
+	}
+
+	#[test]
+	fn a_loaded_chain_unwraps_a_key_wrapped_for_its_passkey() {
+		let chain = alice_and_bob_chain();
+		let (ephemeral, wrapped) = wrap_for(&ecdh_public_key(&chain, BOB), &CONTENT_KEY);
+		let as_bob = TrustedPasskeyChain::load(
+			chain.steps().unwrap(),
+			BOB.to_vec(),
+			BOB_PRF_OUTPUT.to_vec(),
+			None,
+		)
+		.unwrap();
+
+		assert_eq!(as_bob.unwrap_key(ephemeral, wrapped).unwrap(), CONTENT_KEY);
+	}
+
+	#[test]
+	fn unwrap_refuses_a_key_wrapped_for_another_passkey() {
+		let chain = alice_and_bob_chain();
+		let (ephemeral, wrapped) = wrap_for(&ecdh_public_key(&chain, BOB), &CONTENT_KEY);
+
+		assert_eq!(
+			error_code(chain.unwrap_key(ephemeral, wrapped)),
+			"invalid_input"
+		);
+	}
+
+	#[test]
+	fn unwrap_refuses_a_changed_wrapped_key() {
+		let chain = alice_chain();
+		let (ephemeral, mut wrapped) =
+			wrap_for(&ecdh_public_key(&chain, ALICE), &CONTENT_KEY);
+		wrapped[0] ^= 1;
+
+		assert_eq!(
+			error_code(chain.unwrap_key(ephemeral, wrapped)),
+			"invalid_input"
+		);
+	}
+
+	#[test]
+	fn a_reloaded_chain_cannot_unwrap() {
+		let chain = alice_chain();
+		let (ephemeral, wrapped) = wrap_for(&ecdh_public_key(&chain, ALICE), &CONTENT_KEY);
+		let reloaded = TrustedPasskeyChain::reload(
+			chain.steps().unwrap(),
+			ALICE.to_vec(),
+			chain.head_hash().unwrap(),
+		)
+		.unwrap();
+
+		assert_eq!(
+			error_code(reloaded.unwrap_key(ephemeral, wrapped)),
+			"unlock_failed"
+		);
+	}
+
 	fn alice_chain() -> TrustedPasskeyChain {
 		TrustedPasskeyChain::create(
 			ALICE.to_vec(),
@@ -416,5 +508,29 @@ mod tests {
 			Ok(_) => panic!("expected an error"),
 			Err(UniffiError::Failed { code, .. }) => code,
 		}
+	}
+
+	/// The ECDH public key the chain lists for `credential_id`, as a writer
+	/// would find it.
+	fn ecdh_public_key(chain: &TrustedPasskeyChain, credential_id: &[u8]) -> Vec<u8> {
+		chain
+			.trusted_passkeys()
+			.unwrap()
+			.into_iter()
+			.find(|p| p.credential_id == credential_id)
+			.expect("passkey not in the chain")
+			.ecdh_public_key
+	}
+
+	/// Wraps `key` for `recipient` the way wallet-frontend does: with a fresh
+	/// throwaway key pair. Returns its public half and the wrapped key.
+	fn wrap_for(recipient: &[u8], key: &[u8]) -> (Vec<u8>, Vec<u8>) {
+		pollster::block_on(async {
+			let ephemeral = RustCrypto.ecdh_generate().await.unwrap();
+			let wrapped = wrap_key(&RustCrypto, recipient, &ephemeral.private, key)
+				.await
+				.unwrap();
+			(ephemeral.public, wrapped)
+		})
 	}
 }

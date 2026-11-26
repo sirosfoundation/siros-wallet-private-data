@@ -72,7 +72,6 @@ impl SessionKeys {
 			.inner
 			.unwrap_key(&crypto, ephemeral_public, wrapped_key)
 			.await
-			.map_err(|_| Error::InvalidInput("can't unwrap the key"))
 			.map_err(js_error)?;
 
 		Ok(unwrapped_key)

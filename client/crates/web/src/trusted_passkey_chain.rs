@@ -1,6 +1,6 @@
 use js_sys::Uint8Array;
 use siros_wallet_private_data::trusted_passkey_chain::{
-	Chain, ChainSigner, Error, PackedStep, Passkey, create_chain,
+	Chain, ChainSigner, Error, PackedStep, Passkey, Unlocked, create_chain,
 	create_next_step_adding_passkey, create_next_step_removing_passkey,
 	load_chain, reload_chain, unlock_passkey,
 };
@@ -13,8 +13,8 @@ use crate::utils::{byte_arrays, web_crypto};
 #[wasm_bindgen]
 pub struct TrustedPasskeyChain {
 	inner: Chain,
+	unlocked: Option<Unlocked>,
 	crypto: WebCrypto,
-	chain_signer: Option<ChainSigner>,
 }
 
 impl TrustedPasskeyChain {
@@ -25,11 +25,13 @@ impl TrustedPasskeyChain {
 	/// The chain signer. Only set after a passkey unlock, never on a restored
 	/// chain.
 	pub(crate) fn chain_signer(&self) -> Result<&ChainSigner, JsValue> {
-		self.chain_signer.as_ref().ok_or_else(|| {
-			js_error(Error::UnlockFailed(
+		let Some(unlocked) = &self.unlocked else {
+			return Err(js_error(Error::UnlockFailed(
 				"changing the chain needs a passkey unlock",
-			))
-		})
+			)));
+		};
+
+		Ok(unlocked.signer())
 	}
 }
 
@@ -42,20 +44,20 @@ impl TrustedPasskeyChain {
 		#[wasm_bindgen(js_name = prfOutput)] prf_output: Vec<u8>,
 	) -> Result<Self, JsValue> {
 		let crypto = web_crypto()?;
-		let (passkey, signers, _) =
+		let (passkey, unlocked) =
 			Passkey::new(&crypto, credential_id, prf_input, &prf_output)
 				.await
 				.map_err(js_error)?;
 
 		let (chain, _) =
-			create_chain(&crypto, passkey.clone(), signers.chain().clone())
+			create_chain(&crypto, passkey.clone(), unlocked.signer().clone())
 				.await
 				.map_err(js_error)?;
 
 		let created = Self {
 			inner: chain,
+			unlocked: Some(unlocked),
 			crypto,
-			chain_signer: Some(signers.chain().clone()),
 		};
 
 		Ok(created)
@@ -85,7 +87,7 @@ impl TrustedPasskeyChain {
 			}
 		};
 
-		let (current_passkey, current_signers, _current_ecdh_private_key) =
+		let (current_passkey, unlocked) =
 			unlock_passkey(&crypto, &packed_steps, &credential_id, &prf_output)
 				.await
 				.map_err(js_error)?;
@@ -103,7 +105,7 @@ impl TrustedPasskeyChain {
 		let created = Self {
 			inner: chain,
 			crypto,
-			chain_signer: Some(current_signers.chain().clone()),
+			unlocked: Some(unlocked),
 		};
 
 		Ok(created)
@@ -134,7 +136,7 @@ impl TrustedPasskeyChain {
 		Ok(Self {
 			inner: chain,
 			crypto,
-			chain_signer: None,
+			unlocked: None,
 		})
 	}
 
@@ -209,7 +211,7 @@ impl TrustedPasskeyChain {
 		#[wasm_bindgen(js_name = prfOutput)] prf_output: Vec<u8>,
 	) -> Result<Uint8Array, JsValue> {
 		let existing_signer = self.chain_signer()?.clone();
-		let (passkey, signers, _) =
+		let (passkey, unlocked) =
 			Passkey::new(&self.crypto, credential_id, prf_input, &prf_output)
 				.await
 				.map_err(js_error)?;
@@ -219,7 +221,7 @@ impl TrustedPasskeyChain {
 			&self.inner,
 			passkey,
 			existing_signer,
-			signers.chain().clone(),
+			unlocked.signer().clone(),
 		)
 		.await
 		.map_err(js_error)?;
@@ -247,6 +249,26 @@ impl TrustedPasskeyChain {
 		Ok(Uint8Array::from(
 			step.to_bytes().map_err(js_error)?.as_slice(),
 		))
+	}
+
+	/// Opens data after a passkey login. A reloaded chain has no passkey key,
+	/// so use the session keys there.
+	#[wasm_bindgen(js_name = unwrapKey)]
+	pub async fn unwrap_key(
+		&self,
+		#[wasm_bindgen(js_name = ephemeralPublic)] ephemeral_public: Vec<u8>,
+		#[wasm_bindgen(js_name = wrappedKey)] wrapped_key: Vec<u8>,
+	) -> Result<Vec<u8>, JsValue> {
+		let Some(unlocked) = &self.unlocked else {
+			return Err(js_error(Error::UnlockFailed("a reloaded chain can't unwrap: use the session keys")));
+		};
+
+		let unwrapped_key = unlocked
+			.unwrap_key(&self.crypto, &ephemeral_public, &wrapped_key)
+			.await
+			.map_err(js_error)?;
+
+		Ok(unwrapped_key)
 	}
 }
 

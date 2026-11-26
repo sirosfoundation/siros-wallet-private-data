@@ -9,9 +9,10 @@ use super::signature::{DataSignature, sign, verify};
 use crate::deps::crypto::Crypto;
 use crate::deps::test_clock::TestClock;
 use crate::deps::test_crypto::TestCrypto;
+use crate::encryption::wrap_key;
 use crate::resources::CoreError;
 use crate::trusted_passkey_chain::{
-	Chain, ChainSigner, Passkey, PasskeySigners, create_chain,
+	Chain, ChainSigner, Passkey, Unlocked, create_chain,
 	create_next_step_adding_passkey, create_next_step_removing_passkey,
 	load_chain, permit_signed_bytes, reload_chain,
 };
@@ -19,6 +20,7 @@ use crate::trusted_passkey_chain::{
 const NOW: u64 = 1_800_000_000;
 const VALID_FOR: u64 = 24 * 60 * 60;
 const EXPIRES_AT: u64 = NOW + VALID_FOR;
+const CONTENT_KEY: [u8; 32] = [5; 32];
 
 mod session_keys_generate {
 	use super::*;
@@ -386,7 +388,7 @@ mod session_permit_create {
 				&crypto,
 				&TestClock(1_000),
 				&chain,
-				a.signers.chain(),
+				a.unlocked.signer(),
 				&keys,
 				60,
 			)
@@ -794,7 +796,7 @@ mod session_permit_verify {
 				&crypto,
 				&TestClock(0),
 				&chain,
-				a.signers.chain(),
+				a.unlocked.signer(),
 				&keys,
 				0,
 			)
@@ -1514,7 +1516,7 @@ mod data_signature_verify {
 				&crypto,
 				&TestClock(NOW + 1),
 				&chain,
-				a.signers.chain(),
+				a.unlocked.signer(),
 				&keys,
 				VALID_FOR,
 			)
@@ -1822,7 +1824,7 @@ mod data_signature_verify {
 				&crypto,
 				&TestClock(0),
 				&chain,
-				a.signers.chain(),
+				a.unlocked.signer(),
 				&keys,
 				0,
 			)
@@ -1890,6 +1892,150 @@ mod session_permit_from_bytes {
 	}
 }
 
+mod session_keys_unwrap_key {
+	use super::*;
+
+	#[test]
+	fn unwraps_a_key_wrapped_for_the_session() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let keys = Keys::generate(&crypto).await.unwrap();
+			let (ephemeral, wrapped) =
+				wrap_for(&crypto, keys.ecdh_public_key(), &CONTENT_KEY).await;
+
+			let key = keys.unwrap_key(&crypto, &ephemeral, &wrapped).await.unwrap();
+
+			assert_eq!(key, CONTENT_KEY);
+		});
+	}
+
+	#[test]
+	fn unwraps_after_a_round_trip_through_bytes() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let keys = Keys::generate(&crypto).await.unwrap();
+			let (ephemeral, wrapped) =
+				wrap_for(&crypto, keys.ecdh_public_key(), &CONTENT_KEY).await;
+			let restored = Keys::from_bytes(&crypto, &keys.to_bytes().unwrap())
+				.await
+				.unwrap();
+
+			let key = restored
+				.unwrap_key(&crypto, &ephemeral, &wrapped)
+				.await
+				.unwrap();
+
+			assert_eq!(key, CONTENT_KEY);
+		});
+	}
+
+	#[test]
+	fn refuses_a_key_wrapped_for_another_session() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let keys = Keys::generate(&crypto).await.unwrap();
+			let other = Keys::generate(&crypto).await.unwrap();
+			let (ephemeral, wrapped) =
+				wrap_for(&crypto, other.ecdh_public_key(), &CONTENT_KEY).await;
+
+			let result = keys.unwrap_key(&crypto, &ephemeral, &wrapped).await;
+
+			assert_eq!(code(result), "invalid_input");
+		});
+	}
+
+	#[test]
+	fn refuses_the_wrong_ephemeral_public_key() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let keys = Keys::generate(&crypto).await.unwrap();
+			let (_, wrapped) =
+				wrap_for(&crypto, keys.ecdh_public_key(), &CONTENT_KEY).await;
+			let (other_ephemeral, _) =
+				wrap_for(&crypto, keys.ecdh_public_key(), &CONTENT_KEY).await;
+
+			let result = keys.unwrap_key(&crypto, &other_ephemeral, &wrapped).await;
+
+			assert_eq!(code(result), "invalid_input");
+		});
+	}
+
+	#[test]
+	fn refuses_an_ephemeral_public_key_that_is_not_a_key() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let keys = Keys::generate(&crypto).await.unwrap();
+			let (_, wrapped) =
+				wrap_for(&crypto, keys.ecdh_public_key(), &CONTENT_KEY).await;
+
+			for ephemeral in [vec![], vec![4; 65], [[4].as_slice(), &[0; 64]].concat()]
+			{
+				let result = keys.unwrap_key(&crypto, &ephemeral, &wrapped).await;
+				assert_eq!(code(result), "invalid_input");
+			}
+		});
+	}
+
+	#[test]
+	fn refuses_every_changed_byte_of_the_wrapped_key() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let keys = Keys::generate(&crypto).await.unwrap();
+			let (ephemeral, wrapped) =
+				wrap_for(&crypto, keys.ecdh_public_key(), &CONTENT_KEY).await;
+
+			for index in 0..wrapped.len() {
+				let mut changed = wrapped.clone();
+				changed[index] ^= 1;
+				let result = keys.unwrap_key(&crypto, &ephemeral, &changed).await;
+				assert_eq!(code(result), "invalid_input", "byte {index}");
+			}
+		});
+	}
+
+	#[test]
+	fn refuses_a_wrapped_key_of_the_wrong_length() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let keys = Keys::generate(&crypto).await.unwrap();
+			let (ephemeral, wrapped) =
+				wrap_for(&crypto, keys.ecdh_public_key(), &CONTENT_KEY).await;
+
+			for length in [0, 32, 39] {
+				let result = keys
+					.unwrap_key(&crypto, &ephemeral, &wrapped[..length])
+					.await;
+				assert_eq!(code(result), "invalid_input", "{length} bytes");
+			}
+			let longer = [wrapped.as_slice(), &[0; 8]].concat();
+			let result = keys.unwrap_key(&crypto, &ephemeral, &longer).await;
+			assert_eq!(code(result), "invalid_input");
+		});
+	}
+
+	#[test]
+	fn the_permit_key_is_the_one_that_unwraps() {
+		// Writers wrap to the ECDH key in the permit, not to anything local.
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let keys = Keys::generate(&crypto).await.unwrap();
+			let permit = create(&crypto, &chain, &a, &keys).await.unwrap();
+			let data = permit
+				.verify_self(&crypto, &chain, &chain.head_hash().unwrap())
+				.await
+				.unwrap();
+			let (ephemeral, wrapped) =
+				wrap_for(&crypto, data.ecdh_public_key(), &CONTENT_KEY).await;
+
+			let key = keys.unwrap_key(&crypto, &ephemeral, &wrapped).await.unwrap();
+
+			assert_eq!(key, CONTENT_KEY);
+		});
+	}
+}
+
 // ==================================================================
 // Helpers
 // ==================================================================
@@ -1902,10 +2048,10 @@ fn clock() -> TestClock {
 	TestClock(NOW)
 }
 
-/// A passkey made with `Passkey::new`, with its unlocked signers.
+/// A passkey made with `Passkey::new`, with its unlocked keys.
 struct Member {
 	passkey: Passkey,
-	signers: PasskeySigners,
+	unlocked: Unlocked,
 }
 
 impl Member {
@@ -1915,16 +2061,16 @@ impl Member {
 }
 
 async fn member(crypto: &TestCrypto, id: u8) -> Member {
-	let (passkey, signers, _) =
+	let (passkey, unlocked) =
 		Passkey::new(crypto, vec![id; 16], vec![4; 32], &[id; 32])
 			.await
 			.unwrap();
-	Member { passkey, signers }
+	Member { passkey, unlocked }
 }
 
 async fn chain_started_by(crypto: &TestCrypto, first: &Member) -> Chain {
 	let (chain, _) =
-		create_chain(crypto, first.passkey.clone(), first.signers.chain().clone())
+		create_chain(crypto, first.passkey.clone(), first.unlocked.signer().clone())
 			.await
 			.unwrap();
 	chain
@@ -1940,8 +2086,8 @@ async fn add(
 		crypto,
 		chain,
 		new.passkey.clone(),
-		by.signers.chain().clone(),
-		new.signers.chain().clone(),
+		by.unlocked.signer().clone(),
+		new.unlocked.signer().clone(),
 	)
 	.await
 	.unwrap();
@@ -1958,7 +2104,7 @@ async fn remove(
 		crypto,
 		chain,
 		&removed.id(),
-		by.signers.chain().clone(),
+		by.unlocked.signer().clone(),
 	)
 	.await
 	.unwrap();
@@ -1976,8 +2122,8 @@ async fn chain_with_a_rejected_step(crypto: &TestCrypto) -> (Chain, Member) {
 		crypto,
 		&chain,
 		b.passkey.clone(),
-		a.signers.chain().clone(),
-		b.signers.chain().clone(),
+		a.unlocked.signer().clone(),
+		b.unlocked.signer().clone(),
 	)
 	.await
 	.unwrap();
@@ -1985,8 +2131,8 @@ async fn chain_with_a_rejected_step(crypto: &TestCrypto) -> (Chain, Member) {
 		crypto,
 		&chain,
 		c.passkey.clone(),
-		a.signers.chain().clone(),
-		c.signers.chain().clone(),
+		a.unlocked.signer().clone(),
+		c.unlocked.signer().clone(),
 	)
 	.await
 	.unwrap();
@@ -2017,7 +2163,7 @@ async fn create(
 		crypto,
 		&clock(),
 		chain,
-		signer.signers.chain(),
+		signer.unlocked.signer(),
 		keys,
 		VALID_FOR,
 	)
@@ -2164,4 +2310,18 @@ fn code<T>(result: Result<T, Error>) -> &'static str {
 		Ok(_) => panic!("expected an error"),
 		Err(error) => error.code(),
 	}
+}
+
+/// Wraps `key` for `recipient` the way wallet-frontend does: with a fresh
+/// throwaway key pair. Returns its public half and the wrapped key.
+async fn wrap_for(
+	crypto: &TestCrypto,
+	recipient: &[u8],
+	key: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
+	let ephemeral = crypto.ecdh_generate().await.unwrap();
+	let wrapped = wrap_key(crypto, recipient, &ephemeral.private, key)
+		.await
+		.unwrap();
+	(ephemeral.public, wrapped)
 }

@@ -1,9 +1,7 @@
 use crate::{
 	deps::crypto::Crypto,
-	session_keys::{
-		encrypt::unwrap_key,
-		resources::{Error, Result},
-	},
+	encryption::unwrap_key,
+	session_keys::resources::{Error, Result},
 };
 use serde::{Deserialize, Serialize};
 
@@ -44,13 +42,16 @@ impl Keys {
 		ephemeral_public: &[u8],
 		wrapped_key: &[u8],
 	) -> Result<Vec<u8>> {
-		unwrap_key(
+		let result = unwrap_key(
 			crypto,
 			&self.ecdh_private_key,
 			ephemeral_public,
 			wrapped_key,
 		)
 		.await
+		.map_err(|_| Error::InvalidInput("can't unwrap the key"))?;
+
+		Ok(result)
 	}
 
 	pub fn signing_public_key(&self) -> &Vec<u8> {

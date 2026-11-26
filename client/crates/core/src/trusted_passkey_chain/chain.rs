@@ -4,9 +4,10 @@ use std::collections::HashSet;
 use super::passkey::Passkey;
 use super::step::{PackedStep, ParsedStep, StepBody, build_step};
 use crate::deps::crypto::Crypto;
+use crate::trusted_passkey_chain::ChainSigner;
 use crate::trusted_passkey_chain::passkey::step_signed_bytes;
 use crate::trusted_passkey_chain::resources::{Error, Result};
-use crate::trusted_passkey_chain::{ChainSigner, PasskeySigners};
+use crate::trusted_passkey_chain::unlocked::Unlocked;
 
 #[derive(Default)]
 pub struct Chain {
@@ -156,7 +157,7 @@ pub async fn unlock_passkey<C: Crypto>(
 	steps: &[PackedStep],
 	credential_id: &[u8],
 	prf_output: &[u8],
-) -> Result<(Passkey, PasskeySigners, Vec<u8>)> {
+) -> Result<(Passkey, Unlocked)> {
 	for step in steps {
 		let Ok(parsed) = ParsedStep::parse(step.clone()) else {
 			continue;
@@ -169,10 +170,8 @@ pub async fn unlock_passkey<C: Crypto>(
 		else {
 			continue;
 		};
-		if let Ok((signers, ecdh_private_key)) =
-			passkey.unlock(crypto, prf_output).await
-		{
-			return Ok((passkey, signers, ecdh_private_key));
+		if let Ok(unlocked) = passkey.unlock(crypto, prf_output).await {
+			return Ok((passkey, unlocked));
 		}
 	}
 

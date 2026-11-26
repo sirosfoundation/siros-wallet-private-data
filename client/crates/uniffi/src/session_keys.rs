@@ -55,20 +55,21 @@ impl SessionKeys {
 
 	/// Lets a reloaded tab open data without a passkey,
 	/// the private key stays here.
-	pub async fn unwrap_key(
+	pub fn unwrap_key(
 		&self,
-		ephemeral_public: &[u8],
-		wrapped_key: &[u8],
+		ephemeral_public: Vec<u8>,
+		wrapped_key: Vec<u8>,
 	) -> Result<Vec<u8>, UniffiError> {
 		let crypto = RustCrypto;
 
-		let unwrapped_key = self
-			.inner
-			.unwrap_key(&crypto, ephemeral_public, wrapped_key)
-			.await
-			.map_err(|_| Error::InvalidInput("can't unwrap the key"))?;
+		pollster::block_on(async {
+			let unwrapped_key = self
+				.inner
+				.unwrap_key(&crypto, &ephemeral_public, &wrapped_key)
+				.await?;
 
-		Ok(unwrapped_key)
+			Ok(unwrapped_key)
+		})
 	}
 
 	/// The session's signing key.
@@ -240,6 +241,9 @@ pub struct DataSignature {
 mod tests {
 	use std::time::{SystemTime, UNIX_EPOCH};
 
+	use siros_wallet_private_data::deps::crypto::Crypto;
+	use siros_wallet_private_data::encryption::wrap_key;
+
 	use super::*;
 
 	const ALICE: &[u8] = b"alice-credential";
@@ -248,6 +252,7 @@ mod tests {
 	const ALICE_PRF_OUTPUT: &[u8] = &[2; 32];
 	const BOB_PRF_OUTPUT: &[u8] = &[3; 32];
 	const DAY: u64 = 24 * 60 * 60;
+	const CONTENT_KEY: [u8; 32] = [5; 32];
 
 	#[test]
 	fn keys_round_trip_through_bytes() {
@@ -666,6 +671,67 @@ mod tests {
 		);
 	}
 
+	#[test]
+	fn unwraps_a_key_wrapped_for_the_permit() {
+		let chain = alice_chain();
+		let (keys, permit) = session(&chain);
+		let data = permit
+			.verify_self(&chain, chain.head_hash().unwrap())
+			.unwrap();
+		let (ephemeral, wrapped) = wrap_for(&data.ecdh_public_key(), &CONTENT_KEY);
+
+		assert_eq!(keys.unwrap_key(ephemeral, wrapped).unwrap(), CONTENT_KEY);
+	}
+
+	#[test]
+	fn unwraps_after_a_reload_from_bytes() {
+		let chain = alice_chain();
+		let (keys, _) = session(&chain);
+		let (ephemeral, wrapped) = wrap_for(&keys.ecdh_public_key(), &CONTENT_KEY);
+		let restored = SessionKeys::from_bytes(keys.to_bytes().unwrap()).unwrap();
+
+		assert_eq!(restored.unwrap_key(ephemeral, wrapped).unwrap(), CONTENT_KEY);
+	}
+
+	#[test]
+	fn unwrap_refuses_a_key_wrapped_for_another_session() {
+		let chain = alice_chain();
+		let (keys, _) = session(&chain);
+		let (other, _) = session(&chain);
+		let (ephemeral, wrapped) = wrap_for(&other.ecdh_public_key(), &CONTENT_KEY);
+
+		assert_eq!(
+			error_code(keys.unwrap_key(ephemeral, wrapped)),
+			"invalid_input"
+		);
+	}
+
+	#[test]
+	fn unwrap_refuses_a_changed_wrapped_key() {
+		let chain = alice_chain();
+		let (keys, _) = session(&chain);
+		let (ephemeral, mut wrapped) =
+			wrap_for(&keys.ecdh_public_key(), &CONTENT_KEY);
+		wrapped[0] ^= 1;
+
+		assert_eq!(
+			error_code(keys.unwrap_key(ephemeral, wrapped)),
+			"invalid_input"
+		);
+	}
+
+	#[test]
+	fn unwrap_refuses_a_broken_ephemeral_public_key() {
+		let chain = alice_chain();
+		let (keys, _) = session(&chain);
+		let (_, wrapped) = wrap_for(&keys.ecdh_public_key(), &CONTENT_KEY);
+
+		assert_eq!(
+			error_code(keys.unwrap_key(vec![4; 65], wrapped)),
+			"invalid_input"
+		);
+	}
+
 	fn alice_chain() -> TrustedPasskeyChain {
 		TrustedPasskeyChain::create(
 			ALICE.to_vec(),
@@ -707,5 +773,17 @@ mod tests {
 			Ok(_) => panic!("expected an error"),
 			Err(UniffiError::Failed { code, .. }) => code,
 		}
+	}
+
+	/// Wraps `key` for `recipient` the way wallet-frontend does: with a fresh
+	/// throwaway key pair. Returns its public half and the wrapped key.
+	fn wrap_for(recipient: &[u8], key: &[u8]) -> (Vec<u8>, Vec<u8>) {
+		pollster::block_on(async {
+			let ephemeral = RustCrypto.ecdh_generate().await.unwrap();
+			let wrapped = wrap_key(&RustCrypto, recipient, &ephemeral.private, key)
+				.await
+				.unwrap();
+			(ephemeral.public, wrapped)
+		})
 	}
 }

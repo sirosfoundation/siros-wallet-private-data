@@ -2,7 +2,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
 	deps::crypto::Crypto,
-	trusted_passkey_chain::resources::{Error, Result},
+	trusted_passkey_chain::{
+		resources::{Error, Result},
+		unlocked::Unlocked,
+	},
 };
 
 pub(crate) const SIGN_STEP_LABEL: &[u8] = b"wallet-step-v1";
@@ -40,7 +43,7 @@ impl Passkey {
 		credential_id: Vec<u8>,
 		prf_input: Vec<u8>,
 		prf_output: &[u8],
-	) -> Result<(Self, PasskeySigners, Vec<u8>)> {
+	) -> Result<(Self, Unlocked)> {
 		let chain_signing = crypto.sign_generate().await?;
 		let ecdh = crypto.ecdh_generate().await?;
 
@@ -68,14 +71,13 @@ impl Passkey {
 			ecdh_private_key_encrypted,
 		};
 
-		let signers = PasskeySigners::new(ChainSigner::new(
-			credential_id.clone(),
-			chain_signing.private,
-		));
+		let signer = ChainSigner::new(credential_id.clone(), chain_signing.private);
 
 		let ecdh_private_key = ecdh.private;
 
-		Ok((passkey, signers, ecdh_private_key))
+		let unlocked = Unlocked::new(signer, ecdh_private_key);
+
+		Ok((passkey, unlocked))
 	}
 
 	/// Unlock the passkey to get signing and ECDH keys.
@@ -83,7 +85,7 @@ impl Passkey {
 		&self,
 		crypto: &C,
 		prf_output: &[u8],
-	) -> Result<(PasskeySigners, Vec<u8>)> {
+	) -> Result<Unlocked> {
 		let wrapping_key =
 			crypto.hkdf(prf_output, &self.hkdf_input, HKDF_INFO).await?;
 
@@ -135,12 +137,10 @@ impl Passkey {
 			return Err(Error::UnlockFailed("ECDH key doesn't match"));
 		}
 
-		let signers = PasskeySigners::new(ChainSigner::new(
-			self.credential_id.clone(),
-			private_chain_signing_key,
-		));
+		let signer =
+			ChainSigner::new(self.credential_id.clone(), private_chain_signing_key);
 
-		Ok((signers, private_ecdh_key))
+		Ok(Unlocked::new(signer, private_ecdh_key))
 	}
 
 	pub fn credential_id(&self) -> &Vec<u8> {
