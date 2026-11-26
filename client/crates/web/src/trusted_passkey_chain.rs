@@ -2,7 +2,7 @@ use js_sys::Uint8Array;
 use siros_wallet_private_data::trusted_passkey_chain::{
 	Chain, ChainSigner, Error, PackedStep, Passkey, Unlocked, create_chain,
 	create_next_step_adding_passkey, create_next_step_removing_passkey,
-	load_chain, reload_chain, unlock_passkey,
+	load_chain, reload_chain, unlock_passkey, unverified_passkeys,
 };
 use wasm_bindgen::prelude::*;
 
@@ -179,6 +179,29 @@ impl TrustedPasskeyChain {
 
 		Ok(trusted_passkeys)
 	}
+
+	/// Read before any check, to know what to prompt the passkey with.
+	/// A wrong PRF input from a bad backend only makes the unlock fail.
+	#[wasm_bindgen(js_name = unverifiedPasskeys)]
+	pub fn unverified_passkeys(
+		steps: JsValue,
+	) -> Result<Vec<UnverifiedPasskey>, JsValue> {
+		let packed_steps: Vec<PackedStep> = byte_arrays(&steps)
+			.iter()
+			.filter_map(|b| PackedStep::from_bytes(b).ok())
+			.collect();
+
+		let unverified_passkeys = unverified_passkeys(&packed_steps)
+			.into_iter()
+			.map(|p| UnverifiedPasskey {
+				credential_id: p.credential_id,
+				prf_input: p.prf_input,
+			})
+			.collect();
+
+		Ok(unverified_passkeys)
+	}
+
 	/// Returns the hash of the last step
 	#[wasm_bindgen(js_name = headHash)]
 	pub fn head_hash(&self) -> Result<Uint8Array, JsValue> {
@@ -281,6 +304,14 @@ pub struct TrustedPasskey {
 	pub credential_id: Vec<u8>,
 	#[wasm_bindgen(readonly, js_name = ecdhPublicKey)]
 	pub ecdh_public_key: Vec<u8>,
+	#[wasm_bindgen(readonly, js_name = prfInput)]
+	pub prf_input: Vec<u8>,
+}
+
+#[wasm_bindgen(getter_with_clone)]
+pub struct UnverifiedPasskey {
+	#[wasm_bindgen(readonly, js_name = credentialId)]
+	pub credential_id: Vec<u8>,
 	#[wasm_bindgen(readonly, js_name = prfInput)]
 	pub prf_input: Vec<u8>,
 }

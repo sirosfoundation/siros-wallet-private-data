@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
 	deps::crypto::Crypto,
 	trusted_passkey_chain::{
+		PackedStep,
 		resources::{Error, Result},
+		step::ParsedStep,
 		unlocked::Unlocked,
 	},
 };
@@ -158,6 +160,35 @@ impl Passkey {
 	pub fn ecdh_public_key(&self) -> &Vec<u8> {
 		&self.ecdh_public_key
 	}
+}
+
+/// Read before any check, to know what to prompt the passkey with.
+/// A wrong PRF input from a bad backend only makes the unlock fail.
+pub fn unverified_passkeys(steps: &[PackedStep]) -> Vec<UnverifiedPasskey> {
+	let mut found: Vec<UnverifiedPasskey> = Vec::new();
+
+	for step in steps.iter().rev() {
+		let Ok(parsed) = ParsedStep::parse(step.clone()) else {
+			continue;
+		};
+
+		for p in &parsed.body.passkeys {
+			if !found.iter().any(|f| f.credential_id == p.credential_id) {
+				found.push(UnverifiedPasskey {
+					credential_id: p.credential_id.to_vec(),
+					prf_input: p.prf_input.to_vec(),
+				});
+			}
+		}
+	}
+
+	found
+}
+
+#[derive(Clone)]
+pub struct UnverifiedPasskey {
+	pub credential_id: Vec<u8>,
+	pub prf_input: Vec<u8>,
 }
 
 #[derive(Clone)]

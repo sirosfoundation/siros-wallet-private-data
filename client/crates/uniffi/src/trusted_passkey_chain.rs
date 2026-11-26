@@ -1,7 +1,7 @@
 use std::sync::{Mutex, MutexGuard};
 
 use siros_wallet_private_data::trusted_passkey_chain::{
-	Chain, ChainSigner, Error, PackedStep, Passkey, Unlocked, create_chain,
+	self, Chain, ChainSigner, Error, PackedStep, Passkey, Unlocked, create_chain,
 	create_next_step_adding_passkey, create_next_step_removing_passkey,
 	load_chain, reload_chain, unlock_passkey,
 };
@@ -266,6 +266,35 @@ pub struct TrustedPasskey {
 	pub ecdh_public_key: Vec<u8>,
 }
 
+/// Read before any check, to know what to prompt the passkey with.
+/// A wrong PRF input from a bad backend only makes the unlock fail.
+#[uniffi::export]
+pub fn unverified_passkeys(
+	steps: Vec<Vec<u8>>,
+) -> Result<Vec<UnverifiedPasskey>, UniffiError> {
+	let packed_steps: Vec<PackedStep> = steps
+		.iter()
+		.filter_map(|b| PackedStep::from_bytes(b).ok())
+		.collect();
+
+	let unverified_passkeys =
+		trusted_passkey_chain::unverified_passkeys(&packed_steps)
+			.into_iter()
+			.map(|p| UnverifiedPasskey {
+				credential_id: p.credential_id,
+				prf_input: p.prf_input,
+			})
+			.collect();
+
+	Ok(unverified_passkeys)
+}
+
+#[derive(uniffi::Record)]
+pub struct UnverifiedPasskey {
+	pub credential_id: Vec<u8>,
+	pub prf_input: Vec<u8>,
+}
+
 #[cfg(test)]
 mod tests {
 	use siros_wallet_private_data::deps::crypto::Crypto;
@@ -319,6 +348,86 @@ mod tests {
 
 		assert_eq!(prf_input_of(ALICE), PRF_INPUT.to_vec());
 		assert_eq!(prf_input_of(BOB), bobs_prf_input);
+	}
+
+	#[test]
+	fn unverified_passkeys_is_empty_without_steps() {
+		assert!(unverified(vec![]).is_empty());
+	}
+
+	#[test]
+	fn unverified_passkeys_lists_a_new_chains_passkey_with_its_prf_input() {
+		let chain = alice_chain();
+
+		let found = unverified(chain.steps().unwrap());
+
+		assert_eq!(pairs(&found), vec![(ALICE.to_vec(), PRF_INPUT.to_vec())]);
+	}
+
+	#[test]
+	fn unverified_passkeys_gives_each_passkey_its_own_prf_input() {
+		// What a new device does: it has only the backend's steps, and needs
+		// every PRF input before the passkey prompt.
+		let chain = alice_chain();
+		let bobs_prf_input = vec![9; 32];
+		let step = chain
+			.create_next_step_adding_passkey(
+				BOB.to_vec(),
+				bobs_prf_input.clone(),
+				BOB_PRF_OUTPUT.to_vec(),
+			)
+			.unwrap();
+		chain.append(step).unwrap();
+
+		let found = unverified(chain.steps().unwrap());
+
+		assert_eq!(
+			pairs(&found),
+			vec![
+				(ALICE.to_vec(), PRF_INPUT.to_vec()),
+				(BOB.to_vec(), bobs_prf_input)
+			]
+		);
+	}
+
+	#[test]
+	fn unverified_passkeys_still_lists_a_removed_passkey() {
+		// So its login reaches `load`, which says passkey_not_trusted.
+		let chain = alice_and_bob_chain();
+		let step = chain
+			.create_next_step_removing_passkey(BOB.to_vec())
+			.unwrap();
+		chain.append(step).unwrap();
+
+		let found = unverified(chain.steps().unwrap());
+
+		assert!(found.iter().any(|p| p.credential_id == BOB));
+	}
+
+	#[test]
+	fn unverified_passkeys_skips_bytes_that_are_not_a_step() {
+		let chain = alice_chain();
+		let mut steps = chain.steps().unwrap();
+		steps.push(b"not a step".to_vec());
+		steps.push(vec![]);
+
+		let found = unverified(steps);
+
+		assert_eq!(pairs(&found), vec![(ALICE.to_vec(), PRF_INPUT.to_vec())]);
+	}
+
+	#[test]
+	fn unverified_passkeys_is_empty_when_nothing_can_be_read() {
+		assert!(unverified(vec![b"not a step".to_vec(), vec![]]).is_empty());
+	}
+
+	#[test]
+	fn unverified_passkeys_lists_each_passkey_once() {
+		let chain = alice_and_bob_chain();
+
+		let found = unverified(chain.steps().unwrap());
+
+		assert_eq!(found.len(), 2);
 	}
 
 	#[test]
@@ -577,5 +686,21 @@ mod tests {
 				.unwrap();
 			(ephemeral.public, wrapped)
 		})
+	}
+
+	// The only call to `unverified_passkeys`, so dropping its `Result` changes
+	// one line.
+	fn unverified(steps: Vec<Vec<u8>>) -> Vec<UnverifiedPasskey> {
+		unverified_passkeys(steps).unwrap()
+	}
+
+	/// (credential ID, PRF input) pairs, sorted, so the order doesn't matter.
+	fn pairs(found: &[UnverifiedPasskey]) -> Vec<(Vec<u8>, Vec<u8>)> {
+		let mut pairs: Vec<_> = found
+			.iter()
+			.map(|p| (p.credential_id.clone(), p.prf_input.clone()))
+			.collect();
+		pairs.sort();
+		pairs
 	}
 }

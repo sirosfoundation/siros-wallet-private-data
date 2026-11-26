@@ -2623,7 +2623,8 @@ mod permit_version {
 			let keys = Keys::generate(&crypto).await.unwrap();
 			let permit = versioned_permit(&crypto, &a, &keys, Some(version(2))).await;
 
-			let result = sign(&crypto, &clock(), &chain, &keys, &permit, b"wallet").await;
+			let result =
+				sign(&crypto, &clock(), &chain, &keys, &permit, b"wallet").await;
 
 			assert_eq!(code(result), "unsupported_version");
 		});

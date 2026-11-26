@@ -1675,6 +1675,167 @@ mod step_version {
 	}
 }
 
+mod unverified_passkeys {
+	use super::*;
+
+	#[test]
+	fn is_empty_without_steps() {
+		assert!(super::unverified_passkeys(&[]).is_empty());
+	}
+
+	#[test]
+	fn lists_the_first_steps_passkey_with_its_prf_input() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let s1 = raw_step(&crypto, None, &[&a], &[&a]).await;
+
+			let found = super::unverified_passkeys(&[s1]);
+
+			assert_eq!(prf_inputs(&found), vec![(a.id(), vec![1; 32])]);
+		});
+	}
+
+	#[test]
+	fn matches_what_a_real_passkey_was_made_with() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (passkey, signer, _) = new_passkey(&crypto).await;
+			let (_, packed) = create_chain(&crypto, passkey, signer).await.unwrap();
+
+			let found = super::unverified_passkeys(&[packed]);
+
+			assert_eq!(
+				prf_inputs(&found),
+				vec![(CREDENTIAL_ID.to_vec(), PRF_INPUT.to_vec())]
+			);
+		});
+	}
+
+	#[test]
+	fn lists_every_passkey_once_even_across_many_steps() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, a, b, c) = proposal_example(&crypto).await;
+
+			let found = super::unverified_passkeys(&steps);
+
+			assert_eq!(found.len(), 3);
+			assert_eq!(
+				prf_inputs(&found),
+				vec![
+					(a.id(), vec![1; 32]),
+					(b.id(), vec![2; 32]),
+					(c.id(), vec![3; 32])
+				]
+			);
+		});
+	}
+
+	#[test]
+	fn still_lists_a_passkey_the_last_step_removed() {
+		// So a removed passkey's login gets as far as `load`, which explains
+		// it with passkey_not_trusted.
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, _, b, _) = proposal_example(&crypto).await;
+
+			let found = super::unverified_passkeys(&steps);
+
+			assert!(found.iter().any(|p| p.credential_id == b.id()));
+		});
+	}
+
+	#[test]
+	fn still_lists_my_passkey_when_a_forged_last_step_leaves_it_out() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (mut steps, a, _, c) = proposal_example(&crypto).await;
+			let stranger = member(&crypto, 9).await;
+			let prev = Some(hash(steps.last().unwrap()));
+			steps.push(raw_step(&crypto, prev, &[&stranger], &[&stranger]).await);
+
+			let found = super::unverified_passkeys(&steps);
+
+			let ids = ids(&found);
+			assert!(ids.contains(&a.id()));
+			assert!(ids.contains(&c.id()));
+			assert!(ids.contains(&stranger.id()));
+		});
+	}
+
+	#[test]
+	fn skips_a_step_that_cant_be_read() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let s1 = raw_step(&crypto, None, &[&a], &[&a]).await;
+			let garbage = PackedStep {
+				body: b"not a step body".to_vec(),
+				signatures: vec![],
+			};
+
+			let found = super::unverified_passkeys(&[s1, garbage]);
+
+			assert_eq!(prf_inputs(&found), vec![(a.id(), vec![1; 32])]);
+		});
+	}
+
+	#[test]
+	fn is_empty_when_no_step_can_be_read() {
+		let garbage = PackedStep {
+			body: b"not a step body".to_vec(),
+			signatures: vec![],
+		};
+
+		assert!(super::unverified_passkeys(&[garbage]).is_empty());
+	}
+
+	#[test]
+	fn keeps_the_newest_entry_for_a_credential_id() {
+		// Entries can't change in a valid chain, but these steps aren't checked,
+		// so the newest one is what a client would see if it later loads.
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let a_changed = Member {
+				entry: Passkey {
+					prf_input: vec![7; 32],
+					..a.entry()
+				},
+				keys: copy_keys(&a.keys),
+			};
+			let s1 = raw_step(&crypto, None, &[&a], &[&a]).await;
+			let s2 = raw_step(&crypto, Some(hash(&s1)), &[&a_changed], &[&a]).await;
+
+			let found = super::unverified_passkeys(&[s1, s2]);
+
+			assert_eq!(prf_inputs(&found), vec![(a.id(), vec![7; 32])]);
+		});
+	}
+
+	#[test]
+	fn doesnt_check_signatures() {
+		// Nothing is verified: the result is only for choosing what to prompt.
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let unsigned = PackedStep {
+				body: pack(&StepBody {
+					version: 1,
+					prev: None,
+					passkeys: vec![a.entry()],
+				}),
+				signatures: vec![],
+			};
+
+			let found = super::unverified_passkeys(&[unsigned]);
+
+			assert_eq!(ids(&found), vec![a.id()]);
+		});
+	}
+}
+
 // ==================================================================
 // Helpers
 // ==================================================================
@@ -2102,4 +2263,20 @@ fn rejection_code(chain: &Chain) -> Option<&'static str> {
 		Err(Error::StepsRejected { reason, .. }) => Some(reason.code()),
 		_ => None,
 	}
+}
+
+/// (credential ID, PRF input) pairs, sorted, so the order doesn't matter.
+fn prf_inputs(found: &[UnverifiedPasskey]) -> Vec<(Vec<u8>, Vec<u8>)> {
+	let mut pairs: Vec<_> = found
+		.iter()
+		.map(|p| (p.credential_id.clone(), p.prf_input.clone()))
+		.collect();
+	pairs.sort();
+	pairs
+}
+
+fn ids(found: &[UnverifiedPasskey]) -> Vec<Vec<u8>> {
+	let mut ids: Vec<_> = found.iter().map(|p| p.credential_id.clone()).collect();
+	ids.sort();
+	ids
 }
