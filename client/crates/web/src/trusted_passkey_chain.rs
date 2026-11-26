@@ -260,7 +260,9 @@ impl TrustedPasskeyChain {
 		#[wasm_bindgen(js_name = wrappedKey)] wrapped_key: Vec<u8>,
 	) -> Result<Vec<u8>, JsValue> {
 		let Some(unlocked) = &self.unlocked else {
-			return Err(js_error(Error::UnlockFailed("a reloaded chain can't unwrap: use the session keys")));
+			return Err(js_error(Error::UnlockFailed(
+				"a reloaded chain can't unwrap: use the session keys",
+			)));
 		};
 
 		let unwrapped_key = unlocked

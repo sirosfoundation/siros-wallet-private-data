@@ -1,7 +1,8 @@
 use siros_wallet_private_data::session_keys::{
 	Error,
-	keys::Keys,
+	keys::{self, Keys},
 	permit::{Permit, PermitData},
+	recipients,
 	signature::{sign, verify},
 };
 use siros_wallet_private_data_crypto::RustCrypto;
@@ -235,6 +236,80 @@ impl SessionPermitData {
 pub struct DataSignature {
 	pub signature: Vec<u8>,
 	pub step_hash: Vec<u8>,
+}
+
+/// Wraps the content key for every passkey in the last step
+/// and every valid permit. Invalid permits are skipped: the backend's
+/// list may hold stale or forged ones.
+#[uniffi::export]
+pub fn wrap_key_for_account_recipients(
+	chain: &TrustedPasskeyChain,
+	permits: Vec<Vec<u8>>,
+	content_key: Vec<u8>,
+) -> Result<WrappedKeys, UniffiError> {
+	let crypto = RustCrypto;
+	let clock = UniffiClock;
+
+	let permits: Vec<Permit> = permits
+		.iter()
+		.filter_map(|bytes| Permit::from_bytes(bytes).ok())
+		.collect();
+
+	pollster::block_on(async {
+		let chain = chain.chain()?;
+
+		let res = recipients::wrap_key_for_account_recipients(
+			&crypto,
+			&clock,
+			&chain,
+			permits.as_slice(),
+			content_key.as_slice(),
+		)
+		.await?;
+
+		let wrapped_passkeys = res
+			.wrapped_passkeys
+			.into_iter()
+			.map(|passkey| WrappedPasskey {
+				credential_id: passkey.credential_id,
+				wrapped_key: passkey.wrapped_key,
+			})
+			.collect::<Vec<_>>();
+
+		let wrapped_permits = res
+			.wrapped_permits
+			.into_iter()
+			.map(|permit| WrappedPermit {
+				permit_hash: permit.permit_hash.to_vec(),
+				wrapped_key: permit.wrapped_key,
+			})
+			.collect::<Vec<_>>();
+
+		Ok(WrappedKeys {
+			ephemeral_public_key: res.ephemeral_public_key,
+			wrapped_passkeys,
+			wrapped_permits,
+		})
+	})
+}
+
+#[derive(uniffi::Record)]
+pub struct WrappedKeys {
+	pub ephemeral_public_key: Vec<u8>,
+	pub wrapped_passkeys: Vec<WrappedPasskey>,
+	pub wrapped_permits: Vec<WrappedPermit>,
+}
+
+#[derive(uniffi::Record)]
+pub struct WrappedPasskey {
+	pub credential_id: Vec<u8>,
+	pub wrapped_key: Vec<u8>,
+}
+
+#[derive(uniffi::Record)]
+pub struct WrappedPermit {
+	pub permit_hash: Vec<u8>,
+	pub wrapped_key: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -690,7 +765,10 @@ mod tests {
 		let (ephemeral, wrapped) = wrap_for(&keys.ecdh_public_key(), &CONTENT_KEY);
 		let restored = SessionKeys::from_bytes(keys.to_bytes().unwrap()).unwrap();
 
-		assert_eq!(restored.unwrap_key(ephemeral, wrapped).unwrap(), CONTENT_KEY);
+		assert_eq!(
+			restored.unwrap_key(ephemeral, wrapped).unwrap(),
+			CONTENT_KEY
+		);
 	}
 
 	#[test]
@@ -730,6 +808,176 @@ mod tests {
 			error_code(keys.unwrap_key(vec![4; 65], wrapped)),
 			"invalid_input"
 		);
+	}
+
+	#[test]
+	fn wrap_gives_every_trusted_passkey_an_entry_it_can_unwrap() {
+		let chain = alice_and_bob_chain();
+		let bob = load_as_bob(&chain);
+
+		let wrapped = wrap_now(&chain, vec![]).unwrap();
+
+		assert_eq!(passkey_ids(&wrapped), vec![ALICE.to_vec(), BOB.to_vec()]);
+		assert_eq!(unwrap_as_passkey(&chain, &wrapped, ALICE), CONTENT_KEY);
+		assert_eq!(unwrap_as_passkey(&bob, &wrapped, BOB), CONTENT_KEY);
+	}
+
+	#[test]
+	fn wrap_gives_every_valid_session_an_entry_it_can_unwrap() {
+		let chain = alice_and_bob_chain();
+		let bob = load_as_bob(&chain);
+		let sessions = [session(&chain), session(&chain), session(&bob)];
+		let permits = sessions
+			.iter()
+			.map(|(_, p)| p.to_bytes().unwrap())
+			.collect();
+
+		let wrapped = wrap_now(&chain, permits).unwrap();
+
+		assert_eq!(wrapped.wrapped_permits.len(), 3);
+		for (keys, permit) in &sessions {
+			assert_eq!(unwrap_as_session(&wrapped, keys, permit), CONTENT_KEY);
+		}
+	}
+
+	#[test]
+	fn wrap_entries_only_open_for_their_own_recipient() {
+		let chain = alice_and_bob_chain();
+		let bob = load_as_bob(&chain);
+		let (keys, permit) = session(&chain);
+		let (other_keys, _) = session(&chain);
+
+		let wrapped = wrap_now(&chain, vec![permit.to_bytes().unwrap()]).unwrap();
+
+		assert_eq!(
+			error_code(bob.unwrap_key(
+				wrapped.ephemeral_public_key.clone(),
+				passkey_entry(&wrapped, ALICE)
+			)),
+			"invalid_input"
+		);
+		assert_eq!(
+			error_code(other_keys.unwrap_key(
+				wrapped.ephemeral_public_key.clone(),
+				permit_entry(&wrapped, &permit.hash())
+			)),
+			"invalid_input"
+		);
+		assert_eq!(unwrap_as_session(&wrapped, &keys, &permit), CONTENT_KEY);
+	}
+
+	#[test]
+	fn wrap_skips_bytes_that_are_not_a_permit() {
+		let chain = alice_chain();
+		let (_, permit) = session(&chain);
+
+		let wrapped = wrap_now(
+			&chain,
+			vec![b"not a permit".to_vec(), vec![], permit.to_bytes().unwrap()],
+		)
+		.unwrap();
+
+		assert_eq!(permit_hashes(&wrapped), vec![permit.hash()]);
+	}
+
+	#[test]
+	fn wrap_skips_a_permit_from_another_chain() {
+		let chain = alice_chain();
+		let other_chain = alice_chain();
+		let (_, permit) = session(&other_chain);
+
+		let wrapped = wrap_now(&chain, vec![permit.to_bytes().unwrap()]).unwrap();
+
+		assert!(wrapped.wrapped_permits.is_empty());
+	}
+
+	#[test]
+	fn wrap_leaves_out_a_removed_passkey_and_its_sessions() {
+		let chain = alice_and_bob_chain();
+		let bob = load_as_bob(&chain);
+		let (_, bobs_permit) = session(&bob);
+		let step = chain
+			.create_next_step_removing_passkey(BOB.to_vec())
+			.unwrap();
+		chain.append(step).unwrap();
+
+		let wrapped =
+			wrap_now(&chain, vec![bobs_permit.to_bytes().unwrap()]).unwrap();
+
+		assert_eq!(passkey_ids(&wrapped), vec![ALICE.to_vec()]);
+		assert!(wrapped.wrapped_permits.is_empty());
+	}
+
+	#[test]
+	fn wrap_works_on_a_reloaded_chain() {
+		let chain = alice_chain();
+		let (keys, permit) = session(&chain);
+		let reloaded = TrustedPasskeyChain::reload(
+			chain.steps().unwrap(),
+			ALICE.to_vec(),
+			chain.head_hash().unwrap(),
+		)
+		.unwrap();
+
+		let wrapped =
+			wrap_now(&reloaded, vec![permit.to_bytes().unwrap()]).unwrap();
+
+		assert_eq!(unwrap_as_passkey(&chain, &wrapped, ALICE), CONTENT_KEY);
+		assert_eq!(unwrap_as_session(&wrapped, &keys, &permit), CONTENT_KEY);
+	}
+
+	#[test]
+	fn wrap_refuses_a_chain_with_rejected_steps() {
+		let chain = alice_chain();
+		let adding_bob = chain
+			.create_next_step_adding_passkey(
+				BOB.to_vec(),
+				PRF_INPUT.to_vec(),
+				BOB_PRF_OUTPUT.to_vec(),
+			)
+			.unwrap();
+		// Also builds on step 1, so it can't follow the step adding Bob.
+		let adding_carol = chain
+			.create_next_step_adding_passkey(
+				b"carol-credential".to_vec(),
+				PRF_INPUT.to_vec(),
+				vec![4; 32],
+			)
+			.unwrap();
+		let mut steps = chain.steps().unwrap();
+		steps.push(adding_bob);
+		steps.push(adding_carol);
+		let loaded = TrustedPasskeyChain::load(
+			steps,
+			ALICE.to_vec(),
+			ALICE_PRF_OUTPUT.to_vec(),
+			None,
+		)
+		.unwrap();
+		assert_eq!(loaded.rejected_steps().unwrap(), 1);
+
+		assert_eq!(error_code(wrap_now(&loaded, vec![])), "steps_rejected");
+	}
+
+	#[test]
+	fn wrap_refuses_a_content_key_that_is_not_32_bytes() {
+		let chain = alice_chain();
+
+		for length in [0, 16, 24, 31, 33, 40] {
+			let result =
+				wrap_key_for_account_recipients(&chain, vec![], vec![5; length]);
+			assert_eq!(error_code(result), "invalid_input", "{length} bytes");
+		}
+	}
+
+	#[test]
+	fn wrap_uses_a_fresh_throwaway_key_each_call() {
+		let chain = alice_chain();
+
+		let first = wrap_now(&chain, vec![]).unwrap();
+		let second = wrap_now(&chain, vec![]).unwrap();
+
+		assert_ne!(first.ephemeral_public_key, second.ephemeral_public_key);
 	}
 
 	fn alice_chain() -> TrustedPasskeyChain {
@@ -785,5 +1033,86 @@ mod tests {
 				.unwrap();
 			(ephemeral.public, wrapped)
 		})
+	}
+
+	fn wrap_now(
+		chain: &TrustedPasskeyChain,
+		permits: Vec<Vec<u8>>,
+	) -> Result<WrappedKeys, UniffiError> {
+		wrap_key_for_account_recipients(chain, permits, CONTENT_KEY.to_vec())
+	}
+
+	fn load_as_bob(chain: &TrustedPasskeyChain) -> TrustedPasskeyChain {
+		TrustedPasskeyChain::load(
+			chain.steps().unwrap(),
+			BOB.to_vec(),
+			BOB_PRF_OUTPUT.to_vec(),
+			None,
+		)
+		.unwrap()
+	}
+
+	fn passkey_ids(wrapped: &WrappedKeys) -> Vec<Vec<u8>> {
+		let mut ids: Vec<_> = wrapped
+			.wrapped_passkeys
+			.iter()
+			.map(|p| p.credential_id.clone())
+			.collect();
+		ids.sort();
+		ids
+	}
+
+	fn permit_hashes(wrapped: &WrappedKeys) -> Vec<Vec<u8>> {
+		wrapped
+			.wrapped_permits
+			.iter()
+			.map(|p| p.permit_hash.clone())
+			.collect()
+	}
+
+	fn passkey_entry(wrapped: &WrappedKeys, credential_id: &[u8]) -> Vec<u8> {
+		wrapped
+			.wrapped_passkeys
+			.iter()
+			.find(|p| p.credential_id == credential_id)
+			.expect("no entry for this passkey")
+			.wrapped_key
+			.clone()
+	}
+
+	fn permit_entry(wrapped: &WrappedKeys, hash: &[u8]) -> Vec<u8> {
+		wrapped
+			.wrapped_permits
+			.iter()
+			.find(|p| p.permit_hash == hash)
+			.expect("no entry for this permit")
+			.wrapped_key
+			.clone()
+	}
+
+	fn unwrap_as_passkey(
+		chain: &TrustedPasskeyChain,
+		wrapped: &WrappedKeys,
+		credential_id: &[u8],
+	) -> Vec<u8> {
+		chain
+			.unwrap_key(
+				wrapped.ephemeral_public_key.clone(),
+				passkey_entry(wrapped, credential_id),
+			)
+			.unwrap()
+	}
+
+	fn unwrap_as_session(
+		wrapped: &WrappedKeys,
+		keys: &SessionKeys,
+		permit: &SessionPermit,
+	) -> Vec<u8> {
+		keys
+			.unwrap_key(
+				wrapped.ephemeral_public_key.clone(),
+				permit_entry(wrapped, &permit.hash()),
+			)
+			.unwrap()
 	}
 }

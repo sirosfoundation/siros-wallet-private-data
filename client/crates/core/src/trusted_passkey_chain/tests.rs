@@ -1477,7 +1477,8 @@ mod unlocked_unwrap_key {
 			let (_, wrapped) =
 				wrap_for(&crypto, &passkey.ecdh_public_key, &CONTENT_KEY).await;
 
-			for ephemeral in [vec![], vec![4; 65], [[4].as_slice(), &[0; 64]].concat()]
+			for ephemeral in
+				[vec![], vec![4; 65], [[4].as_slice(), &[0; 64]].concat()]
 			{
 				let result = unlocked.unwrap_key(&crypto, &ephemeral, &wrapped).await;
 				assert_eq!(code(result), "invalid_input");

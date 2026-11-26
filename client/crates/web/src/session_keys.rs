@@ -1,7 +1,9 @@
+use js_sys::Uint8Array;
 use siros_wallet_private_data::session_keys::{
 	Error,
 	keys::Keys,
 	permit::{Permit, PermitData},
+	recipients,
 	signature::{sign, verify},
 };
 
@@ -251,4 +253,84 @@ pub struct DataSignature {
 	pub signature: Vec<u8>,
 	#[wasm_bindgen(js_name = stepHash)]
 	pub step_hash: Vec<u8>,
+}
+
+/// Wraps the content key for every passkey in the last step
+/// and every valid permit. Invalid permits are skipped: the backend's
+/// list may hold stale or forged ones.
+#[wasm_bindgen(js_name = wrapKeyForAccountRecipients)]
+pub async fn wrap_key_for_account_recipients(
+	chain: &TrustedPasskeyChain,
+	permits: Vec<Uint8Array>,
+	#[wasm_bindgen(js_name = contentKey)] content_key: Vec<u8>,
+) -> Result<WrappedKeys, JsValue> {
+	let crypto = web_crypto()?;
+	let clock = web_clock();
+
+	let permits: Vec<Permit> = permits
+		.iter()
+		.filter_map(|bytes| Permit::from_bytes(&bytes.to_vec()).ok())
+		.collect();
+
+	let res = recipients::wrap_key_for_account_recipients(
+		&crypto,
+		&clock,
+		chain.inner(),
+		permits.as_slice(),
+		content_key.as_slice(),
+	)
+	.await
+	.map_err(js_error)?;
+
+	let wrapped_passkeys = res
+		.wrapped_passkeys
+		.into_iter()
+		.map(|passkey| WrappedPasskey {
+			credential_id: passkey.credential_id,
+			wrapped_key: passkey.wrapped_key,
+		})
+		.collect::<Vec<_>>();
+
+	let wrapped_permits = res
+		.wrapped_permits
+		.into_iter()
+		.map(|permit| WrappedPermit {
+			permit_hash: permit.permit_hash.to_vec(),
+			wrapped_key: permit.wrapped_key,
+		})
+		.collect::<Vec<_>>();
+
+	Ok(WrappedKeys {
+		ephemeral_public_key: res.ephemeral_public_key,
+		wrapped_passkeys,
+		wrapped_permits,
+	})
+}
+
+#[wasm_bindgen(getter_with_clone)]
+pub struct WrappedKeys {
+	#[wasm_bindgen(readonly, js_name = ephemeralPublicKey)]
+	pub ephemeral_public_key: Vec<u8>,
+	#[wasm_bindgen(readonly, js_name = wrappedPasskeys)]
+	pub wrapped_passkeys: Vec<WrappedPasskey>,
+	#[wasm_bindgen(readonly, js_name = wrappedPermits)]
+	pub wrapped_permits: Vec<WrappedPermit>,
+}
+
+#[derive(Clone)]
+#[wasm_bindgen(getter_with_clone)]
+pub struct WrappedPasskey {
+	#[wasm_bindgen(readonly, js_name = credentialId)]
+	pub credential_id: Vec<u8>,
+	#[wasm_bindgen(readonly, js_name = wrappedKey)]
+	pub wrapped_key: Vec<u8>,
+}
+
+#[derive(Clone)]
+#[wasm_bindgen(getter_with_clone)]
+pub struct WrappedPermit {
+	#[wasm_bindgen(readonly, js_name = permitHash)]
+	pub permit_hash: Vec<u8>,
+	#[wasm_bindgen(readonly, js_name = wrappedKey)]
+	pub wrapped_key: Vec<u8>,
 }

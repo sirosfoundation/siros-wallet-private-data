@@ -409,7 +409,8 @@ mod tests {
 	#[test]
 	fn a_created_chain_unwraps_a_key_wrapped_for_its_passkey() {
 		let chain = alice_chain();
-		let (ephemeral, wrapped) = wrap_for(&ecdh_public_key(&chain, ALICE), &CONTENT_KEY);
+		let (ephemeral, wrapped) =
+			wrap_for(&ecdh_public_key(&chain, ALICE), &CONTENT_KEY);
 
 		assert_eq!(chain.unwrap_key(ephemeral, wrapped).unwrap(), CONTENT_KEY);
 	}
@@ -417,7 +418,8 @@ mod tests {
 	#[test]
 	fn a_loaded_chain_unwraps_a_key_wrapped_for_its_passkey() {
 		let chain = alice_and_bob_chain();
-		let (ephemeral, wrapped) = wrap_for(&ecdh_public_key(&chain, BOB), &CONTENT_KEY);
+		let (ephemeral, wrapped) =
+			wrap_for(&ecdh_public_key(&chain, BOB), &CONTENT_KEY);
 		let as_bob = TrustedPasskeyChain::load(
 			chain.steps().unwrap(),
 			BOB.to_vec(),
@@ -432,7 +434,8 @@ mod tests {
 	#[test]
 	fn unwrap_refuses_a_key_wrapped_for_another_passkey() {
 		let chain = alice_and_bob_chain();
-		let (ephemeral, wrapped) = wrap_for(&ecdh_public_key(&chain, BOB), &CONTENT_KEY);
+		let (ephemeral, wrapped) =
+			wrap_for(&ecdh_public_key(&chain, BOB), &CONTENT_KEY);
 
 		assert_eq!(
 			error_code(chain.unwrap_key(ephemeral, wrapped)),
@@ -456,7 +459,8 @@ mod tests {
 	#[test]
 	fn a_reloaded_chain_cannot_unwrap() {
 		let chain = alice_chain();
-		let (ephemeral, wrapped) = wrap_for(&ecdh_public_key(&chain, ALICE), &CONTENT_KEY);
+		let (ephemeral, wrapped) =
+			wrap_for(&ecdh_public_key(&chain, ALICE), &CONTENT_KEY);
 		let reloaded = TrustedPasskeyChain::reload(
 			chain.steps().unwrap(),
 			ALICE.to_vec(),
@@ -512,7 +516,10 @@ mod tests {
 
 	/// The ECDH public key the chain lists for `credential_id`, as a writer
 	/// would find it.
-	fn ecdh_public_key(chain: &TrustedPasskeyChain, credential_id: &[u8]) -> Vec<u8> {
+	fn ecdh_public_key(
+		chain: &TrustedPasskeyChain,
+		credential_id: &[u8],
+	) -> Vec<u8> {
 		chain
 			.trusted_passkeys()
 			.unwrap()
