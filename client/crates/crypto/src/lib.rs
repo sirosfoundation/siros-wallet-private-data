@@ -109,7 +109,9 @@ impl Crypto for RustCrypto {
 
 	async fn unwrap_key(&self, kek: &[u8], wrapped: &[u8]) -> Result<Vec<u8>> {
 		if wrapped.len() != WRAPPED_KEY_LENGTH {
-			return Err(failed(format!("wrapped key must be {WRAPPED_KEY_LENGTH} bytes")));
+			return Err(failed(format!(
+				"wrapped key must be {WRAPPED_KEY_LENGTH} bytes"
+			)));
 		}
 		let mut out = [0u8; KEY_LENGTH];
 		kek_from(kek)?
@@ -465,20 +467,25 @@ mod tests {
 
 	#[test]
 	fn wrap_key_matches_rfc_3394_section_4_6() {
-		let kek = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
-		let key = hex("00112233445566778899aabbccddeeff000102030405060708090a0b0c0d0e0f");
+		let kek =
+			hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+		let key =
+			hex("00112233445566778899aabbccddeeff000102030405060708090a0b0c0d0e0f");
 
 		let wrapped = block_on(RustCrypto.wrap_key(&kek, &key)).unwrap();
 
 		assert_eq!(
 			wrapped,
-			hex("28c9f404c4b810f4cbccb35cfb87f8263f5786e2d80ed326cbc7f0e71a99f43bfb988b9b7a02dd21")
+			hex(
+				"28c9f404c4b810f4cbccb35cfb87f8263f5786e2d80ed326cbc7f0e71a99f43bfb988b9b7a02dd21"
+			)
 		);
 	}
 
 	#[test]
 	fn unwrap_key_matches_rfc_3394_section_4_6() {
-		let kek = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+		let kek =
+			hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
 		let wrapped = hex(
 			"28c9f404c4b810f4cbccb35cfb87f8263f5786e2d80ed326cbc7f0e71a99f43bfb988b9b7a02dd21",
 		);
@@ -592,7 +599,8 @@ mod tests {
 
 		let sender_kek =
 			block_on(RustCrypto.ecdh(&throwaway.private, &recipient.public)).unwrap();
-		let wrapped = block_on(RustCrypto.wrap_key(&sender_kek, &content_key)).unwrap();
+		let wrapped =
+			block_on(RustCrypto.wrap_key(&sender_kek, &content_key)).unwrap();
 		let recipient_kek =
 			block_on(RustCrypto.ecdh(&recipient.private, &throwaway.public)).unwrap();
 		let unwrapped =

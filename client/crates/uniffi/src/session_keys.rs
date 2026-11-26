@@ -53,6 +53,24 @@ impl SessionKeys {
 		})
 	}
 
+	/// Lets a reloaded tab open data without a passkey,
+	/// the private key stays here.
+	pub async fn unwrap_key(
+		&self,
+		ephemeral_public: &[u8],
+		wrapped_key: &[u8],
+	) -> Result<Vec<u8>, UniffiError> {
+		let crypto = RustCrypto;
+
+		let unwrapped_key = self
+			.inner
+			.unwrap_key(&crypto, ephemeral_public, wrapped_key)
+			.await
+			.map_err(|_| Error::InvalidInput("can't unwrap the key"))?;
+
+		Ok(unwrapped_key)
+	}
+
 	/// The session's signing key.
 	pub fn signing_public_key(&self) -> Vec<u8> {
 		self.inner.signing_public_key().to_vec()

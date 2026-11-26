@@ -1,6 +1,9 @@
 use crate::{
 	deps::crypto::Crypto,
-	session_keys::resources::{Error, Result},
+	session_keys::{
+		encrypt::unwrap_key,
+		resources::{Error, Result},
+	},
 };
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +34,23 @@ impl Keys {
 			ecdh_public_key: ecdh.public,
 			ecdh_private_key: ecdh.private,
 		})
+	}
+
+	/// Unwrap an encryption key with this session's ECDH key
+	/// and an ephemeral public key.
+	pub async fn unwrap_key<C: Crypto>(
+		&self,
+		crypto: &C,
+		ephemeral_public: &[u8],
+		wrapped_key: &[u8],
+	) -> Result<Vec<u8>> {
+		unwrap_key(
+			crypto,
+			&self.ecdh_private_key,
+			ephemeral_public,
+			wrapped_key,
+		)
+		.await
 	}
 
 	pub fn signing_public_key(&self) -> &Vec<u8> {

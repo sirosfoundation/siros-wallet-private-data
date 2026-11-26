@@ -58,6 +58,26 @@ impl SessionKeys {
 		})
 	}
 
+	/// Lets a reloaded tab open data without a passkey,
+	/// the private key stays here.
+	#[wasm_bindgen(js_name = unwrapKey)]
+	pub async fn unwrap_key(
+		&self,
+		#[wasm_bindgen(js_name = ephemeralPublic)] ephemeral_public: &[u8],
+		#[wasm_bindgen(js_name = wrappedKey)] wrapped_key: &[u8],
+	) -> Result<Vec<u8>, JsValue> {
+		let crypto = web_crypto()?;
+
+		let unwrapped_key = self
+			.inner
+			.unwrap_key(&crypto, ephemeral_public, wrapped_key)
+			.await
+			.map_err(|_| Error::InvalidInput("can't unwrap the key"))
+			.map_err(js_error)?;
+
+		Ok(unwrapped_key)
+	}
+
 	/// The session's signing key.
 	#[wasm_bindgen(js_name = signingPublicKey)]
 	pub fn signing_public_key(&self) -> Vec<u8> {
