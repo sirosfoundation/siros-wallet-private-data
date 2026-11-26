@@ -172,6 +172,7 @@ impl TrustedPasskeyChain {
 			.iter()
 			.map(|p| TrustedPasskey {
 				credential_id: p.credential_id().to_vec(),
+				prf_input: p.prf_input().to_vec(),
 				ecdh_public_key: p.ecdh_public_key().to_vec(),
 			})
 			.collect();
@@ -276,8 +277,10 @@ impl TrustedPasskeyChain {
 
 #[wasm_bindgen(getter_with_clone)]
 pub struct TrustedPasskey {
-	#[wasm_bindgen(js_name = credentialId)]
+	#[wasm_bindgen(readonly, js_name = credentialId)]
 	pub credential_id: Vec<u8>,
-	#[wasm_bindgen(js_name = ecdhPublicKey)]
+	#[wasm_bindgen(readonly, js_name = ecdhPublicKey)]
 	pub ecdh_public_key: Vec<u8>,
+	#[wasm_bindgen(readonly, js_name = prfInput)]
+	pub prf_input: Vec<u8>,
 }

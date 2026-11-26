@@ -148,6 +148,7 @@ impl TrustedPasskeyChain {
 			.iter()
 			.map(|p| TrustedPasskey {
 				credential_id: p.credential_id().to_vec(),
+				prf_input: p.prf_input().to_vec(),
 				ecdh_public_key: p.ecdh_public_key().to_vec(),
 			})
 			.collect();
@@ -261,6 +262,7 @@ impl TrustedPasskeyChain {
 #[derive(uniffi::Record)]
 pub struct TrustedPasskey {
 	pub credential_id: Vec<u8>,
+	pub prf_input: Vec<u8>,
 	pub ecdh_public_key: Vec<u8>,
 }
 
@@ -281,6 +283,42 @@ mod tests {
 	#[test]
 	fn create_trusts_only_the_new_passkey() {
 		assert_eq!(trusted_ids(&alice_chain()), vec![ALICE.to_vec()]);
+	}
+
+	#[test]
+	fn trusted_passkeys_include_the_prf_input_to_prompt_with() {
+		let chain = alice_chain();
+
+		let passkeys = chain.trusted_passkeys().unwrap();
+
+		assert_eq!(passkeys.len(), 1);
+		assert_eq!(passkeys[0].prf_input, PRF_INPUT.to_vec());
+	}
+
+	#[test]
+	fn each_trusted_passkey_has_its_own_prf_input() {
+		let chain = alice_chain();
+		let bobs_prf_input = vec![9; 32];
+		let step = chain
+			.create_next_step_adding_passkey(
+				BOB.to_vec(),
+				bobs_prf_input.clone(),
+				BOB_PRF_OUTPUT.to_vec(),
+			)
+			.unwrap();
+		chain.append(step).unwrap();
+
+		let passkeys = chain.trusted_passkeys().unwrap();
+		let prf_input_of = |id: &[u8]| {
+			passkeys
+				.iter()
+				.find(|p| p.credential_id == id)
+				.map(|p| p.prf_input.clone())
+				.expect("passkey not trusted")
+		};
+
+		assert_eq!(prf_input_of(ALICE), PRF_INPUT.to_vec());
+		assert_eq!(prf_input_of(BOB), bobs_prf_input);
 	}
 
 	#[test]

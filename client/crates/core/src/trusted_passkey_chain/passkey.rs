@@ -147,6 +147,10 @@ impl Passkey {
 		&self.credential_id
 	}
 
+	pub fn prf_input(&self) -> &Vec<u8> {
+		&self.prf_input
+	}
+
 	pub fn chain_signing_public_key(&self) -> &Vec<u8> {
 		&self.chain_signing_public_key
 	}
