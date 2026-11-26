@@ -2,6 +2,7 @@
 !/.changeset/
 !/.github/
 !/client/
+!/examples/
 !/server/
 !/utils/
 !/.editorconfig
