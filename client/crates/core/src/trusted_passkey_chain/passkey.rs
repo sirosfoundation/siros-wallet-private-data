@@ -4,6 +4,7 @@ use crate::{
 	algorithms::{Curve, EncryptAlg, SignAlg},
 	cose::{
 		self,
+		encryption::decrypt0,
 		keys::{PublicKey, generate_ecdh_key, generate_signing_key},
 		resources::Typ,
 	},
@@ -117,25 +118,29 @@ impl Passkey {
 
 		// decrypt chain signing key
 		let chain_signing_aad = derive_aad(&self.credential_id, b"chain-sign");
-		let private_chain_signing_key = crypto
-			.decrypt(
-				&wrapping_key,
-				&self.chain_signing_private_key_encrypted,
-				&chain_signing_aad,
-			)
-			.await
-			.map_err(|_| {
-				Error::UnlockFailed("can't decrypt the chain signing key")
-			})?;
+		let private_chain_signing_key = decrypt0(
+			crypto,
+			&self.chain_signing_private_key_encrypted,
+			Typ::PrivateKeyV1,
+			&wrapping_key,
+			&chain_signing_aad,
+		)
+		.await
+		.map_err(|_| Error::UnlockFailed("can't decrypt the chain signing key"))?;
 
 		// make sure private chain signing key matches public signing key
 		let chain_input = derive_aad(&self.credential_id, b"chain-sign-test");
 		let chain_signature = crypto
-			.sign(&private_chain_signing_key, &chain_input)
+			.sign(
+				self.chain_signing_alg,
+				&private_chain_signing_key,
+				&chain_input,
+			)
 			.await?;
 		let chain_sign_result = crypto
 			.verify(
-				&self.chain_signing_public_key,
+				self.chain_signing_alg,
+				&self.chain_signing_public_key.bytes(),
 				&chain_input,
 				&chain_signature,
 			)
@@ -146,25 +151,39 @@ impl Passkey {
 
 		// decrypt ECDH key
 		let ecdh_aad = derive_aad(&self.credential_id, b"ecdh");
-		let private_ecdh_key = crypto
-			.decrypt(&wrapping_key, &self.ecdh_private_key_encrypted, &ecdh_aad)
-			.await
-			.map_err(|_| Error::UnlockFailed("can't decrypt the ECDH key"))?;
+		let private_ecdh_key = decrypt0(
+			crypto,
+			&self.ecdh_private_key_encrypted,
+			Typ::PrivateKeyV1,
+			&wrapping_key,
+			&ecdh_aad,
+		)
+		.await
+		.map_err(|_| Error::UnlockFailed("can't decrypt the ECDH key"))?;
 
 		// make sure private ECDH key matches public ECDH key with a key exchange
-		let throwaway_keypair = crypto.ecdh_generate().await?;
+		let PublicKey::Ec2(curve, _) = &self.ecdh_public_key;
+
+		let throwaway_keypair = crypto.ecdh_generate(*curve).await?;
 		let a = crypto
-			.ecdh(&private_ecdh_key, &throwaway_keypair.public)
+			.ecdh(*curve, &private_ecdh_key, &throwaway_keypair.public)
 			.await?;
 		let b = crypto
-			.ecdh(&throwaway_keypair.private, &self.ecdh_public_key)
+			.ecdh(
+				*curve,
+				&throwaway_keypair.private,
+				&self.ecdh_public_key.bytes(),
+			)
 			.await?;
 		if a != b {
 			return Err(Error::UnlockFailed("ECDH key doesn't match"));
 		}
 
-		let signer =
-			ChainSigner::new(self.credential_id.clone(), private_chain_signing_key);
+		let signer = ChainSigner::new(
+			self.credential_id.clone(),
+			self.chain_signing_alg,
+			private_chain_signing_key,
+		);
 
 		Ok(Unlocked::new(signer, private_ecdh_key))
 	}
