@@ -2,7 +2,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
 	algorithms::{Curve, EncryptAlg, SignAlg},
-	cose::{self, keys::PublicKey, resources::Typ},
+	cose::{
+		self,
+		keys::{PublicKey, generate_ecdh_key, generate_signing_key},
+		resources::Typ,
+	},
 	deps::crypto::Crypto,
 	trusted_passkey_chain::{
 		PackedStep,
@@ -48,8 +52,9 @@ impl Passkey {
 		prf_output: &[u8],
 	) -> Result<(Self, Unlocked)> {
 		let chain_signing_alg = SignAlg::CURRENT;
-		let chain_signing = crypto.sign_generate(chain_signing_alg).await?;
-		let ecdh = crypto.ecdh_generate(Curve::CURRENT).await?;
+		let chain_signing = generate_signing_key(crypto, chain_signing_alg).await?;
+
+		let ecdh = generate_ecdh_key(crypto, Curve::CURRENT).await?;
 
 		// fresh salt for HKDF, stored so we can derive the same key later
 		let hkdf_input = crypto.random(32).await?;
@@ -82,12 +87,9 @@ impl Passkey {
 			prf_input,
 			hkdf_input,
 			chain_signing_alg,
-			chain_signing_public_key: PublicKey::Ec2(
-				chain_signing_alg.curve(),
-				chain_signing.public,
-			),
+			chain_signing_public_key: chain_signing.public,
 			chain_signing_private_key_encrypted,
-			ecdh_public_key: PublicKey::Ec2(Curve::CURRENT, ecdh.public),
+			ecdh_public_key: ecdh.public,
 			ecdh_private_key_encrypted,
 		};
 

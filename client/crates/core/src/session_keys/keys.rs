@@ -1,6 +1,9 @@
 use crate::{
 	algorithms::{Curve, SignAlg},
-	cose::{self, keys::PublicKey},
+	cose::{
+		self,
+		keys::{PublicKey, generate_ecdh_key, generate_signing_key},
+	},
 	deps::crypto::Crypto,
 	session_keys::resources::{Error, Result},
 };
@@ -12,14 +15,12 @@ pub struct Keys {
 
 	curve: Curve,
 
-	#[serde(with = "serde_bytes")]
-	signing_public_key: Vec<u8>,
+	signing_public_key: PublicKey,
 
 	#[serde(with = "serde_bytes")]
 	signing_private_key: Vec<u8>,
 
-	#[serde(with = "serde_bytes")]
-	ecdh_public_key: Vec<u8>,
+	ecdh_public_key: PublicKey,
 
 	#[serde(with = "serde_bytes")]
 	ecdh_private_key: Vec<u8>,
@@ -31,8 +32,8 @@ impl Keys {
 		let alg = SignAlg::CURRENT;
 		let curve = Curve::CURRENT;
 
-		let signing = crypto.sign_generate(alg).await?;
-		let ecdh = crypto.ecdh_generate(curve).await?;
+		let signing = generate_signing_key(crypto, alg).await?;
+		let ecdh = generate_ecdh_key(crypto, curve).await?;
 
 		Ok(Self {
 			sign_alg: alg,
@@ -69,7 +70,7 @@ impl Keys {
 	}
 
 	pub fn signing_public_key(&self) -> PublicKey {
-		PublicKey::Ec2(self.sign_alg.curve(), self.signing_public_key.clone())
+		self.signing_public_key.clone()
 	}
 
 	/// The session's private signing key. Secret: kept only for this session.
@@ -78,7 +79,7 @@ impl Keys {
 	}
 
 	pub fn ecdh_public_key(&self) -> PublicKey {
-		PublicKey::Ec2(self.curve, self.ecdh_public_key.clone())
+		self.ecdh_public_key.clone()
 	}
 
 	/// The session's private ECDH key. Secret: kept only for this session.
@@ -115,7 +116,7 @@ impl Keys {
 		let signing_result = crypto
 			.verify(
 				self.sign_alg,
-				&self.signing_public_key,
+				&self.signing_public_key.bytes(),
 				&signing_input,
 				&signature,
 			)
@@ -139,7 +140,7 @@ impl Keys {
 			.ecdh(
 				self.curve,
 				&throwaway_keypair.private,
-				&self.ecdh_public_key,
+				&self.ecdh_public_key.bytes(),
 			)
 			.await
 			.map_err(|_| Error::InvalidKeys("can't use ECDH public key"))?;
