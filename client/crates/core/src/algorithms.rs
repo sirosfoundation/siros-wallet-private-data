@@ -1,6 +1,8 @@
 use coset::iana;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SignAlg {
 	Es256,
 }
@@ -16,7 +18,7 @@ impl SignAlg {
 	}
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EncryptAlg {
 	A256Gcm,
 }
@@ -44,7 +46,7 @@ impl EncryptAlg {
 	}
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeyAgreementAlg {
 	EcdhEsA256Kw,
 }
@@ -73,7 +75,7 @@ impl KeyAgreementAlg {
 }
 
 /// The EC2 curves readers accept. A new curve only needs a variant here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Curve {
 	P256,
 	P384,
