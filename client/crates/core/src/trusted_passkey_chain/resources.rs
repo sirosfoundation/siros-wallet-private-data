@@ -1,4 +1,7 @@
-use crate::{deps::crypto::CryptoError, hash::HashError, resources::CoreError};
+use crate::{
+	cose::resources::CoseError, deps::crypto::CryptoError, hash::HashError,
+	resources::CoreError,
+};
 
 /// Errors for trusted passkey chain
 #[derive(Debug, Clone, thiserror::Error)]
@@ -59,7 +62,32 @@ impl From<CryptoError> for Error {
 
 impl From<HashError> for Error {
 	fn from(e: HashError) -> Self {
-		Error::Internal(e.to_string())
+		match e {
+			HashError::UnsupportedAlgorithm(_) => {
+				Self::InvalidInput("unsupported hash algorithm")
+			}
+			HashError::Invalid(reason) => Self::InvalidInput(reason),
+		}
+	}
+}
+
+impl From<CoseError> for Error {
+	fn from(e: CoseError) -> Self {
+		match e {
+			CoseError::Crypto(e) => Self::Internal(e.to_string()),
+			CoseError::BadSignature => Self::InvalidInput("bad signature"),
+			CoseError::DecryptFailed => Self::InvalidInput("can't decrypt"),
+			CoseError::NoRecipient => Self::InvalidInput("no entry for this session"),
+			CoseError::UnsupportedTyp => Self::InvalidInput("unsupported typ"),
+			CoseError::UnsupportedAlgorithm => {
+				Self::InvalidInput("unsupported algorithm")
+			}
+			CoseError::UnsupportedKey => Self::InvalidInput("unsupported key"),
+			CoseError::DataMismatch => {
+				Self::InvalidInput("signed hash doesn't match the data")
+			}
+			CoseError::Invalid(reason) => Self::InvalidInput(reason),
+		}
 	}
 }
 

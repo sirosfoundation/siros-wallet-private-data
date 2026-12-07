@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
+	algorithms::SignAlg,
+	cose::{self, resources::Typ},
 	deps::crypto::Crypto,
 	trusted_passkey_chain::{
 		PackedStep,
@@ -11,7 +13,6 @@ use crate::{
 };
 
 pub(crate) const SIGN_STEP_LABEL: &[u8] = b"wallet-step-v1";
-pub(crate) const SIGN_PERMIT_LABEL: &[u8] = b"wallet-session-permit-v1";
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Passkey {
 	#[serde(with = "serde_bytes")]
@@ -195,11 +196,12 @@ pub struct UnverifiedPasskey {
 pub struct ChainSigner {
 	pub(super) id: Vec<u8>,
 	pub(super) key: Vec<u8>,
+	pub(super) alg: SignAlg,
 }
 
 impl ChainSigner {
-	pub fn new(id: Vec<u8>, key: Vec<u8>) -> Self {
-		Self { id, key }
+	pub fn new(id: Vec<u8>, alg: SignAlg, key: Vec<u8>) -> Self {
+		Self { id, alg, key }
 	}
 
 	pub fn id(&self) -> &Vec<u8> {
@@ -217,25 +219,29 @@ impl ChainSigner {
 	pub async fn sign_permit<C: Crypto>(
 		&self,
 		crypto: &C,
-		data: &[u8],
+		claims: Vec<u8>,
 	) -> Result<Vec<u8>> {
-		self.sign(crypto, &permit_signed_bytes(data)).await
+		let result = cose::signing::create_sign1(
+			crypto,
+			self.alg,
+			Typ::PermitV1,
+			vec![],
+			claims,
+			&self.key,
+		)
+		.await?;
+
+		Ok(result)
 	}
 
 	async fn sign<C: Crypto>(&self, crypto: &C, data: &[u8]) -> Result<Vec<u8>> {
-		Ok(crypto.sign(&self.key, data).await?)
+		Ok(crypto.sign(self.alg, &self.key, data).await?)
 	}
 }
 
 /// The bytes a step signature covers: the step label, then the body.
 pub(crate) fn step_signed_bytes(body: &[u8]) -> Vec<u8> {
 	[SIGN_STEP_LABEL, body].concat()
-}
-
-/// The bytes a session permit signature covers: the permit label, then the
-/// permit data.
-pub(crate) fn permit_signed_bytes(data: &[u8]) -> Vec<u8> {
-	[SIGN_PERMIT_LABEL, data].concat()
 }
 
 fn derive_aad(cred: &Vec<u8>, tag: &[u8]) -> Vec<u8> {

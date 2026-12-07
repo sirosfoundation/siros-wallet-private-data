@@ -1,8 +1,7 @@
 use crate::{
 	algorithms::{Curve, SignAlg},
-	cose,
+	cose::{self, keys::PublicKey},
 	deps::crypto::Crypto,
-	encryption::unwrap_key,
 	session_keys::resources::{Error, Result},
 };
 use serde::{Deserialize, Serialize};
@@ -65,8 +64,8 @@ impl Keys {
 		Ok(result)
 	}
 
-	pub fn signing_public_key(&self) -> &Vec<u8> {
-		&self.signing_public_key
+	pub fn signing_public_key(&self) -> PublicKey {
+		PublicKey::Ec2(self.sign_alg.curve(), self.signing_public_key.clone())
 	}
 
 	/// The session's private signing key. Secret: kept only for this session.
@@ -74,8 +73,8 @@ impl Keys {
 		&self.signing_private_key
 	}
 
-	pub fn ecdh_public_key(&self) -> &Vec<u8> {
-		&self.ecdh_public_key
+	pub fn ecdh_public_key(&self) -> PublicKey {
+		PublicKey::Ec2(self.curve, self.ecdh_public_key.clone())
 	}
 
 	/// The session's private ECDH key. Secret: kept only for this session.
