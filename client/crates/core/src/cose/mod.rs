@@ -6,3 +6,5 @@ pub mod keys;
 pub mod resources;
 pub mod signing;
 mod utils;
+
+pub use utils::header_value;

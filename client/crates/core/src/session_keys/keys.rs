@@ -64,6 +64,10 @@ impl Keys {
 		Ok(result)
 	}
 
+	pub fn sign_alg(&self) -> SignAlg {
+		self.sign_alg
+	}
+
 	pub fn signing_public_key(&self) -> PublicKey {
 		PublicKey::Ec2(self.sign_alg.curve(), self.signing_public_key.clone())
 	}

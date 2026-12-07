@@ -1,4 +1,14 @@
+use ciborium::Value;
+use coset::Label;
+
 use crate::{
+	cose::{
+		self,
+		keys::PublicKey,
+		resources::{PAYLOAD_HASH_ALG, Typ},
+		signing::{check_hash_envelope, verify_sign1},
+		header_value,
+	},
 	deps::{clock::Clock, crypto::Crypto},
 	hash::Hash,
 	session_keys::{
@@ -9,23 +19,8 @@ use crate::{
 	trusted_passkey_chain::Chain,
 };
 
-pub(crate) const DATA_SIGN_LABEL: &[u8] = b"wallet-data-v1";
-
-pub(crate) fn data_signed_bytes(
-	step_hash: &Hash,
-	permit_hash: &Hash,
-	data: &[u8],
-) -> Result<Vec<u8>> {
-	Ok(
-		[
-			DATA_SIGN_LABEL,
-			data,
-			&step_hash.to_bytes()?[..],
-			&permit_hash.to_bytes()?[..],
-		]
-		.concat(),
-	)
-}
+const HEADER_STEP_HASH_LABEL: i64 = -65537;
+const HEADER_PERMIT_HASH_LABEL: i64 = -65538;
 
 pub struct DataSignature {
 	pub signature: Vec<u8>,
@@ -69,13 +64,22 @@ pub async fn sign<C: Crypto, K: Clock>(
 
 	permit.verify_self(crypto, chain, &step_hash).await?;
 
+	let permit_hash = permit.hash()?;
+
+	let headers = hashes_to_header(&step_hash, &permit_hash)?;
+
+	let data_hash = Hash::new(data);
+
 	// Sign the data
-	let result = crypto
-		.sign(
-			keys.signing_private_key(),
-			&data_signed_bytes(&step_hash, &permit.hash(), data)?,
-		)
-		.await?;
+	let result = cose::signing::create_hash_envelope(
+		crypto,
+		keys.sign_alg(),
+		Typ::DataV1,
+		headers,
+		&data_hash,
+		keys.signing_private_key(),
+	)
+	.await?;
 
 	Ok(DataSignature {
 		signature: result,
@@ -83,32 +87,84 @@ pub async fn sign<C: Crypto, K: Clock>(
 	})
 }
 
-/// Checks that the session key in `permit` signed `data` under `step_hash`,
-/// and that a passkey in that step signed the permit. Returns what the permit
-/// says, so the caller knows which passkey's session wrote it. Doesn't check
-/// expiry, so old objects keep working. Callers must still reject objects
-/// naming a step older than one they've already accepted.
+/// Checks that the session key in `permit` signed `data` under the step named
+/// in the envelope, and that a passkey in that step signed the permit. Returns
+/// what the permit says, so the caller knows which passkey's session wrote it,
+/// and the step hash. Doesn't check expiry, so old objects keep working.
+/// Callers must still reject objects naming a step older than one they've
+/// already accepted.
 pub async fn verify<C: Crypto>(
 	crypto: &C,
 	chain: &Chain,
 	permit: &Permit,
-	step_hash: &Hash,
+	envelope_bytes: &[u8],
 	data: &[u8],
-	signature: &[u8],
-) -> Result<PermitData> {
-	let permit_data = permit.verify_self(crypto, chain, step_hash).await?;
+) -> Result<(PermitData, Hash)> {
+	let sign1 = cose::signing::parse_sign1(envelope_bytes, Typ::DataV1)?;
+	let (step_hash, permit_hash) =
+		hashes_from_header_rest(&sign1.protected.header.rest)?;
 
-	let result = crypto
-		.verify(
-			permit_data.signing_public_key(),
-			&data_signed_bytes(step_hash, &permit.hash(), data)?,
-			signature,
-		)
-		.await?;
-
-	if !result {
-		return Err(Error::InvalidSignature("bad signature"));
+	if permit.hash()? != permit_hash {
+		return Err(Error::InvalidPermit("permit hash mismatch"));
 	}
 
-	Ok(permit_data)
+	let alg = header_value(&sign1.protected.header, PAYLOAD_HASH_ALG)
+		.ok_or(Error::InvalidInput("no hash alg header"))?
+		.deserialized::<i64>()
+		.map_err(|_| Error::InvalidInput("malformed hash alg header"))?;
+
+	let permit_data = permit.verify_self(crypto, chain, &step_hash).await?;
+
+	let hash = Hash::of(alg, data)?;
+
+	check_hash_envelope(&sign1, &hash)?;
+
+	let PublicKey::Ec2(_, public_key_bytes) = permit_data.signing_public_key();
+
+	verify_sign1(crypto, &sign1, public_key_bytes).await?;
+
+	Ok((permit_data, step_hash))
+}
+
+fn hashes_to_header(
+	step_hash: &Hash,
+	permit_hash: &Hash,
+) -> Result<Vec<(i64, Value)>> {
+	let mut out = Vec::new();
+
+	for (label, hash) in [
+		(HEADER_STEP_HASH_LABEL, step_hash),
+		(HEADER_PERMIT_HASH_LABEL, permit_hash),
+	] {
+		let value = Value::serialized(hash)
+			.map_err(|_| Error::Internal("failed to serialize hash".into()))?;
+		out.push((label, value));
+	}
+
+	Ok(out)
+}
+
+fn hashes_from_header_rest(rest: &[(Label, Value)]) -> Result<(Hash, Hash)> {
+	let mut step_hash = None;
+	let mut permit_hash = None;
+
+	for (l, v) in rest {
+		if *l == Label::Int(HEADER_STEP_HASH_LABEL) {
+			step_hash = Some(
+				v.deserialized::<Hash>()
+					.map_err(|_| Error::InvalidInput("malformed step hash header"))?,
+			);
+		}
+		if *l == Label::Int(HEADER_PERMIT_HASH_LABEL) {
+			permit_hash = Some(
+				v.deserialized::<Hash>()
+					.map_err(|_| Error::InvalidInput("malformed permit hash header"))?,
+			);
+		}
+	}
+
+	Ok((
+		step_hash.ok_or(Error::InvalidInput("missing step hash"))?,
+		permit_hash.ok_or(Error::InvalidInput("missing permit hash"))?,
+	))
 }
