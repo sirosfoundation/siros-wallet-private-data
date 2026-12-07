@@ -1,7 +1,6 @@
 use coset::iana;
 use serde::{Deserialize, Serialize};
 
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SignAlg {
 	Es256,
@@ -16,6 +15,12 @@ impl SignAlg {
 	pub fn to_iana(&self) -> iana::Algorithm {
 		match self {
 			SignAlg::Es256 => iana::Algorithm::ES256,
+		}
+	}
+
+	pub fn curve(&self) -> Curve {
+		match self {
+			SignAlg::Es256 => Curve::P256,
 		}
 	}
 }
