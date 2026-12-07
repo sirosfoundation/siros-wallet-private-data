@@ -3,7 +3,7 @@ use coset::{
 };
 
 use crate::cose::resources::{
-	CoseError, EncryptAlg, Result, SignAlg, TYP, Typ,
+	CoseError, EncryptAlg, KeyAgreementAlg, Result, SignAlg, TYP, Typ,
 };
 
 pub(super) fn protected(
@@ -41,6 +41,15 @@ pub(super) fn check_sign_alg(header: &Header) -> Result<SignAlg> {
 
 pub(super) fn check_encrypt_alg(header: &Header) -> Result<EncryptAlg> {
 	EncryptAlg::ALLOWED
+		.into_iter()
+		.find(|alg| header.alg == Some(Algorithm::Assigned(alg.to_iana())))
+		.ok_or(CoseError::UnsupportedAlgorithm)
+}
+
+pub(super) fn check_key_agreement_alg(
+	header: &Header,
+) -> Result<KeyAgreementAlg> {
+	KeyAgreementAlg::ALLOWED
 		.into_iter()
 		.find(|alg| header.alg == Some(Algorithm::Assigned(alg.to_iana())))
 		.ok_or(CoseError::UnsupportedAlgorithm)
