@@ -5,8 +5,6 @@ import (
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"time"
@@ -158,7 +156,7 @@ func (s *SessionPermits) AddPermit(
 	err = s.storage.Store(
 		ctx,
 		account,
-		permit.Hash(),
+		permit.Hash().String(),
 		parsedData.ExpiresAt,
 		data,
 	)
@@ -169,35 +167,22 @@ func (s *SessionPermits) AddPermit(
 	return nil
 }
 
-// Delete a permit
+// Delete a permit. Get the hash from a URL with [ParseHashString].
 func (s *SessionPermits) DeletePermit(
 	ctx context.Context,
 	account string,
-	hash [32]byte,
+	hash Hash,
 ) error {
 	// todo:
 	// some validation here, like if we should delete it.
 	// server shouldnt be too strict, but still, consider
 	// some checking.
-	sessionIDStr := hex.EncodeToString(hash[:])
-	err := s.storage.Delete(ctx, account, sessionIDStr)
+	err := s.storage.Delete(ctx, account, hash.String())
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrCouldntDeletePermit, err)
 	}
 
 	return nil
-}
-
-// ParsePermitHash reads a permit hash sent as hex, for example in a URL. It
-// must be exactly 32 bytes: the SHA-256 of the permit's data.
-func ParsePermitHash(text string) ([32]byte, error) {
-	var hash [32]byte
-	decoded, err := hex.DecodeString(text)
-	if err != nil || len(decoded) != len(hash) {
-		return hash, ErrPermitHashInvalid
-	}
-	copy(hash[:], decoded)
-	return hash, nil
 }
 
 func (s *SessionPermits) separateValidAndExpired(permits [][]byte, now int64) ([][]byte, []string) {
@@ -217,12 +202,12 @@ func (s *SessionPermits) separateValidAndExpired(permits [][]byte, now int64) ([
 
 		data, err := permit.ParsedData()
 		if err != nil {
-			s.logger.Warn("stored permit data corrupt", "hash", permit.Hash(), "err", err)
+			s.logger.Warn("stored permit data corrupt", "hash", permit.Hash().String(), "err", err)
 			continue
 		}
 
 		if data.Expired(now) {
-			expired = append(expired, permit.Hash())
+			expired = append(expired, permit.Hash().String())
 			continue
 		}
 
@@ -243,9 +228,10 @@ func (p *ParsedSessionPermit) ParsedData() (*ParsedSessionPermitData, error) {
 	return d, err
 }
 
-func (p *ParsedSessionPermit) Hash() string {
-	hash := sha256.Sum256(p.Data)
-	return hex.EncodeToString(hash[:])
+// Hash is the permit's ID. It leaves out the signature, which can change
+// without the key.
+func (p *ParsedSessionPermit) Hash() Hash {
+	return NewHash(p.Data)
 }
 
 type ParsedSessionPermitData struct {

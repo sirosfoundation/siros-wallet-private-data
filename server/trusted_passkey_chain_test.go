@@ -64,16 +64,33 @@ func TestAppendAcceptsLinkedSteps(t *testing.T) {
 	assertStored(t, storage, account, steps...)
 }
 
-func TestAppendAcceptsPrevAsByteString(t *testing.T) {
-	first := firstStep(t, "first")
-	chain, storage := chainWith(first)
-	hash := bodyHash(t, first)
-	second := pack(t, body(t, hash[:], "second"))
+func TestAppendAcceptsPrevWithEitherAlgorithm(t *testing.T) {
+	for _, alg := range []int64{HashSHA384, HashSHA512} {
+		t.Run(fmt.Sprint(alg), func(t *testing.T) {
+			first := firstStep(t, "first")
+			chain, storage := chainWith(first)
+			second := pack(t, body(t, mustHashOf(t, alg, bodyOf(t, first)), "second"))
 
-	if err := chain.Append(t.Context(), account, second); err != nil {
-		t.Fatalf("Append: %v", err)
+			if err := chain.Append(t.Context(), account, second); err != nil {
+				t.Fatalf("Append: %v", err)
+			}
+			assertStored(t, storage, account, first, second)
+		})
 	}
-	assertStored(t, storage, account, first, second)
+}
+
+// Writers may switch algorithms, so links of both kinds can follow each other.
+func TestAppendAcceptsAChainWhoseLinksSwitchAlgorithms(t *testing.T) {
+	chain, storage := chainWith()
+	steps := [][]byte{firstStep(t, "step-0")}
+	for i, alg := range []int64{HashSHA512, HashSHA384, HashSHA512, HashSHA384} {
+		prev := mustHashOf(t, alg, bodyOf(t, steps[i]))
+		steps = append(steps, pack(t, body(t, prev, fmt.Sprintf("step-%d", i+1))))
+	}
+
+	mustAppend(t, chain, account, steps...)
+	assertStored(t, storage, account, steps...)
+	assertLinked(t, steps)
 }
 
 func TestAppendAcceptsStepAtSizeLimit(t *testing.T) {
@@ -156,8 +173,32 @@ func TestAppendRejectsInvalidSteps(t *testing.T) {
 			want:     ErrStepBodyUnmarshal,
 		},
 		{
+			name:     "prev as a bare digest",
+			existing: [][]byte{first},
+			step:     pack(t, body(t, bodyHash(t, first).Digest, "x")),
+			want:     ErrStepBodyUnmarshal,
+		},
+		{
+			name:     "prev as a list of numbers",
+			existing: [][]byte{first},
+			step:     pack(t, body(t, []any{HashSHA512, numbers(bodyHash(t, first).Digest)}, "x")),
+			want:     ErrStepBodyUnmarshal,
+		},
+		{
+			name:     "prev with an unsupported algorithm",
+			existing: [][]byte{first},
+			step:     pack(t, body(t, cbor.RawMessage(cborHash(t, -16, make([]byte, 32))), "x")),
+			want:     ErrHashUnsupportedAlgorithm,
+		},
+		{
+			name:     "prev with the wrong length for its algorithm",
+			existing: [][]byte{first},
+			step:     pack(t, body(t, cbor.RawMessage(cborHash(t, HashSHA384, bodyHash(t, first).Digest)), "x")),
+			want:     ErrStepBodyUnmarshal,
+		},
+		{
 			name: "first step with prev",
-			step: pack(t, body(t, rustPrev(bodyHash(t, first)), "x")),
+			step: pack(t, body(t, bodyHash(t, first), "x")),
 			want: ErrStepIsFirstWithPrev,
 		},
 		{
@@ -169,13 +210,19 @@ func TestAppendRejectsInvalidSteps(t *testing.T) {
 		{
 			name:     "prev that matches nothing",
 			existing: [][]byte{first},
-			step:     pack(t, body(t, rustPrev([32]byte{}), "x")),
+			step:     pack(t, body(t, NewHash([]byte("elsewhere")), "x")),
 			want:     ErrPrevMismatch,
 		},
 		{
 			name:     "prev that points at an older step",
 			existing: [][]byte{first, second},
 			step:     nextStep(t, first, "fork"),
+			want:     ErrPrevMismatch,
+		},
+		{
+			name:     "SHA-384 prev that points at an older step",
+			existing: [][]byte{first, second},
+			step:     pack(t, body(t, mustHashOf(t, HashSHA384, bodyOf(t, first)), "fork")),
 			want:     ErrPrevMismatch,
 		},
 		{
@@ -214,7 +261,7 @@ func TestAppendRejectsInvalidSteps(t *testing.T) {
 		{
 			name:     "later step with version 2, signed by the last step's passkey",
 			existing: [][]byte{first},
-			step: pack(t, bodyWith(t, rustPrev(bodyHash(t, first)), "x", func(b map[string]any) {
+			step: pack(t, bodyWith(t, bodyHash(t, first), "x", func(b map[string]any) {
 				b["version"] = 2
 			})),
 			want: ErrStepUnsupportedVersion,
@@ -222,7 +269,7 @@ func TestAppendRejectsInvalidSteps(t *testing.T) {
 		{
 			name:     "later step without a version, signed by the last step's passkey",
 			existing: [][]byte{first},
-			step: pack(t, bodyWith(t, rustPrev(bodyHash(t, first)), "x", func(b map[string]any) {
+			step: pack(t, bodyWith(t, bodyHash(t, first), "x", func(b map[string]any) {
 				delete(b, "version")
 			})),
 			want: ErrStepUnsupportedVersion,
@@ -324,7 +371,7 @@ func TestAppendReportsCorruptStoredStep(t *testing.T) {
 	corrupt := []byte("not a step")
 	chain, storage := chainWith(corrupt)
 
-	err := chain.Append(t.Context(), account, pack(t, body(t, rustPrev([32]byte{}), "x")))
+	err := chain.Append(t.Context(), account, pack(t, body(t, NewHash([]byte("elsewhere")), "x")))
 	if !errors.Is(err, ErrStoredStepCorrupt) {
 		t.Fatalf("got %v, want %v", err, ErrStoredStepCorrupt)
 	}
@@ -802,7 +849,7 @@ func assertLinked(t testing.TB, steps [][]byte) {
 			}
 			continue
 		}
-		if parsed.Prev == nil || *parsed.Prev != bodyHash(t, steps[i-1]) {
+		if parsed.Prev == nil || !parsed.Prev.Matches(bodyOf(t, steps[i-1])) {
 			t.Fatalf("step %d does not link to step %d", i, i-1)
 		}
 	}
@@ -837,7 +884,7 @@ func buildNext(prev []byte, label string) ([]byte, error) {
 	if err := cbor.Unmarshal(prev, &packed); err != nil {
 		return nil, err
 	}
-	nextBody, err := cbor.Marshal(bodyMap(rustPrev(sha256.Sum256(packed.Body)), label))
+	nextBody, err := cbor.Marshal(bodyMap(NewHash(packed.Body), label))
 	if err != nil {
 		return nil, err
 	}
@@ -862,22 +909,18 @@ func stepOfSize(t testing.TB, size int) []byte {
 	return nil
 }
 
-func bodyHash(t testing.TB, step []byte) [32]byte {
+func bodyHash(t testing.TB, step []byte) Hash {
+	t.Helper()
+	return NewHash(bodyOf(t, step))
+}
+
+func bodyOf(t testing.TB, step []byte) []byte {
 	t.Helper()
 	var packed PackedStep
 	if err := cbor.Unmarshal(step, &packed); err != nil {
 		t.Fatalf("unmarshal step: %v", err)
 	}
-	return sha256.Sum256(packed.Body)
-}
-
-// Rust's serde writes [u8; 32] as an array of numbers, not a byte string.
-func rustPrev(hash [32]byte) []int {
-	prev := make([]int, len(hash))
-	for i, b := range hash {
-		prev[i] = int(b)
-	}
-	return prev
+	return packed.Body
 }
 
 func body(t testing.TB, prev any, label string) []byte {
@@ -996,7 +1039,7 @@ func passkeysBody(t testing.TB, prev any, listed ...*testPasskey) []byte {
 
 func linkedBody(t testing.TB, prev []byte, listed ...*testPasskey) []byte {
 	t.Helper()
-	return passkeysBody(t, rustPrev(bodyHash(t, prev)), listed...)
+	return passkeysBody(t, bodyHash(t, prev), listed...)
 }
 
 func signed(t testing.TB, body []byte, signers ...*testPasskey) []byte {

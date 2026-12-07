@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/big"
@@ -86,6 +87,10 @@ func (c *TrustedPasskeyChain) Append(
 	// Should be able to unmarshal body
 	var parsedBody ParsedStepBody
 	err = cbor.Unmarshal(packedStep.Body, &parsedBody)
+	if errors.Is(err, ErrHashUnsupportedAlgorithm) {
+		c.logger.Debug("prev uses an unsupported hash algorithm", "err", err)
+		return ErrHashUnsupportedAlgorithm
+	}
 	if err != nil {
 		c.logger.Debug("body unmarshal failed", "err", err)
 		return ErrStepBodyUnmarshal
@@ -129,7 +134,8 @@ func (c *TrustedPasskeyChain) Append(
 			c.logger.Debug("missing prev")
 			return ErrStepMissingPrev
 		}
-		// Otherwise prev must equal SHA-256(previous step's body).
+		// Otherwise prev must be the hash of the previous step's body, with
+		// whichever algorithm prev names.
 		var prevStep PackedStep
 		err = cbor.Unmarshal(prevSteps[len(prevSteps)-1], &prevStep)
 		if err != nil {
@@ -137,7 +143,7 @@ func (c *TrustedPasskeyChain) Append(
 			return ErrStoredStepCorrupt
 		}
 
-		if *parsedBody.Prev != sha256.Sum256(prevStep.Body) {
+		if !parsedBody.Prev.Matches(prevStep.Body) {
 			c.logger.Debug("prev mismatch")
 			return ErrPrevMismatch
 		}
@@ -190,7 +196,7 @@ func (c *TrustedPasskeyChain) Append(
 
 type ParsedStepBody struct {
 	Version  uint8     `cbor:"version" json:"version"`
-	Prev     *[32]byte `cbor:"prev" json:"prev"`
+	Prev     *Hash     `cbor:"prev" json:"prev"`
 	Passkeys []Passkey `cbor:"passkeys" json:"passkeys"`
 }
 

@@ -36,8 +36,13 @@ var (
 	ErrPermitNotTrusted         = errors.New("permit signer isn't in the chain's last step")
 	ErrPermitBadSignature       = errors.New("permit has an invalid signature")
 	ErrPermitBadKey             = errors.New("permit has a bad key")
-	ErrPermitHashInvalid        = errors.New("permit hash isn't 32 bytes of hex")
 	ErrPermitUnsupportedVersion = errors.New("unsupported permit version")
+)
+
+// Hash client errors
+var (
+	ErrHashInvalid              = errors.New("hash is invalid")
+	ErrHashUnsupportedAlgorithm = errors.New("unsupported hash algorithm")
 )
 
 // Request errors
@@ -87,11 +92,13 @@ var errorResponses = []struct {
 	{ErrPermitNotTrusted, http.StatusBadRequest, "permit_not_trusted"},
 	{ErrPermitBadSignature, http.StatusBadRequest, "permit_bad_signature"},
 	{ErrPermitBadKey, http.StatusBadRequest, "permit_bad_key"},
-	{ErrPermitHashInvalid, http.StatusBadRequest, "permit_hash_invalid"},
 	{ErrUnauthorized, http.StatusUnauthorized, "unauthorized"},
 	{ErrMethodNotAllowed, http.StatusMethodNotAllowed, "method_not_allowed"},
 	{ErrStepUnsupportedVersion, http.StatusBadRequest, "step_unsupported_version"},
 	{ErrPermitUnsupportedVersion, http.StatusBadRequest, "permit_unsupported_version"},
+	{ErrHashInvalid, http.StatusBadRequest, "hash_invalid"},
+	{ErrHashUnsupportedAlgorithm, http.StatusBadRequest, "hash_unsupported_algorithm"},
+	{ErrHashUnsupportedAlgorithm, http.StatusBadRequest, "hash_unsupported_alg"},
 }
 
 func MapError(err error) (status int, code string) {

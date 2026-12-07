@@ -8,14 +8,12 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -56,13 +54,13 @@ func TestAddPermitStoresUnderTheHashOfTheDataNotTheWholePermit(t *testing.T) {
 		t.Fatalf("AddPermit: %v", err)
 	}
 
-	whole := sha256.Sum256(permit)
+	whole := NewHash(permit)
 	stored := storedPermits(storage, account)[0]
-	if stored.hash == hex.EncodeToString(whole[:]) {
+	if stored.hash == whole.String() {
 		t.Fatal("stored under the hash of the whole permit, want the hash of its data")
 	}
-	if len(stored.hash) != 64 || stored.hash != hex.EncodeToString(mustDecodeHex(t, stored.hash)) {
-		t.Fatalf("hash %q isn't 64 lowercase hex characters", stored.hash)
+	if _, err := ParseHashString(stored.hash); err != nil {
+		t.Fatalf("hash %q isn't a hash's text form: %v", stored.hash, err)
 	}
 }
 
@@ -618,7 +616,7 @@ func TestDeletePermitDeletesByTheHashOfTheData(t *testing.T) {
 	permit := permitFrom(t, alice, nil)
 	mustAddPermits(t, permits, account, permit)
 
-	if err := permits.DeletePermit(t.Context(), account, sha256.Sum256(dataOf(t, permit))); err != nil {
+	if err := permits.DeletePermit(t.Context(), account, NewHash(dataOf(t, permit))); err != nil {
 		t.Fatalf("DeletePermit: %v", err)
 	}
 	assertNoPermitsStored(t, storage, account)
@@ -631,7 +629,7 @@ func TestDeletePermitLeavesOtherPermits(t *testing.T) {
 	kept := permitFrom(t, alice, nil)
 	mustAddPermits(t, permits, account, deleted, kept)
 
-	if err := permits.DeletePermit(t.Context(), account, sha256.Sum256(dataOf(t, deleted))); err != nil {
+	if err := permits.DeletePermit(t.Context(), account, NewHash(dataOf(t, deleted))); err != nil {
 		t.Fatalf("DeletePermit: %v", err)
 	}
 
@@ -647,7 +645,7 @@ func TestDeletePermitOnlyDeletesFromTheGivenAccount(t *testing.T) {
 	permit := permitFrom(t, alice, nil)
 	mustAddPermits(t, permits, account, permit)
 
-	if err := permits.DeletePermit(t.Context(), "someone-else", sha256.Sum256(dataOf(t, permit))); err != nil {
+	if err := permits.DeletePermit(t.Context(), "someone-else", NewHash(dataOf(t, permit))); err != nil {
 		t.Fatalf("DeletePermit: %v", err)
 	}
 	if got := len(storedPermits(storage, account)); got != 1 {
@@ -661,7 +659,7 @@ func TestDeletePermitReportsStorageFailure(t *testing.T) {
 	storage := &failingPermitStorage{memoryPermitStorage: newMemoryPermitStorage(), deleteErr: storageErr}
 	permits := NewSessionPermits(storage, chain, nil)
 
-	err := permits.DeletePermit(t.Context(), account, [32]byte{})
+	err := permits.DeletePermit(t.Context(), account, NewHash([]byte("anything")))
 
 	if !errors.Is(err, ErrCouldntDeletePermit) || !errors.Is(err, storageErr) {
 		t.Fatalf("got %v, want %v wrapping %v", err, ErrCouldntDeletePermit, storageErr)
@@ -671,50 +669,11 @@ func TestDeletePermitReportsStorageFailure(t *testing.T) {
 	}
 }
 
-func TestParsePermitHashReadsLowercaseAndUppercaseHex(t *testing.T) {
-	want := sha256.Sum256([]byte("data"))
-	lower := hex.EncodeToString(want[:])
-
-	for _, text := range []string{lower, strings.ToUpper(lower)} {
-		got, err := ParsePermitHash(text)
-		if err != nil {
-			t.Fatalf("%q: %v", text, err)
-		}
-		if got != want {
-			t.Fatalf("%q: got %x, want %x", text, got, want)
-		}
-	}
-}
-
-func TestParsePermitHashRejectsAnythingElse(t *testing.T) {
-	valid := hashOf([]byte("data"))
-	cases := map[string]string{
-		"empty":          "",
-		"one byte short": valid[:62],
-		"one byte long":  valid + "00",
-		"odd length":     valid[:63],
-		"not hex":        strings.Repeat("zz", 32),
-		"with a prefix":  "0x" + valid[:62],
-		"with spaces":    " " + valid[:62] + " ",
-		"path traversal": "../" + valid[:58],
-	}
-
-	for name, text := range cases {
-		t.Run(name, func(t *testing.T) {
-			_, err := ParsePermitHash(text)
-			if !errors.Is(err, ErrPermitHashInvalid) {
-				t.Fatalf("got %v, want %v", err, ErrPermitHashInvalid)
-			}
-		})
-	}
-}
-
-func TestParsedSessionPermitHashIsTheHexSHA256OfTheData(t *testing.T) {
+func TestParsedSessionPermitHashIsTheNewHashOfTheData(t *testing.T) {
 	permit := ParsedSessionPermit{Data: []byte("data"), Signature: []byte("sig")}
-	want := sha256.Sum256([]byte("data"))
 
-	if got := permit.Hash(); got != hex.EncodeToString(want[:]) {
-		t.Fatalf("got %q, want %q", got, hex.EncodeToString(want[:]))
+	if got, want := permit.Hash(), NewHash([]byte("data")); !got.Equal(want) {
+		t.Fatalf("got %v, want %v", got, want)
 	}
 }
 
@@ -722,7 +681,7 @@ func TestParsedSessionPermitHashIgnoresTheSignature(t *testing.T) {
 	first := ParsedSessionPermit{Data: []byte("data"), Signature: []byte("one")}
 	second := ParsedSessionPermit{Data: []byte("data"), Signature: []byte("two")}
 
-	if first.Hash() != second.Hash() {
+	if !first.Hash().Equal(second.Hash()) {
 		t.Fatal("hash changed with the signature")
 	}
 }
@@ -765,7 +724,6 @@ func TestMapErrorMapsPermitErrors(t *testing.T) {
 		{ErrPermitNotTrusted, http.StatusBadRequest, "permit_not_trusted"},
 		{ErrPermitBadSignature, http.StatusBadRequest, "permit_bad_signature"},
 		{ErrPermitBadKey, http.StatusBadRequest, "permit_bad_key"},
-		{ErrPermitHashInvalid, http.StatusBadRequest, "permit_hash_invalid"},
 		{ErrCouldntGetPermits, http.StatusInternalServerError, "internal_error"},
 		{ErrCouldntStorePermit, http.StatusInternalServerError, "internal_error"},
 		{ErrCouldntDeletePermit, http.StatusInternalServerError, "internal_error"},
@@ -1084,17 +1042,7 @@ func expiresAtOf(t testing.TB, permit []byte) int64 {
 }
 
 func hashOf(data []byte) string {
-	hash := sha256.Sum256(data)
-	return hex.EncodeToString(hash[:])
-}
-
-func mustDecodeHex(t testing.TB, s string) []byte {
-	t.Helper()
-	decoded, err := hex.DecodeString(s)
-	if err != nil {
-		t.Fatalf("decode hex %q: %v", s, err)
-	}
-	return decoded
+	return NewHash(data).String()
 }
 
 func flipped(sig []byte) []byte {
