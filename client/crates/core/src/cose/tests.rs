@@ -11,7 +11,7 @@ use super::{
 	encryption::{Recipient, decrypt, decrypt0, encrypt, encrypt0, kek},
 	keys::{PublicKey, from_cose_key, to_cose_key},
 	resources::{
-		CoseError, Curve, EncryptAlg, KeyAgreementAlg, PAYLOAD_HASH_ALG, SignAlg,
+		CoseError,  PAYLOAD_HASH_ALG,
 		Typ,
 	},
 	signing::{
@@ -21,17 +21,18 @@ use super::{
 	utils::header_value,
 };
 use crate::{
-	deps::{
+	algorithms::{Curve, EncryptAlg, KeyAgreementAlg}, deps::{
 		crypto::{Crypto, KeyPair},
 		test_crypto::TestCrypto,
-	},
-	hash::Hash,
+	}, hash::Hash,
 };
 
 const TYPS: [Typ; 3] = [Typ::StepV1, Typ::PermitV1, Typ::DataV1];
 
 mod sign1 {
-	use super::*;
+	use crate::algorithms::SignAlg;
+
+use super::*;
 
 	#[test]
 	fn round_trips_the_payload_for_each_typ() {
@@ -509,7 +510,9 @@ mod sign1 {
 }
 
 mod sign {
-	use super::*;
+	use crate::algorithms::SignAlg;
+
+use super::*;
 
 	#[test]
 	fn round_trips_with_a_signature_per_signer() {
@@ -834,7 +837,9 @@ mod sign {
 }
 
 mod hash_envelope {
-	use super::*;
+	use crate::algorithms::SignAlg;
+
+use super::*;
 
 	#[test]
 	fn signs_the_digest_and_names_its_algorithm() {
@@ -1067,7 +1072,9 @@ mod hash_envelope {
 }
 
 mod cose_key {
-	use super::*;
+	use crate::algorithms::Curve;
+
+use super::*;
 
 	#[test]
 	fn round_trips_a_public_key() {
@@ -1268,7 +1275,9 @@ mod cose_key {
 }
 
 mod encrypt0 {
-	use super::*;
+	use crate::algorithms::{EncryptAlg, SignAlg};
+
+use super::*;
 
 	#[test]
 	fn round_trips_the_plaintext() {
@@ -1718,7 +1727,9 @@ mod encrypt0 {
 }
 
 mod kek {
-	use super::*;
+	use crate::algorithms::KeyAgreementAlg;
+
+use super::*;
 
 	#[test]
 	fn derives_the_cose_wg_kek() {
@@ -1815,7 +1826,9 @@ mod kek {
 }
 
 mod encrypt {
-	use super::*;
+	use crate::algorithms::{Curve, EncryptAlg, KeyAgreementAlg};
+
+use super::*;
 
 	#[test]
 	fn every_recipient_can_open_it() {

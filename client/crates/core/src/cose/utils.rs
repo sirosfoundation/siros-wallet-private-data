@@ -2,9 +2,9 @@ use coset::{
 	Algorithm, Header, HeaderBuilder, Label, cbor::value::Value, iana,
 };
 
-use crate::cose::resources::{
-	CoseError, EncryptAlg, KeyAgreementAlg, Result, SignAlg, TYP, Typ,
-};
+use crate::{algorithms::{EncryptAlg, KeyAgreementAlg, SignAlg}, cose::resources::{
+	CoseError, Result, TYP, Typ,
+}};
 
 pub(super) fn protected(
 	typ: Typ,

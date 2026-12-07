@@ -2,7 +2,7 @@ use coset::{
 	CoseKey, CoseKeyBuilder, KeyType, Label, cbor::value::Value, iana,
 };
 
-use crate::cose::resources::{CoseError, Curve, Result};
+use crate::{algorithms::Curve, cose::resources::{CoseError, Result}};
 
 /// One variant per key type, so a non-EC key (e.g. ML-KEM) can be added
 /// next to EC2.

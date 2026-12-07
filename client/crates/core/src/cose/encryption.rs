@@ -6,15 +6,14 @@ use coset::{
 };
 
 use crate::{
-	cose::{
+	algorithms::{EncryptAlg, KeyAgreementAlg}, cose::{
 		keys::{PublicKey, from_cose_key, to_cose_key},
-		resources::{CoseError, EncryptAlg, KeyAgreementAlg, Result, Typ},
+		resources::{CoseError,  Result, Typ},
 		utils::{
 			check_encrypt_alg, check_key_agreement_alg, check_typ, header_value,
 			protected,
 		},
-	},
-	deps::crypto::Crypto,
+	}, deps::crypto::Crypto,
 };
 
 /// One recipient of a `COSE_Encrypt`. `kid` is the credential ID or the

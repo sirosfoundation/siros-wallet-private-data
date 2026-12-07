@@ -1,3 +1,4 @@
+pub mod algorithms;
 pub mod cose;
 pub mod deps;
 pub mod encryption;
