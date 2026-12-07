@@ -73,14 +73,14 @@ impl Hash {
 	}
 
 	/// The COSE algorithm id.
-	fn cose_alg(&self) -> i64 {
+	pub(crate) fn cose_alg(&self) -> i64 {
 		match self {
 			Hash::Sha384(_) => Self::SHA384,
 			Hash::Sha512(_) => Self::SHA512,
 		}
 	}
 
-	fn digest(&self) -> &[u8] {
+	pub(crate) fn digest(&self) -> &[u8] {
 		match self {
 			Hash::Sha384(b) => b,
 			Hash::Sha512(b) => b,

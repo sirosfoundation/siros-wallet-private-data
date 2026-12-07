@@ -1,3 +1,4 @@
+pub mod cose;
 pub mod deps;
 pub mod encryption;
 pub mod hash;
