@@ -15,6 +15,8 @@ use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 
+use crate::algorithms::{Curve, EncryptAlg, SignAlg};
+
 use super::crypto::{Crypto, CryptoError, KeyPair};
 
 type Result<T> = std::result::Result<T, CryptoError>;
@@ -62,20 +64,26 @@ impl Crypto for TestCrypto {
 
 	async fn encrypt(
 		&self,
+		alg: EncryptAlg,
 		key: &[u8],
 		plaintext: &[u8],
 		aad: &[u8],
 	) -> Result<Vec<u8>> {
-		aes_gcm_encrypt(key, plaintext, aad)
+		match alg {
+			EncryptAlg::A256Gcm => aes_gcm_encrypt(key, plaintext, aad),
+		}
 	}
 
 	async fn decrypt(
 		&self,
+		alg: EncryptAlg,
 		key: &[u8],
 		sealed: &[u8],
 		aad: &[u8],
 	) -> Result<Vec<u8>> {
-		aes_gcm_decrypt(key, sealed, aad)
+		match alg {
+			EncryptAlg::A256Gcm => aes_gcm_decrypt(key, sealed, aad),
+		}
 	}
 
 	async fn wrap_key(&self, kek: &[u8], key: &[u8]) -> Result<Vec<u8>> {
@@ -97,46 +105,52 @@ impl Crypto for TestCrypto {
 		Ok(out.to_vec())
 	}
 
-	async fn ecdh_generate(&self) -> Result<KeyPair> {
-		generate()
+	async fn ecdh_generate(&self, curve: Curve) -> Result<KeyPair> {
+		match curve {
+			Curve::P256 => p256_key_pair(),
+			Curve::P384 | Curve::P521 => Err(CryptoError::NotImplemented),
+		}
 	}
 
-	async fn ecdh(&self, private: &[u8], public: &[u8]) -> Result<Vec<u8>> {
-		let secret = SecretKey::from_pkcs8_der(private)
-			.map_err(|_| failed("bad private key"))?;
-		let public = PublicKey::from_sec1_bytes(public)
-			.map_err(|_| failed("bad public key"))?;
-		let shared = p256::ecdh::diffie_hellman(
-			secret.to_nonzero_scalar(),
-			public.as_affine(),
-		);
-		Ok(shared.raw_secret_bytes().to_vec())
+	async fn ecdh(
+		&self,
+		curve: Curve,
+		private: &[u8],
+		public: &[u8],
+	) -> Result<Vec<u8>> {
+		match curve {
+			Curve::P256 => p256_ecdh(private, public),
+			Curve::P384 | Curve::P521 => Err(CryptoError::NotImplemented),
+		}
 	}
 
-	async fn sign_generate(&self) -> Result<KeyPair> {
-		generate()
+	async fn sign_generate(&self, alg: SignAlg) -> Result<KeyPair> {
+		match alg {
+			SignAlg::Es256 => p256_key_pair(),
+		}
 	}
 
-	async fn sign(&self, private: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-		let key = SigningKey::from_pkcs8_der(private)
-			.map_err(|_| failed("bad private key"))?;
-		let signature: Signature = key.sign(data);
-		Ok(signature.to_bytes().to_vec())
+	async fn sign(
+		&self,
+		alg: SignAlg,
+		private: &[u8],
+		data: &[u8],
+	) -> Result<Vec<u8>> {
+		match alg {
+			SignAlg::Es256 => es256_sign(private, data),
+		}
 	}
 
 	async fn verify(
 		&self,
+		alg: SignAlg,
 		public: &[u8],
 		data: &[u8],
 		signature: &[u8],
 	) -> Result<bool> {
-		let Ok(key) = VerifyingKey::from_sec1_bytes(public) else {
-			return Ok(false);
-		};
-		let Ok(signature) = Signature::from_slice(signature) else {
-			return Ok(false);
-		};
-		Ok(key.verify(data, &signature).is_ok())
+		match alg {
+			SignAlg::Es256 => Ok(es256_verify(public, data, signature)),
+		}
 	}
 
 	async fn local_encrypt(
@@ -174,12 +188,13 @@ fn failed(message: impl Into<String>) -> CryptoError {
 	CryptoError::Failed(message.into())
 }
 
-/// A P-256 key pair; the same keys work for ECDH and ECDSA.
-fn generate() -> Result<KeyPair> {
+/// The same keys work for ECDH and ECDSA.
+fn p256_key_pair() -> Result<KeyPair> {
 	let secret = SecretKey::random(&mut OsRng);
 	let private = secret
 		.to_pkcs8_der()
 		.map_err(|_| failed("can't encode private key"))?;
+
 	Ok(KeyPair {
 		private: private.as_bytes().to_vec(),
 		public: secret
@@ -188,6 +203,33 @@ fn generate() -> Result<KeyPair> {
 			.as_bytes()
 			.to_vec(),
 	})
+}
+
+fn p256_ecdh(private: &[u8], public: &[u8]) -> Result<Vec<u8>> {
+	let secret = SecretKey::from_pkcs8_der(private)
+		.map_err(|_| failed("bad private key"))?;
+	let public = PublicKey::from_sec1_bytes(public)
+		.map_err(|_| failed("bad public key"))?;
+	let shared =
+		p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), public.as_affine());
+	Ok(shared.raw_secret_bytes().to_vec())
+}
+
+fn es256_sign(private: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+	let key = SigningKey::from_pkcs8_der(private)
+		.map_err(|_| failed("bad private key"))?;
+	let signature: Signature = key.sign(data);
+	Ok(signature.to_bytes().to_vec())
+}
+
+fn es256_verify(public: &[u8], data: &[u8], signature: &[u8]) -> bool {
+	let Ok(key) = VerifyingKey::from_sec1_bytes(public) else {
+		return false;
+	};
+	let Ok(signature) = Signature::from_slice(signature) else {
+		return false;
+	};
+	key.verify(data, &signature).is_ok()
 }
 
 fn kek_from(kek: &[u8]) -> Result<KekAes256> {

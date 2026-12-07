@@ -1,6 +1,8 @@
+use crate::algorithms::{Curve, EncryptAlg, SignAlg};
+
 type Result<T> = std::result::Result<T, CryptoError>;
 
-/// A P-256 key pair: PKCS#8 private key, uncompressed SEC1 public key.
+/// PKCS#8 private key, uncompressed SEC1 public key.
 pub struct KeyPair {
 	pub private: Vec<u8>,
 	pub public: Vec<u8>,
@@ -18,9 +20,11 @@ pub trait Crypto {
 	async fn hkdf(&self, ikm: &[u8], salt: &[u8], info: &[u8])
 	-> Result<Vec<u8>>;
 
-	/// AES-256-GCM with a fresh 12-byte nonce. Returns nonce || ciphertext.
+	/// With a fresh nonce of `alg.nonce_len()` bytes. Returns nonce ||
+	/// ciphertext.
 	async fn encrypt(
 		&self,
+		alg: EncryptAlg,
 		key: &[u8],
 		plaintext: &[u8],
 		aad: &[u8],
@@ -29,6 +33,7 @@ pub trait Crypto {
 	/// Takes nonce || ciphertext.
 	async fn decrypt(
 		&self,
+		alg: EncryptAlg,
 		key: &[u8],
 		sealed: &[u8],
 		aad: &[u8],
@@ -39,19 +44,30 @@ pub trait Crypto {
 
 	async fn unwrap_key(&self, kek: &[u8], wrapped: &[u8]) -> Result<Vec<u8>>;
 
-	async fn ecdh_generate(&self) -> Result<KeyPair>;
+	async fn ecdh_generate(&self, curve: Curve) -> Result<KeyPair>;
 
-	/// The shared secret: the x coordinate, 32 bytes.
-	async fn ecdh(&self, private: &[u8], public: &[u8]) -> Result<Vec<u8>>;
+	/// The shared secret: the x coordinate.
+	async fn ecdh(
+		&self,
+		curve: Curve,
+		private: &[u8],
+		public: &[u8],
+	) -> Result<Vec<u8>>;
 
-	async fn sign_generate(&self) -> Result<KeyPair>;
+	async fn sign_generate(&self, alg: SignAlg) -> Result<KeyPair>;
 
-	/// ECDSA with SHA-256. Returns r || s, 64 bytes.
-	async fn sign(&self, private: &[u8], data: &[u8]) -> Result<Vec<u8>>;
+	/// For ECDSA, returns r || s.
+	async fn sign(
+		&self,
+		alg: SignAlg,
+		private: &[u8],
+		data: &[u8],
+	) -> Result<Vec<u8>>;
 
 	/// False for a wrong or malformed signature; errors are for broken keys.
 	async fn verify(
 		&self,
+		alg: SignAlg,
 		public: &[u8],
 		data: &[u8],
 		signature: &[u8],

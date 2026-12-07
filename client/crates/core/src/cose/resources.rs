@@ -7,7 +7,6 @@ pub const PAYLOAD_HASH_ALG: i64 = 258;
 
 pub(super) type Result<T> = std::result::Result<T, CoseError>;
 
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Typ {
 	StepV1,

@@ -4,10 +4,13 @@ use coset::{
 };
 
 use crate::{
-	algorithms::SignAlg, cose::{
+	algorithms::SignAlg,
+	cose::{
 		resources::{CoseError, PAYLOAD_HASH_ALG, Result, Typ},
 		utils::{check_sign_alg, check_typ, header_value, protected},
-	}, deps::crypto::Crypto, hash::Hash,
+	},
+	deps::crypto::Crypto,
+	hash::Hash,
 };
 
 /// One signer of a `COSE_Sign`. `kid` is the credential ID.

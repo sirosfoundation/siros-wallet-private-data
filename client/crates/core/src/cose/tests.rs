@@ -10,10 +10,7 @@ use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use super::{
 	encryption::{Recipient, decrypt, decrypt0, encrypt, encrypt0, kek},
 	keys::{PublicKey, from_cose_key, to_cose_key},
-	resources::{
-		CoseError,  PAYLOAD_HASH_ALG,
-		Typ,
-	},
+	resources::{CoseError, PAYLOAD_HASH_ALG, Typ},
 	signing::{
 		Signer, check_hash_envelope, create_hash_envelope, create_sign,
 		create_sign1, parse_sign, parse_sign1, verify_sign_signature, verify_sign1,
@@ -21,10 +18,12 @@ use super::{
 	utils::header_value,
 };
 use crate::{
-	algorithms::{Curve, EncryptAlg, KeyAgreementAlg}, deps::{
+	algorithms::{Curve, EncryptAlg, KeyAgreementAlg},
+	deps::{
 		crypto::{Crypto, KeyPair},
 		test_crypto::TestCrypto,
-	}, hash::Hash,
+	},
+	hash::Hash,
 };
 
 const TYPS: [Typ; 3] = [Typ::StepV1, Typ::PermitV1, Typ::DataV1];
@@ -32,7 +31,7 @@ const TYPS: [Typ; 3] = [Typ::StepV1, Typ::PermitV1, Typ::DataV1];
 mod sign1 {
 	use crate::algorithms::SignAlg;
 
-use super::*;
+	use super::*;
 
 	#[test]
 	fn round_trips_the_payload_for_each_typ() {
@@ -512,7 +511,7 @@ use super::*;
 mod sign {
 	use crate::algorithms::SignAlg;
 
-use super::*;
+	use super::*;
 
 	#[test]
 	fn round_trips_with_a_signature_per_signer() {
@@ -839,7 +838,7 @@ use super::*;
 mod hash_envelope {
 	use crate::algorithms::SignAlg;
 
-use super::*;
+	use super::*;
 
 	#[test]
 	fn signs_the_digest_and_names_its_algorithm() {
@@ -1074,7 +1073,7 @@ use super::*;
 mod cose_key {
 	use crate::algorithms::Curve;
 
-use super::*;
+	use super::*;
 
 	#[test]
 	fn round_trips_a_public_key() {
@@ -1277,7 +1276,7 @@ use super::*;
 mod encrypt0 {
 	use crate::algorithms::{EncryptAlg, SignAlg};
 
-use super::*;
+	use super::*;
 
 	#[test]
 	fn round_trips_the_plaintext() {
@@ -1729,7 +1728,7 @@ use super::*;
 mod kek {
 	use crate::algorithms::KeyAgreementAlg;
 
-use super::*;
+	use super::*;
 
 	#[test]
 	fn derives_the_cose_wg_kek() {
@@ -1828,7 +1827,7 @@ use super::*;
 mod encrypt {
 	use crate::algorithms::{Curve, EncryptAlg, KeyAgreementAlg};
 
-use super::*;
+	use super::*;
 
 	#[test]
 	fn every_recipient_can_open_it() {
