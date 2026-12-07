@@ -208,8 +208,8 @@ fn p256_key_pair() -> Result<KeyPair> {
 fn p256_ecdh(private: &[u8], public: &[u8]) -> Result<Vec<u8>> {
 	let secret = SecretKey::from_pkcs8_der(private)
 		.map_err(|_| failed("bad private key"))?;
-	let public = PublicKey::from_sec1_bytes(public)
-		.map_err(|_| failed("bad public key"))?;
+	let public =
+		PublicKey::from_sec1_bytes(public).map_err(|_| failed("bad public key"))?;
 	let shared =
 		p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), public.as_affine());
 	Ok(shared.raw_secret_bytes().to_vec())
