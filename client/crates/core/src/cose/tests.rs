@@ -7,7 +7,7 @@ use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 
 use super::{
 	keys::{PublicKey, from_cose_key, to_cose_key},
-	resources::{Alg, CoseError, Curve, PAYLOAD_HASH_ALG, Typ},
+	resources::{SignAlg, CoseError, Curve, PAYLOAD_HASH_ALG, Typ},
 	signing::{
 		Signer, check_hash_envelope, create_hash_envelope, create_sign,
 		create_sign1, parse_sign, parse_sign1, verify_sign_signature,
@@ -36,7 +36,7 @@ mod sign1 {
 			for typ in TYPS {
 				let bytes = create_sign1(
 					&crypto,
-					Alg::Es256,
+					SignAlg::Es256,
 					typ,
 					vec![],
 					b"payload".to_vec(),
@@ -63,7 +63,7 @@ mod sign1 {
 			let key = key(&crypto).await;
 			let bytes = create_sign1(
 				&crypto,
-				Alg::Es256,
+				SignAlg::Es256,
 				Typ::PermitV1,
 				vec![],
 				vec![],
@@ -93,7 +93,7 @@ mod sign1 {
 			let extra = vec![(-65537, Value::Bytes(vec![7; 3]))];
 			let bytes = create_sign1(
 				&crypto,
-				Alg::Es256,
+				SignAlg::Es256,
 				Typ::DataV1,
 				extra,
 				vec![],
@@ -121,7 +121,7 @@ mod sign1 {
 			let key = key(&crypto).await;
 			let bytes = create_sign1(
 				&crypto,
-				Alg::Es256,
+				SignAlg::Es256,
 				Typ::DataV1,
 				vec![],
 				b"payload".to_vec(),
@@ -179,7 +179,7 @@ mod sign1 {
 			for made in TYPS {
 				let bytes = create_sign1(
 					&crypto,
-					Alg::Es256,
+					SignAlg::Es256,
 					made,
 					vec![],
 					vec![],
@@ -352,7 +352,7 @@ mod sign1 {
 			let key = key(&crypto).await;
 			let bytes = create_sign1(
 				&crypto,
-				Alg::Es256,
+				SignAlg::Es256,
 				Typ::DataV1,
 				vec![],
 				b"payload".to_vec(),
@@ -377,7 +377,7 @@ mod sign1 {
 			let extra = vec![(-65537, Value::Bytes(vec![1]))];
 			let bytes = create_sign1(
 				&crypto,
-				Alg::Es256,
+				SignAlg::Es256,
 				Typ::DataV1,
 				extra,
 				vec![],
@@ -411,7 +411,7 @@ mod sign1 {
 			let key = key(&crypto).await;
 			let bytes = create_sign1(
 				&crypto,
-				Alg::Es256,
+				SignAlg::Es256,
 				Typ::DataV1,
 				vec![],
 				vec![],
@@ -435,7 +435,7 @@ mod sign1 {
 			let key = key(&crypto).await;
 			let bytes = create_sign1(
 				&crypto,
-				Alg::Es256,
+				SignAlg::Es256,
 				Typ::DataV1,
 				vec![],
 				vec![],
@@ -460,7 +460,7 @@ mod sign1 {
 			let other = super::key(&crypto).await;
 			let bytes = create_sign1(
 				&crypto,
-				Alg::Es256,
+				SignAlg::Es256,
 				Typ::DataV1,
 				vec![],
 				vec![],
@@ -483,7 +483,7 @@ mod sign1 {
 			let key = key(&crypto).await;
 			let sign = create_sign(
 				&crypto,
-				Alg::Es256,
+				SignAlg::Es256,
 				Typ::DataV1,
 				vec![],
 				vec![],
@@ -519,7 +519,7 @@ mod sign {
 			let b = key(&crypto).await;
 			let bytes = create_sign(
 				&crypto,
-				Alg::Es256,
+				SignAlg::Es256,
 				Typ::StepV1,
 				vec![],
 				b"payload".to_vec(),
@@ -559,7 +559,7 @@ mod sign {
 			let a = key(&crypto).await;
 			let bytes = create_sign(
 				&crypto,
-				Alg::Es256,
+				SignAlg::Es256,
 				Typ::StepV1,
 				vec![],
 				vec![],
@@ -597,7 +597,7 @@ mod sign {
 			let a = key(&crypto).await;
 			let bytes = create_sign(
 				&crypto,
-				Alg::Es256,
+				SignAlg::Es256,
 				Typ::StepV1,
 				vec![],
 				b"payload".to_vec(),
@@ -633,7 +633,7 @@ mod sign {
 			let b = key(&crypto).await;
 			let bytes = create_sign(
 				&crypto,
-				Alg::Es256,
+				SignAlg::Es256,
 				Typ::StepV1,
 				vec![],
 				vec![],
@@ -668,7 +668,7 @@ mod sign {
 			let b = key(&crypto).await;
 			let bytes = create_sign(
 				&crypto,
-				Alg::Es256,
+				SignAlg::Es256,
 				Typ::StepV1,
 				vec![],
 				b"payload".to_vec(),
@@ -705,7 +705,7 @@ mod sign {
 			let a = key(&crypto).await;
 			let bytes = create_sign(
 				&crypto,
-				Alg::Es256,
+				SignAlg::Es256,
 				Typ::StepV1,
 				vec![],
 				vec![],
@@ -746,7 +746,7 @@ mod sign {
 			for made in TYPS {
 				let bytes = create_sign(
 					&crypto,
-					Alg::Es256,
+					SignAlg::Es256,
 					made,
 					vec![],
 					vec![],
@@ -775,7 +775,7 @@ mod sign {
 			let a = key(&crypto).await;
 			let bytes = create_sign(
 				&crypto,
-				Alg::Es256,
+				SignAlg::Es256,
 				Typ::StepV1,
 				vec![],
 				vec![],
@@ -813,7 +813,7 @@ mod sign {
 			let a = key(&crypto).await;
 			let sign1 = create_sign1(
 				&crypto,
-				Alg::Es256,
+				SignAlg::Es256,
 				Typ::StepV1,
 				vec![],
 				vec![],
@@ -845,7 +845,7 @@ mod hash_envelope {
 			for hash in [Hash::sha384(b"data"), Hash::sha512(b"data")] {
 				let bytes = create_hash_envelope(
 					&crypto,
-					Alg::Es256,
+					SignAlg::Es256,
 					Typ::DataV1,
 					vec![],
 					&hash,
@@ -874,7 +874,7 @@ mod hash_envelope {
 			let extra = vec![(-65537, Value::Bytes(vec![7]))];
 			let bytes = create_hash_envelope(
 				&crypto,
-				Alg::Es256,
+				SignAlg::Es256,
 				Typ::DataV1,
 				extra,
 				&Hash::new(b"data"),
@@ -900,7 +900,7 @@ mod hash_envelope {
 			for hash in [Hash::sha384(b"data"), Hash::sha512(b"data")] {
 				let bytes = create_hash_envelope(
 					&crypto,
-					Alg::Es256,
+					SignAlg::Es256,
 					Typ::DataV1,
 					vec![],
 					&hash,
@@ -922,7 +922,7 @@ mod hash_envelope {
 			let key = key(&crypto).await;
 			let bytes = create_hash_envelope(
 				&crypto,
-				Alg::Es256,
+				SignAlg::Es256,
 				Typ::DataV1,
 				vec![],
 				&Hash::new(b"data"),
@@ -945,7 +945,7 @@ mod hash_envelope {
 			let key = key(&crypto).await;
 			let bytes = create_hash_envelope(
 				&crypto,
-				Alg::Es256,
+				SignAlg::Es256,
 				Typ::DataV1,
 				vec![],
 				&Hash::sha512(b"data"),
@@ -972,7 +972,7 @@ mod hash_envelope {
 			let extra = vec![(PAYLOAD_HASH_ALG, int(Hash::SHA384))];
 			let bytes = create_sign1(
 				&crypto,
-				Alg::Es256,
+				SignAlg::Es256,
 				Typ::DataV1,
 				extra,
 				hash.digest().to_vec(),
@@ -996,7 +996,7 @@ mod hash_envelope {
 			let hash = Hash::new(b"data");
 			let bytes = create_sign1(
 				&crypto,
-				Alg::Es256,
+				SignAlg::Es256,
 				Typ::DataV1,
 				vec![],
 				hash.digest().to_vec(),

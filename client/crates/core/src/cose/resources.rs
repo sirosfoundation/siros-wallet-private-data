@@ -10,18 +10,44 @@ pub const PAYLOAD_HASH_ALG: i64 = 258;
 pub(super) type Result<T> = std::result::Result<T, CoseError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Alg {
+pub enum SignAlg {
 	Es256,
 }
 
-impl Alg {
+impl SignAlg {
 	/// What readers accept. A new algorithm only needs adding here.
-	pub(super) const ALLOWED: [Alg; 1] = [Alg::Es256];
+	pub(super) const ALLOWED: [SignAlg; 1] = [SignAlg::Es256];
 
 	pub fn to_iana(&self) -> iana::Algorithm {
 		match self {
-			Alg::Es256 => iana::Algorithm::ES256,
+			SignAlg::Es256 => iana::Algorithm::ES256,
 		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncryptAlg {
+	A256Gcm,
+}
+
+impl EncryptAlg {
+	/// What readers accept. A new algorithm only needs adding here.
+	pub(super) const ALLOWED: [EncryptAlg; 1] = [EncryptAlg::A256Gcm];
+
+	pub fn to_iana(&self) -> iana::Algorithm {
+		match self {
+			EncryptAlg::A256Gcm => iana::Algorithm::A256GCM,
+		}
+	}
+
+	pub fn key_len(&self) -> usize {
+		match self {
+			EncryptAlg::A256Gcm => 32,
+		}
+	}
+
+	pub fn nonce_len(&self) -> usize {
+		12
 	}
 }
 

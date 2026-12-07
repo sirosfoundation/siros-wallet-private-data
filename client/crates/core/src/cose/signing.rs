@@ -5,7 +5,7 @@ use coset::{
 
 use crate::{
 	cose::{
-		resources::{Alg, CoseError, PAYLOAD_HASH_ALG, Result, Typ},
+		resources::{SignAlg, CoseError, PAYLOAD_HASH_ALG, Result, Typ},
 		utils::{check_alg, check_typ, header_value, protected},
 	},
 	deps::crypto::Crypto,
@@ -20,7 +20,7 @@ pub struct Signer<'a> {
 
 pub async fn create_sign<C: Crypto>(
 	crypto: &C,
-	alg: Alg,
+	alg: SignAlg,
 	typ: Typ,
 	extra_headers: Vec<(i64, Value)>,
 	payload: Vec<u8>,
@@ -78,7 +78,7 @@ pub async fn verify_sign_signature<C: Crypto>(
 
 pub async fn create_sign1<C: Crypto>(
 	crypto: &C,
-	alg: Alg,
+	alg: SignAlg,
 	typ: Typ,
 	extra_headers: Vec<(i64, Value)>,
 	payload: Vec<u8>,
@@ -121,7 +121,7 @@ pub async fn verify_sign1<C: Crypto>(
 /// Signs only the data's hash, so the cost doesn't grow with the data.
 pub async fn create_hash_envelope<C: Crypto>(
 	crypto: &C,
-	alg: Alg,
+	alg: SignAlg,
 	typ: Typ,
 	mut extra_headers: Vec<(i64, Value)>,
 	data_hash: &Hash,
