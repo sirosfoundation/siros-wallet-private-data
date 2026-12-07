@@ -48,8 +48,7 @@ pub async fn encrypt0<C: Crypto>(
 		external_aad,
 	);
 
-	// TODO: add alg to encrypt method...
-	let encrypted = crypto.encrypt(key, plaintext, &aad).await?;
+	let encrypted = crypto.encrypt(alg, key, plaintext, &aad).await?;
 
 	let (nonce, ciphertext) = encrypted
 		.split_at_checked(alg.nonce_len())
@@ -105,8 +104,7 @@ pub async fn decrypt0<C: Crypto>(
 	let sealed = [iv.as_slice(), ciphertext].concat();
 
 	let decrypted = crypto
-		// TODO: add alg to encrypt method...
-		.decrypt(key, &sealed, &aad)
+		.decrypt(alg, key, &sealed, &aad)
 		.await
 		.map_err(|_| CoseError::DecryptFailed)?;
 
@@ -140,8 +138,7 @@ pub async fn encrypt<C: Crypto>(
 		external_aad,
 	);
 
-	// TODO: add alg to encrypt method...
-	let encrypted = crypto.encrypt(&cek, plaintext, &aad).await?;
+	let encrypted = crypto.encrypt(alg, &cek, plaintext, &aad).await?;
 
 	let (nonce, ciphertext) = encrypted
 		.split_at_checked(alg.nonce_len())
@@ -197,9 +194,9 @@ pub async fn decrypt<C: Crypto>(
 	let cose_key = CoseKey::from_cbor_value(unprotected_header_value.clone())
 		.map_err(|_| CoseError::Invalid("bad cose key"))?;
 
-	let PublicKey::Ec2(_curve, public) = from_cose_key(&cose_key)?;
+	let PublicKey::Ec2(curve, public) = from_cose_key(&cose_key)?;
 
-	let secret = crypto.ecdh(private_key, &public).await?;
+	let secret = crypto.ecdh(curve, private_key, &public).await?;
 
 	let kek = kek(crypto, key_alg, &secret, &recipient.protected).await?;
 
@@ -235,7 +232,7 @@ pub async fn decrypt<C: Crypto>(
 
 	let decrypted = crypto
 		// TODO: add alg to encrypt method...
-		.decrypt(&cek, &sealed, &aad)
+		.decrypt(alg, &cek, &sealed, &aad)
 		.await
 		.map_err(|_| CoseError::DecryptFailed)?;
 
@@ -280,8 +277,8 @@ async fn recipient_entry<C: Crypto>(
 
 	// TODO: pass the curve to Crypto, so the throwaway key is on the
 	// recipient's curve.
-	let ephemeral = crypto.ecdh_generate().await?;
-	let secret = crypto.ecdh(&ephemeral.private, public).await?;
+	let ephemeral = crypto.ecdh_generate(curve.clone()).await?;
+	let secret = crypto.ecdh(curve.clone(), &ephemeral.private, public).await?;
 
 	let ephemeral_key = to_cose_key(&PublicKey::Ec2(*curve, ephemeral.public))?
 		.to_cbor_value()

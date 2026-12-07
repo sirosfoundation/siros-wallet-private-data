@@ -18,7 +18,7 @@ use super::{
 	utils::header_value,
 };
 use crate::{
-	algorithms::{Curve, EncryptAlg, KeyAgreementAlg},
+	algorithms::{Curve, EncryptAlg, KeyAgreementAlg, SignAlg},
 	deps::{
 		crypto::{Crypto, KeyPair},
 		test_crypto::TestCrypto,
@@ -29,8 +29,6 @@ use crate::{
 const TYPS: [Typ; 3] = [Typ::StepV1, Typ::PermitV1, Typ::DataV1];
 
 mod sign1 {
-	use crate::algorithms::SignAlg;
-
 	use super::*;
 
 	#[test]
@@ -509,8 +507,6 @@ mod sign1 {
 }
 
 mod sign {
-	use crate::algorithms::SignAlg;
-
 	use super::*;
 
 	#[test]
@@ -836,8 +832,6 @@ mod sign {
 }
 
 mod hash_envelope {
-	use crate::algorithms::SignAlg;
-
 	use super::*;
 
 	#[test]
@@ -1034,7 +1028,7 @@ mod hash_envelope {
 				.payload(hash.digest().to_vec())
 				.build();
 			sign1.signature = crypto
-				.sign(&key.private, &sign1.tbs_data(&[]))
+				.sign(SignAlg::Es256, &key.private, &sign1.tbs_data(&[]))
 				.await
 				.unwrap();
 			let sign1 = parse_sign1(&sign1.to_vec().unwrap(), Typ::DataV1).unwrap();
@@ -1058,7 +1052,7 @@ mod hash_envelope {
 				.build();
 			let mut sign1 = CoseSign1Builder::new().protected(protected).build();
 			sign1.signature = crypto
-				.sign(&key.private, &sign1.tbs_data(&[]))
+				.sign(SignAlg::Es256, &key.private, &sign1.tbs_data(&[]))
 				.await
 				.unwrap();
 			let sign1 = parse_sign1(&sign1.to_vec().unwrap(), Typ::DataV1).unwrap();
@@ -1071,8 +1065,6 @@ mod hash_envelope {
 }
 
 mod cose_key {
-	use crate::algorithms::Curve;
-
 	use super::*;
 
 	#[test]
@@ -1274,8 +1266,6 @@ mod cose_key {
 }
 
 mod encrypt0 {
-	use crate::algorithms::{EncryptAlg, SignAlg};
-
 	use super::*;
 
 	#[test]
@@ -1375,7 +1365,7 @@ mod encrypt0 {
 				[encrypt0.unprotected.iv, encrypt0.ciphertext.unwrap()].concat();
 
 			assert_eq!(
-				crypto.decrypt(&KEY, &sealed, &aad).await.unwrap(),
+				crypto.decrypt(EncryptAlg::A256Gcm, &KEY, &sealed, &aad).await.unwrap(),
 				b"secret"
 			);
 		});
@@ -1397,7 +1387,7 @@ mod encrypt0 {
 			let sealed =
 				[encrypt0.unprotected.iv, encrypt0.ciphertext.unwrap()].concat();
 			let opened = crypto()
-				.decrypt(&from_hex(COSE_WG_ENCRYPT0_KEY), &sealed, &aad)
+				.decrypt(EncryptAlg::A256Gcm, &from_hex(COSE_WG_ENCRYPT0_KEY), &sealed, &aad)
 				.await
 				.unwrap();
 			assert_eq!(opened, b"This is the content.");
@@ -1726,8 +1716,6 @@ mod encrypt0 {
 }
 
 mod kek {
-	use crate::algorithms::KeyAgreementAlg;
-
 	use super::*;
 
 	#[test]
@@ -1825,8 +1813,6 @@ mod kek {
 }
 
 mod encrypt {
-	use crate::algorithms::{Curve, EncryptAlg, KeyAgreementAlg};
-
 	use super::*;
 
 	#[test]
@@ -2384,7 +2370,7 @@ fn crypto() -> TestCrypto {
 }
 
 async fn key(crypto: &TestCrypto) -> KeyPair {
-	crypto.sign_generate().await.unwrap()
+	crypto.sign_generate(SignAlg::Es256).await.unwrap()
 }
 
 /// Signs whatever headers it's given, so tests can make objects the
@@ -2401,7 +2387,7 @@ async fn signed_sign1(
 		.payload(vec![])
 		.build();
 	sign1.signature = crypto
-		.sign(&key.private, &sign1.tbs_data(&[]))
+		.sign(SignAlg::Es256, &key.private, &sign1.tbs_data(&[]))
 		.await
 		.unwrap();
 	sign1.to_vec().unwrap()
@@ -2536,7 +2522,7 @@ fn cose_wg_recipient_protected() -> ProtectedHeader {
 const EPHEMERAL_KEY: i64 = iana::HeaderAlgorithmParameter::EphemeralKey as i64;
 
 async fn ecdh_key(crypto: &TestCrypto) -> KeyPair {
-	crypto.ecdh_generate().await.unwrap()
+	crypto.ecdh_generate(Curve::P256).await.unwrap()
 }
 
 async fn seal_for(
@@ -2599,8 +2585,8 @@ async fn open_by_hand(
 	let message = CoseEncrypt::from_slice(bytes).unwrap();
 	let entry = &message.recipients[index];
 
-	let PublicKey::Ec2(_, ephemeral) = ephemeral_of(entry);
-	let secret = crypto.ecdh(&key.private, &ephemeral).await.unwrap();
+	let PublicKey::Ec2(curve, ephemeral) = ephemeral_of(entry);
+	let secret = crypto.ecdh(curve, &key.private, &ephemeral).await.unwrap();
 	let context = cbor(&Value::Array(vec![
 		int(-5),
 		Value::Array(vec![Value::Null; 3]),
@@ -2626,7 +2612,7 @@ async fn open_by_hand(
 		message.ciphertext.clone().unwrap(),
 	]
 	.concat();
-	let plaintext = crypto.decrypt(&cek, &sealed, &aad).await.unwrap();
+	let plaintext = crypto.decrypt(EncryptAlg::A256Gcm, &cek, &sealed, &aad).await.unwrap();
 
 	(cek, plaintext)
 }

@@ -43,7 +43,7 @@ pub async fn create_sign<C: Crypto>(
 			)
 			.build();
 		let tbs = sign.tbs_data(&[], &signature);
-		signature.signature = crypto.sign(signer.private_key, &tbs).await?;
+		signature.signature = crypto.sign(alg, signer.private_key, &tbs).await?;
 		sign.signatures.push(signature);
 	}
 
@@ -72,9 +72,10 @@ pub async fn verify_sign_signature<C: Crypto>(
 	signature: &CoseSignature,
 	public_key: &[u8],
 ) -> Result<()> {
+	let alg = check_sign_alg(&signature.protected.header)?;
 	let tbs = sign.tbs_data(&[], signature);
 
-	verify(crypto, public_key, &tbs, &signature.signature).await
+	verify(crypto, alg, public_key, &tbs, &signature.signature).await
 }
 
 pub async fn create_sign1<C: Crypto>(
@@ -91,7 +92,7 @@ pub async fn create_sign1<C: Crypto>(
 		.build();
 	let tbs = sign1.tbs_data(&[]);
 
-	sign1.signature = crypto.sign(private_key, &tbs).await?;
+	sign1.signature = crypto.sign(alg, private_key, &tbs).await?;
 
 	sign1
 		.to_vec()
@@ -114,9 +115,10 @@ pub async fn verify_sign1<C: Crypto>(
 	sign1: &CoseSign1,
 	public_key: &[u8],
 ) -> Result<()> {
+	let alg = check_sign_alg(&sign1.protected.header)?;
 	let tbs = sign1.tbs_data(&[]);
 
-	verify(crypto, public_key, &tbs, &sign1.signature).await
+	verify(crypto, alg, public_key, &tbs, &sign1.signature).await
 }
 
 /// Signs only the data's hash, so the cost doesn't grow with the data.
@@ -159,11 +161,12 @@ pub fn check_hash_envelope(sign1: &CoseSign1, data_hash: &Hash) -> Result<()> {
 
 async fn verify<C: Crypto>(
 	crypto: &C,
+	alg: SignAlg,
 	public_key: &[u8],
 	tbs: &[u8],
 	signature: &[u8],
 ) -> Result<()> {
-	if !crypto.verify(public_key, tbs, signature).await? {
+	if !crypto.verify(alg, public_key, tbs, signature).await? {
 		return Err(CoseError::BadSignature);
 	}
 	Ok(())
