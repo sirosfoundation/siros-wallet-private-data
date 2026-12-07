@@ -278,7 +278,9 @@ async fn recipient_entry<C: Crypto>(
 	// TODO: pass the curve to Crypto, so the throwaway key is on the
 	// recipient's curve.
 	let ephemeral = crypto.ecdh_generate(curve.clone()).await?;
-	let secret = crypto.ecdh(curve.clone(), &ephemeral.private, public).await?;
+	let secret = crypto
+		.ecdh(curve.clone(), &ephemeral.private, public)
+		.await?;
 
 	let ephemeral_key = to_cose_key(&PublicKey::Ec2(*curve, ephemeral.public))?
 		.to_cbor_value()

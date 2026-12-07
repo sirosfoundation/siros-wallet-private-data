@@ -1365,7 +1365,10 @@ mod encrypt0 {
 				[encrypt0.unprotected.iv, encrypt0.ciphertext.unwrap()].concat();
 
 			assert_eq!(
-				crypto.decrypt(EncryptAlg::A256Gcm, &KEY, &sealed, &aad).await.unwrap(),
+				crypto
+					.decrypt(EncryptAlg::A256Gcm, &KEY, &sealed, &aad)
+					.await
+					.unwrap(),
 				b"secret"
 			);
 		});
@@ -1387,7 +1390,12 @@ mod encrypt0 {
 			let sealed =
 				[encrypt0.unprotected.iv, encrypt0.ciphertext.unwrap()].concat();
 			let opened = crypto()
-				.decrypt(EncryptAlg::A256Gcm, &from_hex(COSE_WG_ENCRYPT0_KEY), &sealed, &aad)
+				.decrypt(
+					EncryptAlg::A256Gcm,
+					&from_hex(COSE_WG_ENCRYPT0_KEY),
+					&sealed,
+					&aad,
+				)
 				.await
 				.unwrap();
 			assert_eq!(opened, b"This is the content.");
@@ -2612,7 +2620,10 @@ async fn open_by_hand(
 		message.ciphertext.clone().unwrap(),
 	]
 	.concat();
-	let plaintext = crypto.decrypt(EncryptAlg::A256Gcm, &cek, &sealed, &aad).await.unwrap();
+	let plaintext = crypto
+		.decrypt(EncryptAlg::A256Gcm, &cek, &sealed, &aad)
+		.await
+		.unwrap();
 
 	(cek, plaintext)
 }

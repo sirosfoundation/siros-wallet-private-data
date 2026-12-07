@@ -1,4 +1,6 @@
 use crate::{
+	algorithms::{Curve, SignAlg},
+	cose,
 	deps::crypto::Crypto,
 	encryption::unwrap_key,
 	session_keys::resources::{Error, Result},
@@ -7,6 +9,10 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
 pub struct Keys {
+	sign_alg: SignAlg,
+
+	curve: Curve,
+
 	#[serde(with = "serde_bytes")]
 	signing_public_key: Vec<u8>,
 
@@ -23,10 +29,15 @@ pub struct Keys {
 impl Keys {
 	/// Generate new session signing and ECDH key pairs.
 	pub async fn generate<C: Crypto>(crypto: &C) -> Result<Self> {
-		let signing = crypto.sign_generate().await?;
-		let ecdh = crypto.ecdh_generate().await?;
+		let alg = SignAlg::CURRENT;
+		let curve = Curve::CURRENT;
+
+		let signing = crypto.sign_generate(alg).await?;
+		let ecdh = crypto.ecdh_generate(curve).await?;
 
 		Ok(Self {
+			sign_alg: alg,
+			curve: curve,
 			signing_public_key: signing.public,
 			signing_private_key: signing.private,
 			ecdh_public_key: ecdh.public,
@@ -34,22 +45,22 @@ impl Keys {
 		})
 	}
 
-	/// Unwrap an encryption key with this session's ECDH key
-	/// and an ephemeral public key.
-	pub async fn unwrap_key<C: Crypto>(
+	pub async fn decrypt<C: Crypto>(
 		&self,
 		crypto: &C,
-		ephemeral_public: &[u8],
-		wrapped_key: &[u8],
+		bytes: &[u8],
+		kid: &[u8],
+		external_aad: &[u8],
 	) -> Result<Vec<u8>> {
-		let result = unwrap_key(
+		let result = cose::encryption::decrypt(
 			crypto,
+			bytes,
+			cose::resources::Typ::EncryptedV1,
+			kid,
 			&self.ecdh_private_key,
-			ephemeral_public,
-			wrapped_key,
+			external_aad,
 		)
-		.await
-		.map_err(|_| Error::InvalidInput("can't unwrap the key"))?;
+		.await?;
 
 		Ok(result)
 	}
@@ -95,11 +106,16 @@ impl Keys {
 	async fn validate<C: Crypto>(&self, crypto: &C) -> Result<()> {
 		let signing_input = self.to_bytes()?;
 		let signature = crypto
-			.sign(&self.signing_private_key, &signing_input)
+			.sign(self.sign_alg, &self.signing_private_key, &signing_input)
 			.await
 			.map_err(|_| Error::InvalidKeys("signing failed"))?;
 		let signing_result = crypto
-			.verify(&self.signing_public_key, &signing_input, &signature)
+			.verify(
+				self.sign_alg,
+				&self.signing_public_key,
+				&signing_input,
+				&signature,
+			)
 			.await
 			.map_err(|_| Error::InvalidKeys("verifying signature failed"))?;
 		if !signing_result {
@@ -107,13 +123,21 @@ impl Keys {
 		}
 
 		// make sure private ECDH key matches public ECDH key with a key exchange
-		let throwaway_keypair = crypto.ecdh_generate().await?;
+		let throwaway_keypair = crypto.ecdh_generate(self.curve).await?;
 		let a = crypto
-			.ecdh(&self.ecdh_private_key, &throwaway_keypair.public)
+			.ecdh(
+				self.curve,
+				&self.ecdh_private_key,
+				&throwaway_keypair.public,
+			)
 			.await
 			.map_err(|_| Error::InvalidKeys("can't use ECDH private key"))?;
 		let b = crypto
-			.ecdh(&throwaway_keypair.private, &self.ecdh_public_key)
+			.ecdh(
+				self.curve,
+				&throwaway_keypair.private,
+				&self.ecdh_public_key,
+			)
 			.await
 			.map_err(|_| Error::InvalidKeys("can't use ECDH public key"))?;
 		if a != b {
