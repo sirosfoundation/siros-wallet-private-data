@@ -11,6 +11,8 @@ impl SignAlg {
 	/// What readers accept. A new algorithm only needs adding here.
 	pub(super) const ALLOWED: [SignAlg; 1] = [SignAlg::Es256];
 
+	pub const CURRENT: SignAlg = SignAlg::Es256;
+
 	pub fn to_iana(&self) -> iana::Algorithm {
 		match self {
 			SignAlg::Es256 => iana::Algorithm::ES256,
@@ -26,6 +28,8 @@ pub enum EncryptAlg {
 impl EncryptAlg {
 	/// What readers accept. A new algorithm only needs adding here.
 	pub(super) const ALLOWED: [EncryptAlg; 1] = [EncryptAlg::A256Gcm];
+
+	pub const CURRENT: EncryptAlg = EncryptAlg::A256Gcm;
 
 	pub fn to_iana(&self) -> iana::Algorithm {
 		match self {
@@ -54,6 +58,8 @@ pub enum KeyAgreementAlg {
 impl KeyAgreementAlg {
 	pub(super) const ALLOWED: [KeyAgreementAlg; 1] =
 		[KeyAgreementAlg::EcdhEsA256Kw];
+
+	pub const CURRENT: KeyAgreementAlg = KeyAgreementAlg::EcdhEsA256Kw;
 
 	pub fn to_iana(&self) -> iana::Algorithm {
 		match self {
@@ -84,6 +90,8 @@ pub enum Curve {
 
 impl Curve {
 	pub const ALLOWED: [Curve; 3] = [Curve::P256, Curve::P384, Curve::P521];
+
+	pub const CURRENT: Curve = Curve::P384;
 
 	pub fn to_iana(&self) -> iana::EllipticCurve {
 		match self {
