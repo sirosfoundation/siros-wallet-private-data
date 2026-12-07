@@ -4,9 +4,41 @@ use coset::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-	algorithms::Curve,
+	algorithms::{Curve, SignAlg},
 	cose::resources::{CoseError, Result},
+	deps::crypto::Crypto,
 };
+
+pub struct KeyPair {
+	pub public: PublicKey,
+	pub private: Vec<u8>,
+}
+
+/// Generate a signing key pair with a given algorithm
+pub async fn generate_signing_key<C: Crypto>(
+	crypto: &C,
+	alg: SignAlg,
+) -> Result<KeyPair> {
+	let raw_key_pair = crypto.sign_generate(alg).await?;
+
+	Ok(KeyPair {
+		public: PublicKey::Ec2(alg.curve(), raw_key_pair.public),
+		private: raw_key_pair.private,
+	})
+}
+
+/// Generate an ECDH key pair for the given curve
+pub async fn generate_ecdh_key<C: Crypto>(
+	crypto: &C,
+	curve: Curve,
+) -> Result<KeyPair> {
+	let raw = crypto.ecdh_generate(curve).await?;
+
+	Ok(KeyPair {
+		public: PublicKey::Ec2(curve, raw.public),
+		private: raw.private,
+	})
+}
 
 /// One variant per key type, so a non-EC key (e.g. ML-KEM) can be added
 /// next to EC2.
