@@ -16,6 +16,14 @@ pub enum PublicKey {
 	Ec2(Curve, Vec<u8>),
 }
 
+impl PublicKey {
+	pub fn bytes(&self) -> &[u8] {
+		match self {
+			PublicKey::Ec2(_, b) => b,
+		}
+	}
+}
+
 pub fn to_cose_key(public_key: &PublicKey) -> Result<CoseKey> {
 	match public_key {
 		PublicKey::Ec2(curve, bytes) => {

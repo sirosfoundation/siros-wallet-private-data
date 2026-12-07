@@ -49,7 +49,7 @@ mod sign1 {
 				.unwrap();
 
 				let sign1 = parse_sign1(&bytes, typ).unwrap();
-				verify_sign1(&crypto, &sign1, &key.public).await.unwrap();
+				verify_sign1(&crypto, &sign1, &es256_public(&key)).await.unwrap();
 				assert_eq!(sign1.payload.as_deref(), Some(&b"payload"[..]), "{typ:?}");
 			}
 		});
@@ -361,7 +361,7 @@ mod sign1 {
 			let mut sign1 = CoseSign1::from_slice(&bytes).unwrap();
 			sign1.payload = Some(b"payloae".to_vec());
 
-			let result = verify_sign1(&crypto, &sign1, &key.public).await;
+			let result = verify_sign1(&crypto, &sign1, &es256_public(&key)).await;
 
 			assert!(matches!(result, Err(CoseError::BadSignature)));
 		});
@@ -396,7 +396,8 @@ mod sign1 {
 			let reparsed =
 				parse_sign1(&sign1.to_vec().unwrap(), Typ::DataV1).unwrap();
 
-			let result = verify_sign1(&crypto, &reparsed, &key.public).await;
+			let result =
+				verify_sign1(&crypto, &reparsed, &es256_public(&key)).await;
 
 			assert!(matches!(result, Err(CoseError::BadSignature)));
 		});
@@ -420,7 +421,7 @@ mod sign1 {
 			let mut sign1 = CoseSign1::from_slice(&bytes).unwrap();
 			sign1.signature[0] ^= 1;
 
-			let result = verify_sign1(&crypto, &sign1, &key.public).await;
+			let result = verify_sign1(&crypto, &sign1, &es256_public(&key)).await;
 
 			assert!(matches!(result, Err(CoseError::BadSignature)));
 		});
@@ -444,7 +445,7 @@ mod sign1 {
 			let mut sign1 = CoseSign1::from_slice(&bytes).unwrap();
 			sign1.signature.truncate(63);
 
-			let result = verify_sign1(&crypto, &sign1, &key.public).await;
+			let result = verify_sign1(&crypto, &sign1, &es256_public(&key)).await;
 
 			assert!(matches!(result, Err(CoseError::BadSignature)));
 		});
@@ -468,7 +469,8 @@ mod sign1 {
 			.unwrap();
 			let sign1 = parse_sign1(&bytes, Typ::DataV1).unwrap();
 
-			let result = verify_sign1(&crypto, &sign1, &other.public).await;
+			let result =
+				verify_sign1(&crypto, &sign1, &es256_public(&other)).await;
 
 			assert!(matches!(result, Err(CoseError::BadSignature)));
 		});
@@ -543,7 +545,7 @@ mod sign {
 				sign.signatures.iter().zip([(b"a", &a), (b"b", &b)])
 			{
 				assert_eq!(signature.protected.header.key_id, kid.to_vec());
-				verify_sign_signature(&crypto, &sign, signature, &k.public)
+				verify_sign_signature(&crypto, &sign, signature, &es256_public(k))
 					.await
 					.unwrap();
 			}
@@ -650,9 +652,13 @@ mod sign {
 			.unwrap();
 			let sign = parse_sign(&bytes, Typ::StepV1).unwrap();
 
-			let result =
-				verify_sign_signature(&crypto, &sign, &sign.signatures[0], &b.public)
-					.await;
+			let result = verify_sign_signature(
+				&crypto,
+				&sign,
+				&sign.signatures[0],
+				&es256_public(&b),
+			)
+			.await;
 
 			assert!(matches!(result, Err(CoseError::BadSignature)));
 		});
@@ -688,7 +694,8 @@ mod sign {
 
 			for (signature, k) in sign.signatures.iter().zip([&a, &b]) {
 				let result =
-					verify_sign_signature(&crypto, &sign, signature, &k.public).await;
+					verify_sign_signature(&crypto, &sign, signature, &es256_public(k))
+						.await;
 				assert!(matches!(result, Err(CoseError::BadSignature)));
 			}
 		});
@@ -727,7 +734,7 @@ mod sign {
 				&crypto,
 				&reparsed,
 				&reparsed.signatures[0],
-				&a.public,
+				&es256_public(&a),
 			)
 			.await;
 
@@ -853,7 +860,7 @@ mod hash_envelope {
 
 				let sign1 = parse_sign1(&bytes, Typ::DataV1).unwrap();
 
-				verify_sign1(&crypto, &sign1, &key.public).await.unwrap();
+				verify_sign1(&crypto, &sign1, &es256_public(&key)).await.unwrap();
 				assert_eq!(sign1.payload.as_deref(), Some(hash.digest()));
 				assert_eq!(
 					header_value(&sign1.protected.header, PAYLOAD_HASH_ALG),
@@ -1126,10 +1133,10 @@ mod cose_key {
 
 			let public = from_cose_key(&key).unwrap();
 
-			assert_eq!(public, PublicKey::Ec2(Curve::P256, cose_wg_public_key()));
+			assert_eq!(public, cose_wg_public_key());
 			let sign1 =
 				CoseSign1::from_tagged_slice(&from_hex(COSE_WG_SIGN1)).unwrap();
-			verify_sign1(&crypto(), &sign1, &cose_wg_public_key())
+			verify_sign1(&crypto(), &sign1, &public)
 				.await
 				.unwrap();
 		});
@@ -2381,6 +2388,10 @@ async fn key(crypto: &TestCrypto) -> KeyPair {
 	crypto.sign_generate(SignAlg::Es256).await.unwrap()
 }
 
+fn es256_public(key: &KeyPair) -> PublicKey {
+	PublicKey::Ec2(Curve::P256, key.public.clone())
+}
+
 /// Signs whatever headers it's given, so tests can make objects the
 /// create functions would never write.
 async fn signed_sign1(
@@ -2401,13 +2412,14 @@ async fn signed_sign1(
 	sign1.to_vec().unwrap()
 }
 
-fn cose_wg_public_key() -> Vec<u8> {
-	[
+fn cose_wg_public_key() -> PublicKey {
+	let bytes = [
 		vec![0x04],
 		from_base64url(COSE_WG_X),
 		from_base64url(COSE_WG_Y),
 	]
-	.concat()
+	.concat();
+	PublicKey::Ec2(Curve::P256, bytes)
 }
 
 fn protected_map(protected: &ProtectedHeader) -> Value {

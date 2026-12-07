@@ -6,6 +6,7 @@ use coset::{
 use crate::{
 	algorithms::SignAlg,
 	cose::{
+		keys::PublicKey,
 		resources::{CoseError, PAYLOAD_HASH_ALG, Result, Typ},
 		utils::{check_sign_alg, check_typ, header_value, protected},
 	},
@@ -70,7 +71,7 @@ pub async fn verify_sign_signature<C: Crypto>(
 	crypto: &C,
 	sign: &CoseSign,
 	signature: &CoseSignature,
-	public_key: &[u8],
+	public_key: &PublicKey,
 ) -> Result<()> {
 	let alg = check_sign_alg(&signature.protected.header)?;
 	let tbs = sign.tbs_data(&[], signature);
@@ -113,7 +114,7 @@ pub fn parse_sign1(bytes: &[u8], typ: Typ) -> Result<CoseSign1> {
 pub async fn verify_sign1<C: Crypto>(
 	crypto: &C,
 	sign1: &CoseSign1,
-	public_key: &[u8],
+	public_key: &PublicKey,
 ) -> Result<()> {
 	let alg = check_sign_alg(&sign1.protected.header)?;
 	let tbs = sign1.tbs_data(&[]);
@@ -162,11 +163,11 @@ pub fn check_hash_envelope(sign1: &CoseSign1, data_hash: &Hash) -> Result<()> {
 async fn verify<C: Crypto>(
 	crypto: &C,
 	alg: SignAlg,
-	public_key: &[u8],
+	public_key: &PublicKey,
 	tbs: &[u8],
 	signature: &[u8],
 ) -> Result<()> {
-	if !crypto.verify(alg, public_key, tbs, signature).await? {
+	if !crypto.verify(alg, public_key.bytes(), tbs, signature).await? {
 		return Err(CoseError::BadSignature);
 	}
 	Ok(())
