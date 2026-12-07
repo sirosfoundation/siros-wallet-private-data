@@ -1,5 +1,14 @@
+use coset::{
+	CborSerializable, CoseEncrypt0, CoseEncrypt0Builder,
+	EncryptionContext,
+	HeaderBuilder, ProtectedHeader, enc_structure_data,
+};
+
 use crate::{
-	cose::resources::{Result, Typ},
+	cose::{
+		resources::{CoseError, EncryptAlg, Result, Typ},
+		utils::{check_encrypt_alg, check_typ, protected},
+	},
 	deps::crypto::Crypto,
 };
 
@@ -12,12 +21,45 @@ pub struct Recipient<'a> {
 
 pub async fn encrypt0<C: Crypto>(
 	crypto: &C,
+	alg: EncryptAlg,
 	typ: Typ,
 	key: &[u8],
 	plaintext: &[u8],
 	external_aad: &[u8],
 ) -> Result<Vec<u8>> {
-	todo!()
+	if key.len() != alg.key_len() {
+		return Err(CoseError::Invalid("key and alg length mismatch"));
+	}
+
+	let protected_header = protected(typ, Some(alg.to_iana()), vec![]);
+
+	let aad = enc_structure_data(
+		EncryptionContext::CoseEncrypt0,
+		ProtectedHeader {
+			original_data: None,
+			header: protected_header.clone(),
+		},
+		external_aad,
+	);
+
+	// TODO: add alg to encrypt method...
+	let encrypted = crypto.encrypt(key, plaintext, &aad).await?;
+
+	let (nonce, ciphertext) = encrypted
+		.split_at_checked(alg.nonce_len())
+		.ok_or(CoseError::Invalid("encrypt returned too few bytes"))?;
+
+	let builder = CoseEncrypt0Builder::new()
+		.protected(protected_header)
+		.unprotected(HeaderBuilder::new().iv(nonce.to_vec()).build())
+		.ciphertext(ciphertext.to_vec());
+
+	let result = builder
+		.build()
+		.to_vec()
+		.map_err(|_| CoseError::Invalid("failed building encrypt0"))?;
+
+	Ok(result)
 }
 
 pub async fn decrypt0<C: Crypto>(
@@ -27,7 +69,40 @@ pub async fn decrypt0<C: Crypto>(
 	key: &[u8],
 	external_aad: &[u8],
 ) -> Result<Vec<u8>> {
-	todo!()
+	let cose_encrypt0 = CoseEncrypt0::from_slice(bytes)
+		.map_err(|_| CoseError::Invalid("not a COSE_Encrypt0"))?;
+
+	check_typ(&cose_encrypt0.protected.header, typ)?;
+	let alg = check_encrypt_alg(&cose_encrypt0.protected.header)?;
+
+	if key.len() != alg.key_len() {
+		return Err(CoseError::Invalid("key and alg length mismatch"));
+	}
+
+	let iv = &cose_encrypt0.unprotected.iv;
+	if iv.len() != alg.nonce_len() {
+		return Err(CoseError::Invalid("wrong nonce length"));
+	}
+
+	let aad = enc_structure_data(
+		EncryptionContext::CoseEncrypt0,
+		cose_encrypt0.protected.clone(),
+		external_aad,
+	);
+
+	let ciphertext = cose_encrypt0
+		.ciphertext
+		.as_ref()
+		.ok_or(CoseError::Invalid("missing ciphertext"))?;
+	let sealed = [iv.as_slice(), ciphertext].concat();
+
+	let decrypted = crypto
+		// TODO: add alg to encrypt method...
+		.decrypt(key, &sealed, &aad)
+		.await
+		.map_err(|_| CoseError::DecryptFailed)?;
+
+	Ok(decrypted)
 }
 
 /// Each recipient gets its own throwaway key, so a KEM can replace ECDH later.

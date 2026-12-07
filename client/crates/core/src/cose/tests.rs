@@ -1,17 +1,18 @@
 use coset::{
-	Algorithm, CborSerializable, CoseKey, CoseKeyBuilder, CoseSign, CoseSign1,
-	CoseSign1Builder, Header, HeaderBuilder, KeyType, Label, ProtectedHeader,
-	TaggedCborSerializable, cbor::value::Value, iana,
+	Algorithm, CborSerializable, CoseEncrypt0, CoseEncrypt0Builder, CoseKey,
+	CoseKeyBuilder, CoseSign, CoseSign1, CoseSign1Builder, EncryptionContext,
+	Header, HeaderBuilder, KeyType, Label, ProtectedHeader,
+	TaggedCborSerializable, cbor::value::Value, enc_structure_data, iana,
 };
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 
 use super::{
+	encryption::{decrypt0, encrypt0},
 	keys::{PublicKey, from_cose_key, to_cose_key},
-	resources::{SignAlg, CoseError, Curve, PAYLOAD_HASH_ALG, Typ},
+	resources::{CoseError, Curve, EncryptAlg, PAYLOAD_HASH_ALG, SignAlg, Typ},
 	signing::{
 		Signer, check_hash_envelope, create_hash_envelope, create_sign,
-		create_sign1, parse_sign, parse_sign1, verify_sign_signature,
-		verify_sign1,
+		create_sign1, parse_sign, parse_sign1, verify_sign_signature, verify_sign1,
 	},
 	utils::header_value,
 };
@@ -47,11 +48,7 @@ mod sign1 {
 
 				let sign1 = parse_sign1(&bytes, typ).unwrap();
 				verify_sign1(&crypto, &sign1, &key.public).await.unwrap();
-				assert_eq!(
-					sign1.payload.as_deref(),
-					Some(&b"payload"[..]),
-					"{typ:?}"
-				);
+				assert_eq!(sign1.payload.as_deref(), Some(&b"payload"[..]), "{typ:?}");
 			}
 		});
 	}
@@ -164,8 +161,7 @@ mod sign1 {
 				CoseSign1::from_tagged_slice(&from_hex(COSE_WG_SIGN1)).unwrap();
 			sign1.payload = Some(b"This is the content!".to_vec());
 
-			let result =
-				verify_sign1(&crypto(), &sign1, &cose_wg_public_key()).await;
+			let result = verify_sign1(&crypto(), &sign1, &cose_wg_public_key()).await;
 
 			assert!(matches!(result, Err(CoseError::BadSignature)));
 		});
@@ -723,8 +719,7 @@ mod sign {
 				original_data: None,
 				header,
 			};
-			let reparsed =
-				parse_sign(&sign.to_vec().unwrap(), Typ::StepV1).unwrap();
+			let reparsed = parse_sign(&sign.to_vec().unwrap(), Typ::StepV1).unwrap();
 
 			let result = verify_sign_signature(
 				&crypto,
@@ -1100,10 +1095,8 @@ mod cose_key {
 	fn writes_exactly_kty_crv_x_and_y() {
 		let x = vec![1; 32];
 		let y = vec![2; 32];
-		let public = PublicKey::Ec2(
-			Curve::P256,
-			[vec![0x04], x.clone(), y.clone()].concat(),
-		);
+		let public =
+			PublicKey::Ec2(Curve::P256, [vec![0x04], x.clone(), y.clone()].concat());
 
 		let bytes = to_cose_key(&public).unwrap().to_vec().unwrap();
 
@@ -1270,6 +1263,413 @@ mod cose_key {
 	}
 }
 
+mod encrypt0 {
+	use super::*;
+
+	#[test]
+	fn round_trips_the_plaintext() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let bytes = seal(&crypto, b"secret", b"aad").await;
+
+			let opened = decrypt0(&crypto, &bytes, Typ::PrivateKeyV1, &KEY, b"aad")
+				.await
+				.unwrap();
+
+			assert_eq!(opened, b"secret");
+		});
+	}
+
+	#[test]
+	fn round_trips_an_empty_plaintext() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let bytes = seal(&crypto, b"", b"").await;
+
+			let opened = decrypt0(&crypto, &bytes, Typ::PrivateKeyV1, &KEY, b"")
+				.await
+				.unwrap();
+
+			assert!(opened.is_empty());
+		});
+	}
+
+	#[test]
+	fn protects_exactly_alg_and_typ_and_leaves_only_the_iv_unprotected() {
+		pollster::block_on(async {
+			let bytes = seal(&crypto(), b"secret", b"").await;
+
+			let encrypt0 = CoseEncrypt0::from_slice(&bytes).unwrap();
+
+			assert_eq!(
+				protected_map(&encrypt0.protected),
+				Value::Map(vec![
+					(int(1), int(3)),
+					(int(16), Value::Text(Typ::PrivateKeyV1.as_str().into())),
+				])
+			);
+			assert_eq!(encrypt0.unprotected.iv.len(), 12);
+			assert_eq!(
+				encrypt0.unprotected,
+				HeaderBuilder::new().iv(encrypt0.unprotected.iv.clone()).build()
+			);
+		});
+	}
+
+	#[test]
+	fn the_ciphertext_is_the_plaintext_plus_a_16_byte_tag() {
+		pollster::block_on(async {
+			let bytes = seal(&crypto(), b"secret", b"").await;
+
+			let encrypt0 = CoseEncrypt0::from_slice(&bytes).unwrap();
+
+			let ciphertext = encrypt0.ciphertext.unwrap();
+			assert_eq!(ciphertext.len(), b"secret".len() + 16);
+			assert_ne!(&ciphertext[..6], b"secret");
+		});
+	}
+
+	#[test]
+	fn uses_a_fresh_iv_each_time() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let first = CoseEncrypt0::from_slice(&seal(&crypto, b"secret", b"").await).unwrap();
+			let second = CoseEncrypt0::from_slice(&seal(&crypto, b"secret", b"").await).unwrap();
+
+			assert_ne!(first.unprotected.iv, second.unprotected.iv);
+			assert_ne!(first.ciphertext, second.ciphertext);
+		});
+	}
+
+	/// Opened with Crypto directly and an AAD built by hand, so it doesn't
+	/// only prove that coset agrees with itself.
+	#[test]
+	fn uses_the_rfc_9052_enc_structure_as_aad() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let bytes = seal(&crypto, b"secret", b"external").await;
+			let encrypt0 = CoseEncrypt0::from_slice(&bytes).unwrap();
+
+			let aad = cbor(&Value::Array(vec![
+				Value::Text("Encrypt0".into()),
+				Value::Bytes(encrypt0.protected.original_data.clone().unwrap()),
+				Value::Bytes(b"external".to_vec()),
+			]));
+			let sealed = [encrypt0.unprotected.iv, encrypt0.ciphertext.unwrap()].concat();
+
+			assert_eq!(crypto.decrypt(&KEY, &sealed, &aad).await.unwrap(), b"secret");
+		});
+	}
+
+	#[test]
+	fn opens_the_cose_wg_a256gcm_example() {
+		pollster::block_on(async {
+			let encrypt0 =
+				CoseEncrypt0::from_tagged_slice(&from_hex(COSE_WG_ENCRYPT0)).unwrap();
+
+			let aad = enc_structure_data(
+				EncryptionContext::CoseEncrypt0,
+				encrypt0.protected.clone(),
+				&[],
+			);
+			assert_eq!(aad, from_hex(COSE_WG_ENCRYPT0_AAD));
+
+			let sealed = [encrypt0.unprotected.iv, encrypt0.ciphertext.unwrap()].concat();
+			let opened = crypto()
+				.decrypt(&from_hex(COSE_WG_ENCRYPT0_KEY), &sealed, &aad)
+				.await
+				.unwrap();
+			assert_eq!(opened, b"This is the content.");
+		});
+	}
+
+	/// It's valid COSE, but not ours: it has no typ.
+	#[test]
+	fn refuses_the_cose_wg_example_for_its_missing_typ() {
+		pollster::block_on(async {
+			let bytes = CoseEncrypt0::from_tagged_slice(&from_hex(COSE_WG_ENCRYPT0))
+				.unwrap()
+				.to_vec()
+				.unwrap();
+
+			let result = decrypt0(
+				&crypto(),
+				&bytes,
+				Typ::PrivateKeyV1,
+				&from_hex(COSE_WG_ENCRYPT0_KEY),
+				&[],
+			)
+			.await;
+
+			assert!(matches!(result, Err(CoseError::UnsupportedTyp)));
+		});
+	}
+
+	#[test]
+	fn refuses_another_key() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let bytes = seal(&crypto, b"secret", b"").await;
+
+			let result = decrypt0(&crypto, &bytes, Typ::PrivateKeyV1, &[8; 32], b"").await;
+
+			assert!(matches!(result, Err(CoseError::DecryptFailed)));
+		});
+	}
+
+	#[test]
+	fn refuses_other_external_aad() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let bytes = seal(&crypto, b"secret", b"one").await;
+
+			for aad in [&b"two"[..], &b""[..]] {
+				let result = decrypt0(&crypto, &bytes, Typ::PrivateKeyV1, &KEY, aad).await;
+				assert!(matches!(result, Err(CoseError::DecryptFailed)), "{aad:?}");
+			}
+		});
+	}
+
+	#[test]
+	fn refuses_a_changed_ciphertext() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let mut encrypt0 =
+				CoseEncrypt0::from_slice(&seal(&crypto, b"secret", b"").await).unwrap();
+			encrypt0.ciphertext.as_mut().unwrap()[0] ^= 1;
+
+			let result =
+				decrypt0(&crypto, &encrypt0.to_vec().unwrap(), Typ::PrivateKeyV1, &KEY, b"")
+					.await;
+
+			assert!(matches!(result, Err(CoseError::DecryptFailed)));
+		});
+	}
+
+	#[test]
+	fn refuses_a_truncated_tag() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let mut encrypt0 =
+				CoseEncrypt0::from_slice(&seal(&crypto, b"secret", b"").await).unwrap();
+			encrypt0.ciphertext.as_mut().unwrap().pop();
+
+			let result =
+				decrypt0(&crypto, &encrypt0.to_vec().unwrap(), Typ::PrivateKeyV1, &KEY, b"")
+					.await;
+
+			assert!(matches!(result, Err(CoseError::DecryptFailed)));
+		});
+	}
+
+	#[test]
+	fn refuses_a_changed_iv() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let mut encrypt0 =
+				CoseEncrypt0::from_slice(&seal(&crypto, b"secret", b"").await).unwrap();
+			encrypt0.unprotected.iv[0] ^= 1;
+
+			let result =
+				decrypt0(&crypto, &encrypt0.to_vec().unwrap(), Typ::PrivateKeyV1, &KEY, b"")
+					.await;
+
+			assert!(matches!(result, Err(CoseError::DecryptFailed)));
+		});
+	}
+
+	/// The protected header is in the AAD, so adding to it breaks decryption.
+	#[test]
+	fn refuses_a_changed_protected_header() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let mut encrypt0 =
+				CoseEncrypt0::from_slice(&seal(&crypto, b"secret", b"").await).unwrap();
+			let mut header = encrypt0.protected.header.clone();
+			header.rest.push((Label::Int(-65537), Value::Bytes(vec![1])));
+			encrypt0.protected = ProtectedHeader {
+				original_data: None,
+				header,
+			};
+
+			let result =
+				decrypt0(&crypto, &encrypt0.to_vec().unwrap(), Typ::PrivateKeyV1, &KEY, b"")
+					.await;
+
+			assert!(matches!(result, Err(CoseError::DecryptFailed)));
+		});
+	}
+
+	#[test]
+	fn refuses_every_other_typ() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let bytes = seal(&crypto, b"secret", b"").await;
+
+			for typ in [Typ::StepV1, Typ::PermitV1, Typ::DataV1, Typ::EncryptedV1] {
+				let result = decrypt0(&crypto, &bytes, typ, &KEY, b"").await;
+				assert!(matches!(result, Err(CoseError::UnsupportedTyp)), "{typ:?}");
+			}
+		});
+	}
+
+	#[test]
+	fn refuses_a_typ_only_in_the_unprotected_header() {
+		pollster::block_on(async {
+			let protected = HeaderBuilder::new()
+				.algorithm(iana::Algorithm::A256GCM)
+				.build();
+			let unprotected = HeaderBuilder::new()
+				.iv(vec![0; 12])
+				.value(16, Value::Text(Typ::PrivateKeyV1.as_str().into()))
+				.build();
+			let bytes = raw_encrypt0(protected, unprotected, Some(vec![0; 32]));
+
+			let result = decrypt0(&crypto(), &bytes, Typ::PrivateKeyV1, &KEY, b"").await;
+
+			assert!(matches!(result, Err(CoseError::UnsupportedTyp)));
+		});
+	}
+
+	#[test]
+	fn refuses_an_algorithm_that_isnt_allowed() {
+		pollster::block_on(async {
+			for alg in [
+				iana::Algorithm::A128GCM,
+				iana::Algorithm::A192GCM,
+				iana::Algorithm::ChaCha20Poly1305,
+				iana::Algorithm::A256KW,
+				iana::Algorithm::Direct,
+			] {
+				let protected = HeaderBuilder::new()
+					.algorithm(alg)
+					.value(16, Value::Text(Typ::PrivateKeyV1.as_str().into()))
+					.build();
+				let unprotected = HeaderBuilder::new().iv(vec![0; 12]).build();
+				let bytes = raw_encrypt0(protected, unprotected, Some(vec![0; 32]));
+
+				let result = decrypt0(&crypto(), &bytes, Typ::PrivateKeyV1, &KEY, b"").await;
+
+				assert!(matches!(result, Err(CoseError::UnsupportedAlgorithm)), "{alg:?}");
+			}
+		});
+	}
+
+	#[test]
+	fn refuses_a_missing_algorithm() {
+		pollster::block_on(async {
+			let unprotected = HeaderBuilder::new().iv(vec![0; 12]).build();
+			let bytes = raw_encrypt0(typ_only(), unprotected, Some(vec![0; 32]));
+
+			let result = decrypt0(&crypto(), &bytes, Typ::PrivateKeyV1, &KEY, b"").await;
+
+			assert!(matches!(result, Err(CoseError::UnsupportedAlgorithm)));
+		});
+	}
+
+	#[test]
+	fn refuses_an_algorithm_only_in_the_unprotected_header() {
+		pollster::block_on(async {
+			let unprotected = HeaderBuilder::new()
+				.algorithm(iana::Algorithm::A256GCM)
+				.iv(vec![0; 12])
+				.build();
+			let bytes = raw_encrypt0(typ_only(), unprotected, Some(vec![0; 32]));
+
+			let result = decrypt0(&crypto(), &bytes, Typ::PrivateKeyV1, &KEY, b"").await;
+
+			assert!(matches!(result, Err(CoseError::UnsupportedAlgorithm)));
+		});
+	}
+
+	#[test]
+	fn refuses_an_iv_of_the_wrong_length() {
+		pollster::block_on(async {
+			for len in [0, 11, 13, 16] {
+				let unprotected = HeaderBuilder::new().iv(vec![0; len]).build();
+				let bytes = raw_encrypt0(a256gcm(), unprotected, Some(vec![0; 32]));
+
+				let result = decrypt0(&crypto(), &bytes, Typ::PrivateKeyV1, &KEY, b"").await;
+
+				assert!(matches!(result, Err(CoseError::Invalid(_))), "{len} bytes");
+			}
+		});
+	}
+
+	#[test]
+	fn refuses_a_missing_ciphertext() {
+		pollster::block_on(async {
+			let unprotected = HeaderBuilder::new().iv(vec![0; 12]).build();
+			let bytes = raw_encrypt0(a256gcm(), unprotected, None);
+
+			let result = decrypt0(&crypto(), &bytes, Typ::PrivateKeyV1, &KEY, b"").await;
+
+			assert!(matches!(result, Err(CoseError::Invalid(_))));
+		});
+	}
+
+	#[test]
+	fn refuses_a_key_of_the_wrong_length() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let bytes = seal(&crypto, b"secret", b"").await;
+
+			for len in [0, 16, 31, 33] {
+				let sealed = encrypt0(
+					&crypto,
+					EncryptAlg::A256Gcm,
+					Typ::PrivateKeyV1,
+					&vec![7; len],
+					b"secret",
+					b"",
+				)
+				.await;
+				assert!(matches!(sealed, Err(CoseError::Invalid(_))), "encrypt, {len} bytes");
+
+				let opened = decrypt0(&crypto, &bytes, Typ::PrivateKeyV1, &vec![7; len], b"").await;
+				assert!(matches!(opened, Err(CoseError::Invalid(_))), "decrypt, {len} bytes");
+			}
+		});
+	}
+
+	#[test]
+	fn refuses_anything_that_isnt_a_cose_encrypt0() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let key = key(&crypto).await;
+			let sign1 = create_sign1(
+				&crypto,
+				SignAlg::Es256,
+				Typ::PrivateKeyV1,
+				vec![],
+				vec![],
+				&key.private,
+			)
+			.await
+			.unwrap();
+			let cases: [(&str, Vec<u8>); 4] = [
+				("empty", vec![]),
+				("garbage", b"not cbor".to_vec()),
+				("a map", cbor(&Value::Map(vec![]))),
+				("a COSE_Sign1", sign1),
+			];
+
+			for (name, bytes) in cases {
+				let result = decrypt0(&crypto, &bytes, Typ::PrivateKeyV1, &KEY, b"").await;
+				assert!(matches!(result, Err(CoseError::Invalid(_))), "{name}");
+			}
+		});
+	}
+}
+
+/// COSE_Encrypt0 from cose-wg/Examples, aes-gcm-examples/aes-gcm-enc-03.json.
+const COSE_WG_ENCRYPT0: &str = "D08343A10103A1054C02D1F7E6F26C43D4868D87CE58249D64A5A59A3B04867DCCF6B8EF82F7D1A3B25EF84ECA2BC5D7593A96E943859A9CC24AD3";
+const COSE_WG_ENCRYPT0_AAD: &str = "8368456E63727970743043A1010340";
+const COSE_WG_ENCRYPT0_KEY: &str =
+	"0F1E2D3C4B5A69788796A5B4C3D2E1F01F2E3D4C5B6A798897A6B5C4D3E2F100";
+
+const KEY: [u8; 32] = [7; 32];
+
 /// COSE_Sign1 from cose-wg/Examples, ecdsa-examples/ecdsa-sig-01.json.
 const COSE_WG_SIGN1: &str = "D28445A201260300A10442313154546869732069732074686520636F6E74656E742E58406520BBAF2081D7E0ED0F95F76EB0733D667005F7467CEC4B87B9381A6BA1EDE8E00DF29F32A37230F39A842A54821FDD223092819D7728EFB9D3A0080B75380B";
 const COSE_WG_TO_BE_SIGNED: &str = "846A5369676E61747572653145A2012603004054546869732069732074686520636F6E74656E742E";
@@ -1373,4 +1773,46 @@ fn ec2_key(params: Vec<(i64, Value)>) -> CoseKey {
 			.collect(),
 		..Default::default()
 	}
+}
+
+async fn seal(crypto: &TestCrypto, plaintext: &[u8], external_aad: &[u8]) -> Vec<u8> {
+	encrypt0(
+		crypto,
+		EncryptAlg::A256Gcm,
+		Typ::PrivateKeyV1,
+		&KEY,
+		plaintext,
+		external_aad,
+	)
+	.await
+	.unwrap()
+}
+
+/// Builds whatever COSE_Encrypt0 it's given, so tests can make objects
+/// `encrypt0` would never write.
+fn raw_encrypt0(
+	protected: Header,
+	unprotected: Header,
+	ciphertext: Option<Vec<u8>>,
+) -> Vec<u8> {
+	let mut builder = CoseEncrypt0Builder::new()
+		.protected(protected)
+		.unprotected(unprotected);
+	if let Some(ciphertext) = ciphertext {
+		builder = builder.ciphertext(ciphertext);
+	}
+	builder.build().to_vec().unwrap()
+}
+
+fn a256gcm() -> Header {
+	HeaderBuilder::new()
+		.algorithm(iana::Algorithm::A256GCM)
+		.value(16, Value::Text(Typ::PrivateKeyV1.as_str().into()))
+		.build()
+}
+
+fn typ_only() -> Header {
+	HeaderBuilder::new()
+		.value(16, Value::Text(Typ::PrivateKeyV1.as_str().into()))
+		.build()
 }

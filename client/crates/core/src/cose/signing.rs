@@ -5,8 +5,8 @@ use coset::{
 
 use crate::{
 	cose::{
-		resources::{SignAlg, CoseError, PAYLOAD_HASH_ALG, Result, Typ},
-		utils::{check_alg, check_typ, header_value, protected},
+		resources::{CoseError, PAYLOAD_HASH_ALG, Result, SignAlg, Typ},
+		utils::{check_sign_alg, check_typ, header_value, protected},
 	},
 	deps::crypto::Crypto,
 	hash::Hash,
@@ -59,7 +59,7 @@ pub fn parse_sign(bytes: &[u8], typ: Typ) -> Result<CoseSign> {
 	check_typ(&sign.protected.header, typ)?;
 
 	for signature in &sign.signatures {
-		check_alg(&signature.protected.header)?;
+		check_sign_alg(&signature.protected.header)?;
 	}
 
 	Ok(sign)
@@ -103,7 +103,7 @@ pub fn parse_sign1(bytes: &[u8], typ: Typ) -> Result<CoseSign1> {
 		.map_err(|_| CoseError::Invalid("not a COSE_Sign1"))?;
 
 	check_typ(&sign1.protected.header, typ)?;
-	check_alg(&sign1.protected.header)?;
+	check_sign_alg(&sign1.protected.header)?;
 
 	Ok(sign1)
 }

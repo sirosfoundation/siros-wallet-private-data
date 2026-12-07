@@ -1,6 +1,10 @@
-use coset::{Algorithm, Header, HeaderBuilder, Label, cbor::value::Value, iana};
+use coset::{
+	Algorithm, Header, HeaderBuilder, Label, cbor::value::Value, iana,
+};
 
-use crate::cose::resources::{SignAlg, CoseError, Result, TYP, Typ};
+use crate::cose::resources::{
+	CoseError, EncryptAlg, Result, SignAlg, TYP, Typ,
+};
 
 pub(super) fn protected(
 	typ: Typ,
@@ -28,8 +32,15 @@ pub(super) fn check_typ(header: &Header, typ: Typ) -> Result<()> {
 	}
 }
 
-pub(super) fn check_alg(header: &Header) -> Result<SignAlg> {
+pub(super) fn check_sign_alg(header: &Header) -> Result<SignAlg> {
 	SignAlg::ALLOWED
+		.into_iter()
+		.find(|alg| header.alg == Some(Algorithm::Assigned(alg.to_iana())))
+		.ok_or(CoseError::UnsupportedAlgorithm)
+}
+
+pub(super) fn check_encrypt_alg(header: &Header) -> Result<EncryptAlg> {
+	EncryptAlg::ALLOWED
 		.into_iter()
 		.find(|alg| header.alg == Some(Algorithm::Assigned(alg.to_iana())))
 		.ok_or(CoseError::UnsupportedAlgorithm)

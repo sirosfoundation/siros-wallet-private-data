@@ -120,6 +120,8 @@ pub enum CoseError {
 	DataMismatch,
 	#[error("no recipient entry for this key")]
 	NoRecipient,
+	#[error("decrypt failed")]
+	DecryptFailed,
 	#[error(transparent)]
 	Crypto(#[from] CryptoError),
 }
