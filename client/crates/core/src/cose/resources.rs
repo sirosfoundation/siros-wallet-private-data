@@ -54,6 +54,33 @@ impl EncryptAlg {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAgreementAlg {
+	EcdhEsA256Kw,
+}
+
+impl KeyAgreementAlg {
+	pub const ALLOWED: [KeyAgreementAlg; 1] = [KeyAgreementAlg::EcdhEsA256Kw];
+
+	pub fn to_iana(&self) -> iana::Algorithm {
+		match self {
+			KeyAgreementAlg::EcdhEsA256Kw => iana::Algorithm::ECDH_ES_A256KW,
+		}
+	}
+
+	pub fn wrap_alg(&self) -> iana::Algorithm {
+		match self {
+			KeyAgreementAlg::EcdhEsA256Kw => iana::Algorithm::A256KW,
+		}
+	}
+
+	pub fn kek_len(&self) -> usize {
+		match self {
+			KeyAgreementAlg::EcdhEsA256Kw => 32,
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Typ {
 	StepV1,
 	PermitV1,
