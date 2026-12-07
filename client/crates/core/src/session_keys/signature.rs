@@ -1,5 +1,6 @@
 use crate::{
 	deps::{clock::Clock, crypto::Crypto},
+	hash::Hash,
 	session_keys::{
 		keys::Keys,
 		permit::{Permit, PermitData},
@@ -11,16 +12,24 @@ use crate::{
 pub(crate) const DATA_SIGN_LABEL: &[u8] = b"wallet-data-v1";
 
 pub(crate) fn data_signed_bytes(
-	step_hash: &[u8; 32],
-	permit_hash: &[u8; 32],
+	step_hash: &Hash,
+	permit_hash: &Hash,
 	data: &[u8],
-) -> Vec<u8> {
-	[DATA_SIGN_LABEL, data, step_hash, permit_hash].concat()
+) -> Result<Vec<u8>> {
+	Ok(
+		[
+			DATA_SIGN_LABEL,
+			data,
+			&step_hash.to_bytes()?[..],
+			&permit_hash.to_bytes()?[..],
+		]
+		.concat(),
+	)
 }
 
 pub struct DataSignature {
 	pub signature: Vec<u8>,
-	pub step_hash: [u8; 32],
+	pub step_hash: Hash,
 }
 
 /// Signs `data` with the session key, under the chain's last step. Refuses
@@ -64,7 +73,7 @@ pub async fn sign<C: Crypto, K: Clock>(
 	let result = crypto
 		.sign(
 			keys.signing_private_key(),
-			&data_signed_bytes(&step_hash, &permit.hash(), data),
+			&data_signed_bytes(&step_hash, &permit.hash(), data)?,
 		)
 		.await?;
 
@@ -83,7 +92,7 @@ pub async fn verify<C: Crypto>(
 	crypto: &C,
 	chain: &Chain,
 	permit: &Permit,
-	step_hash: &[u8; 32],
+	step_hash: &Hash,
 	data: &[u8],
 	signature: &[u8],
 ) -> Result<PermitData> {
@@ -92,7 +101,7 @@ pub async fn verify<C: Crypto>(
 	let result = crypto
 		.verify(
 			permit_data.signing_public_key(),
-			&data_signed_bytes(step_hash, &permit.hash(), data),
+			&data_signed_bytes(step_hash, &permit.hash(), data)?,
 			signature,
 		)
 		.await?;

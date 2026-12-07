@@ -1,9 +1,9 @@
-use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 use super::passkey::Passkey;
 use super::step::{PackedStep, ParsedStep, StepBody, build_step};
 use crate::deps::crypto::Crypto;
+use crate::hash::Hash;
 use crate::trusted_passkey_chain::ChainSigner;
 use crate::trusted_passkey_chain::passkey::step_signed_bytes;
 use crate::trusted_passkey_chain::resources::{Error, Result};
@@ -72,11 +72,12 @@ impl Chain {
 	}
 
 	/// The hash of the last step
-	pub fn head_hash(&self) -> Result<[u8; 32]> {
+	pub fn head_hash(&self) -> Result<Hash> {
 		let step = self
 			.steps
 			.last()
 			.ok_or_else(|| Error::Internal("no steps".into()))?;
+
 		Ok(step.hash)
 	}
 
@@ -86,14 +87,14 @@ impl Chain {
 	}
 
 	/// Lookup a step by hash
-	pub fn step_by_hash(&self, hash: &[u8; 32]) -> Option<&ParsedStep> {
-		self.steps.iter().find(|s| &s.hash == hash)
+	pub fn step_by_hash(&self, hash: &Hash) -> Option<&ParsedStep> {
+		self.steps.iter().find(|s| hash.matches(&s.packed.body))
 	}
 
 	/// Get a passkey from a step by hash
 	pub fn passkey_in_step(
 		&self,
-		hash: &[u8; 32],
+		hash: &Hash,
 		credential_id: &[u8],
 	) -> Option<&Passkey> {
 		let step = self.step_by_hash(hash)?;
@@ -187,7 +188,7 @@ pub async fn load_chain<C: Crypto>(
 	steps: Vec<PackedStep>,
 	current_id: &[u8],
 	current_public_key: &[u8],
-	remembered: Option<[u8; 32]>,
+	remembered: Option<Hash>,
 ) -> Result<Chain> {
 	// 1. where did current passkey join?
 	let join_step =
@@ -206,8 +207,10 @@ pub async fn load_chain<C: Crypto>(
 
 	// 4. rollback check, if needed
 	if let Some(remembered) = remembered {
-		let step_with_remembered =
-			chain.steps.iter().find(|step| step.hash == remembered);
+		let step_with_remembered = chain
+			.steps
+			.iter()
+			.find(|step| remembered.matches(&step.packed.body));
 
 		if step_with_remembered.is_none() {
 			return Err(Error::RollbackDetected);
@@ -226,7 +229,7 @@ pub async fn reload_chain<C: Crypto>(
 	crypto: &C,
 	steps: Vec<PackedStep>,
 	current_id: &[u8],
-	remembered: [u8; 32],
+	remembered: Hash,
 ) -> Result<Chain> {
 	// 1. find the remembered step
 	let remembered_step =
@@ -363,8 +366,12 @@ fn check_link(prev: &ParsedStep, next: &ParsedStep) -> Result<()> {
 		return Err(Error::InvalidStep("missing prev hash"));
 	}
 
-	// reject a mismatched prev hash
-	if next.body.prev != Some(prev.hash) {
+	// reject a mismatched prev hash, hashing with the algorithm `prev` names
+	if !next
+		.body
+		.prev
+		.is_some_and(|hash| hash.matches(&prev.packed.body))
+	{
 		return Err(Error::InvalidStep("invalid prev hash"));
 	}
 	Ok(())
@@ -597,14 +604,7 @@ fn check_passkey_still_trusted(chain: &Chain, current_id: &[u8]) -> Result<()> {
 /// Finds the step with the remembered hash
 fn find_remembered_step(
 	steps: &[PackedStep],
-	remembered: &[u8; 32],
+	remembered: &Hash,
 ) -> Option<usize> {
-	for (index, step) in steps.iter().enumerate() {
-		let hash = Sha256::digest(&step.body);
-		if hash.to_vec() == remembered {
-			return Some(index);
-		}
-	}
-
-	None
+	steps.iter().position(|step| remembered.matches(&step.body))
 }

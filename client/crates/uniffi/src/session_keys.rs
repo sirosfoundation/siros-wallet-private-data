@@ -1,9 +1,12 @@
-use siros_wallet_private_data::session_keys::{
-	Error,
-	keys::{self, Keys},
-	permit::{Permit, PermitData},
-	recipients,
-	signature::{sign, verify},
+use siros_wallet_private_data::{
+	hash::Hash,
+	session_keys::{
+		Error,
+		keys::{self, Keys},
+		permit::{Permit, PermitData},
+		recipients,
+		signature::{sign, verify},
+	},
 };
 use siros_wallet_private_data_crypto::RustCrypto;
 
@@ -49,7 +52,7 @@ impl SessionKeys {
 
 			Ok(DataSignature {
 				signature: signature.signature,
-				step_hash: signature.step_hash.to_vec(),
+				step_hash: signature.step_hash.to_bytes().map_err(Error::from)?,
 			})
 		})
 	}
@@ -143,8 +146,8 @@ impl SessionPermit {
 	) -> Result<SessionPermitData, UniffiError> {
 		let crypto = RustCrypto;
 		let chain = chain.chain()?;
-		let step_hash = <[u8; 32]>::try_from(step_hash.as_slice())
-			.map_err(|_| Error::InvalidInput("step hash must be 32 bytes"))?;
+		let step_hash = Hash::from_bytes(&step_hash)
+			.map_err(|_| Error::InvalidInput("invalid step hash"))?;
 
 		pollster::block_on(async {
 			let data = self.inner.verify_self(&crypto, &chain, &step_hash).await?;
@@ -164,8 +167,8 @@ impl SessionPermit {
 	) -> Result<SessionPermitData, UniffiError> {
 		let crypto = RustCrypto;
 		let chain = chain.chain()?;
-		let step_hash = <[u8; 32]>::try_from(step_hash.as_slice())
-			.map_err(|_| Error::InvalidInput("step hash must be 32 bytes"))?;
+		let step_hash = Hash::from_bytes(&step_hash)
+			.map_err(|_| Error::InvalidInput("invalid step hash"))?;
 
 		pollster::block_on(async {
 			let result =
@@ -178,8 +181,8 @@ impl SessionPermit {
 
 	/// The permit's ID. Leaves out the signature, which can change without the
 	/// key.
-	pub fn hash(&self) -> Vec<u8> {
-		self.inner.hash().to_vec()
+	pub fn hash(&self) -> Result<Vec<u8>, UniffiError> {
+		Ok(self.inner.hash().to_bytes().map_err(Error::from)?)
 	}
 
 	/// Doesn't check the signature: use `verify_self` too.
@@ -279,11 +282,13 @@ pub fn wrap_key_for_account_recipients(
 		let wrapped_permits = res
 			.wrapped_permits
 			.into_iter()
-			.map(|permit| WrappedPermit {
-				permit_hash: permit.permit_hash.to_vec(),
-				wrapped_key: permit.wrapped_key,
+			.map(|permit| {
+				Ok(WrappedPermit {
+					permit_hash: permit.permit_hash.to_bytes().map_err(Error::from)?,
+					wrapped_key: permit.wrapped_key,
+				})
 			})
-			.collect::<Vec<_>>();
+			.collect::<Result<Vec<_>, UniffiError>>()?;
 
 		Ok(WrappedKeys {
 			ephemeral_public_key: res.ephemeral_public_key,
@@ -444,14 +449,14 @@ mod tests {
 	}
 
 	#[test]
-	fn verify_rejects_a_step_hash_of_the_wrong_length() {
+	fn verify_rejects_an_invalid_step_hash() {
 		let chain = alice_chain();
 		let keys = SessionKeys::generate().unwrap();
 		let permit = SessionPermit::create(&chain, &keys, DAY).unwrap();
 
-		for length in [0, 31, 33] {
-			let result = permit.verify_self(&chain, vec![0; length]);
-			assert_eq!(error_code(result), "invalid_input", "{length} bytes");
+		for (name, step_hash) in invalid_hashes() {
+			let result = permit.verify_self(&chain, step_hash);
+			assert_eq!(error_code(result), "invalid_input", "{name}");
 		}
 	}
 
@@ -461,7 +466,7 @@ mod tests {
 		let keys = SessionKeys::generate().unwrap();
 		let permit = SessionPermit::create(&chain, &keys, DAY).unwrap();
 
-		let result = permit.verify_self(&chain, vec![0; 32]);
+		let result = permit.verify_self(&chain, elsewhere());
 
 		assert_eq!(error_code(result), "invalid_permit");
 	}
@@ -498,7 +503,7 @@ mod tests {
 		let loaded = SessionPermit::from_bytes(permit.to_bytes().unwrap()).unwrap();
 
 		assert_eq!(loaded.to_bytes().unwrap(), permit.to_bytes().unwrap());
-		assert_eq!(loaded.hash(), permit.hash());
+		assert_eq!(loaded.hash().unwrap(), permit.hash().unwrap());
 		assert!(
 			loaded
 				.verify_self(&chain, chain.head_hash().unwrap())
@@ -507,7 +512,7 @@ mod tests {
 	}
 
 	#[test]
-	fn the_hash_is_32_bytes_and_differs_per_permit() {
+	fn the_hash_is_a_sha512_pair_and_differs_per_permit() {
 		let chain = alice_chain();
 		let first =
 			SessionPermit::create(&chain, &SessionKeys::generate().unwrap(), DAY)
@@ -516,8 +521,9 @@ mod tests {
 			SessionPermit::create(&chain, &SessionKeys::generate().unwrap(), DAY)
 				.unwrap();
 
-		assert_eq!(first.hash().len(), 32);
-		assert_ne!(first.hash(), second.hash());
+		let hash = Hash::from_bytes(&first.hash().unwrap()).unwrap();
+		assert!(matches!(hash, Hash::Sha512(_)));
+		assert_ne!(first.hash().unwrap(), second.hash().unwrap());
 	}
 
 	#[test]
@@ -641,19 +647,19 @@ mod tests {
 	}
 
 	#[test]
-	fn verify_data_rejects_a_step_hash_of_the_wrong_length() {
+	fn verify_data_rejects_an_invalid_step_hash() {
 		let chain = alice_chain();
 		let (keys, permit) = session(&chain);
 		let signed = keys.sign_data(&chain, &permit, b"wallet".to_vec()).unwrap();
 
-		for length in [0, 31, 33] {
+		for (name, step_hash) in invalid_hashes() {
 			let result = permit.verify_data(
 				&chain,
-				vec![0; length],
+				step_hash,
 				b"wallet".to_vec(),
 				signed.signature.clone(),
 			);
-			assert_eq!(error_code(result), "invalid_input", "{length} bytes");
+			assert_eq!(error_code(result), "invalid_input", "{name}");
 		}
 	}
 
@@ -665,7 +671,7 @@ mod tests {
 
 		let result = permit.verify_data(
 			&chain,
-			vec![0; 32],
+			elsewhere(),
 			b"wallet".to_vec(),
 			signed.signature,
 		);
@@ -859,7 +865,7 @@ mod tests {
 		assert_eq!(
 			error_code(other_keys.unwrap_key(
 				wrapped.ephemeral_public_key.clone(),
-				permit_entry(&wrapped, &permit.hash())
+				permit_entry(&wrapped, &permit.hash().unwrap())
 			)),
 			"invalid_input"
 		);
@@ -877,7 +883,7 @@ mod tests {
 		)
 		.unwrap();
 
-		assert_eq!(permit_hashes(&wrapped), vec![permit.hash()]);
+		assert_eq!(permit_hashes(&wrapped), vec![permit.hash().unwrap()]);
 	}
 
 	#[test]
@@ -1233,8 +1239,28 @@ mod tests {
 		keys
 			.unwrap_key(
 				wrapped.ephemeral_public_key.clone(),
-				permit_entry(wrapped, &permit.hash()),
+				permit_entry(wrapped, &permit.hash().unwrap()),
 			)
 			.unwrap()
+	}
+
+	/// A well-formed step hash that names no step in any test chain.
+	fn elsewhere() -> Vec<u8> {
+		Hash::sha512(b"elsewhere").to_bytes().unwrap()
+	}
+
+	/// Step hashes the wrappers must refuse before looking at the chain.
+	fn invalid_hashes() -> Vec<(&'static str, Vec<u8>)> {
+		vec![
+			("empty", vec![]),
+			("bare digest", vec![0; 64]),
+			("unsupported alg", cbor_hash(&[0x2f], &[0; 32])),
+			("wrong length", cbor_hash(&[0x38, 0x2b], &[0; 48])),
+		]
+	}
+
+	/// CBOR `[alg, bstr]`, with `alg` already encoded.
+	fn cbor_hash(alg: &[u8], digest: &[u8]) -> Vec<u8> {
+		[&[0x82][..], alg, &[0x58, digest.len() as u8][..], digest].concat()
 	}
 }

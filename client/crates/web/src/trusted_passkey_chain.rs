@@ -1,4 +1,5 @@
 use js_sys::Uint8Array;
+use siros_wallet_private_data::hash::Hash;
 use siros_wallet_private_data::trusted_passkey_chain::{
 	Chain, ChainSigner, Error, PackedStep, Passkey, Unlocked, create_chain,
 	create_next_step_adding_passkey, create_next_step_removing_passkey,
@@ -78,14 +79,10 @@ impl TrustedPasskeyChain {
 			.collect::<Result<Vec<_>, _>>()
 			.map_err(js_error)?;
 
-		let remembered: Option<[u8; 32]> = match remembered {
-			None => None,
-			Some(bytes) => {
-				Some(<[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
-					js_error(Error::InvalidInput("remembered hash must be 32 bytes"))
-				})?)
-			}
-		};
+		let remembered = remembered
+			.map(|bytes| Hash::from_bytes(&bytes))
+			.transpose()
+			.map_err(|_| js_error(Error::InvalidInput("invalid remembered hash")))?;
 
 		let (current_passkey, unlocked) =
 			unlock_passkey(&crypto, &packed_steps, &credential_id, &prf_output)
@@ -125,9 +122,8 @@ impl TrustedPasskeyChain {
 			.map(|b| PackedStep::from_bytes(b))
 			.collect::<Result<Vec<_>, _>>()
 			.map_err(js_error)?;
-		let remembered: [u8; 32] = remembered.try_into().map_err(|_| {
-			js_error(Error::InvalidInput("remembered hash must be 32 bytes"))
-		})?;
+		let remembered = Hash::from_bytes(&remembered)
+			.map_err(|_| js_error(Error::InvalidInput("invalid remembered hash")))?;
 
 		let chain = reload_chain(&crypto, packed_steps, &credential_id, remembered)
 			.await
@@ -205,10 +201,14 @@ impl TrustedPasskeyChain {
 	/// Returns the hash of the last step
 	#[wasm_bindgen(js_name = headHash)]
 	pub fn head_hash(&self) -> Result<Uint8Array, JsValue> {
-		let head_hash =
-			Uint8Array::from(self.inner.head_hash().map_err(js_error)?.as_slice());
+		let head_hash = self
+			.inner
+			.head_hash()
+			.map_err(js_error)?
+			.to_bytes()
+			.map_err(|e| js_error(Error::from(e)))?;
 
-		Ok(head_hash)
+		Ok(Uint8Array::from(head_hash.as_slice()))
 	}
 
 	/// Returns all steps in the chain

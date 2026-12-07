@@ -1,5 +1,6 @@
 use std::sync::{Mutex, MutexGuard};
 
+use siros_wallet_private_data::hash::Hash;
 use siros_wallet_private_data::trusted_passkey_chain::{
 	self, Chain, ChainSigner, Error, PackedStep, Passkey, Unlocked, create_chain,
 	create_next_step_adding_passkey, create_next_step_removing_passkey,
@@ -61,14 +62,10 @@ impl TrustedPasskeyChain {
 				.map(|b| PackedStep::from_bytes(b))
 				.collect::<Result<Vec<_>, _>>()?;
 
-			let remembered: Option<[u8; 32]> = match remembered {
-				None => None,
-				Some(bytes) => {
-					Some(<[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
-						Error::InvalidInput("remembered hash must be 32 bytes")
-					})?)
-				}
-			};
+			let remembered = remembered
+				.map(|bytes| Hash::from_bytes(&bytes))
+				.transpose()
+				.map_err(|_| Error::InvalidInput("invalid remembered hash"))?;
 
 			let (current_passkey, unlocked) =
 				unlock_passkey(&crypto, &packed_steps, &credential_id, &prf_output)
@@ -106,9 +103,8 @@ impl TrustedPasskeyChain {
 			.iter()
 			.map(|b| PackedStep::from_bytes(b))
 			.collect::<Result<Vec<_>, _>>()?;
-		let remembered: [u8; 32] = remembered
-			.try_into()
-			.map_err(|_| Error::InvalidInput("remembered hash must be 32 bytes"))?;
+		let remembered = Hash::from_bytes(&remembered)
+			.map_err(|_| Error::InvalidInput("invalid remembered hash"))?;
 		pollster::block_on(async {
 			let chain =
 				reload_chain(&crypto, packed_steps, &credential_id, remembered).await?;
@@ -158,7 +154,7 @@ impl TrustedPasskeyChain {
 
 	/// Returns the hash of the last step
 	pub fn head_hash(&self) -> Result<Vec<u8>, UniffiError> {
-		Ok(self.chain()?.head_hash()?.to_vec())
+		Ok(self.chain()?.head_hash()?.to_bytes().map_err(Error::from)?)
 	}
 
 	/// Returns all steps in the chain
@@ -503,20 +499,36 @@ mod tests {
 	}
 
 	#[test]
-	fn load_explains_a_remembered_hash_of_the_wrong_length() {
+	fn load_explains_an_invalid_remembered_hash() {
 		let chain = alice_chain();
 		let error = TrustedPasskeyChain::load(
 			chain.steps().unwrap(),
 			ALICE.to_vec(),
 			ALICE_PRF_OUTPUT.to_vec(),
-			Some(vec![0; 31]),
+			Some(vec![0; 32]),
 		)
 		.err()
 		.expect("load should fail");
 
 		let UniffiError::Failed { code, message } = error;
 		assert_eq!(code, "invalid_input");
-		assert!(message.contains("remembered hash must be 32 bytes"));
+		assert!(message.contains("invalid remembered hash"));
+	}
+
+	#[test]
+	fn reload_refuses_an_invalid_remembered_hash() {
+		let chain = alice_chain();
+
+		let result = TrustedPasskeyChain::reload(
+			chain.steps().unwrap(),
+			ALICE.to_vec(),
+			vec![0; 32],
+		);
+
+		assert!(matches!(
+			result,
+			Err(UniffiError::Failed { code, .. }) if code == "invalid_input"
+		));
 	}
 
 	#[test]

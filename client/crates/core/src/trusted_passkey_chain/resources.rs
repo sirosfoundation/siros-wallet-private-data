@@ -1,4 +1,4 @@
-use crate::{deps::crypto::CryptoError, resources::CoreError};
+use crate::{deps::crypto::CryptoError, hash::HashError, resources::CoreError};
 
 /// Errors for trusted passkey chain
 #[derive(Debug, Clone, thiserror::Error)]
@@ -54,6 +54,12 @@ impl CoreError for Error {
 impl From<CryptoError> for Error {
 	fn from(error: CryptoError) -> Self {
 		Error::Internal(error.to_string())
+	}
+}
+
+impl From<HashError> for Error {
+	fn from(e: HashError) -> Self {
+		Error::Internal(e.to_string())
 	}
 }
 

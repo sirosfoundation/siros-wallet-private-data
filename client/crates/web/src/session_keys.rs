@@ -1,4 +1,5 @@
 use js_sys::Uint8Array;
+use siros_wallet_private_data::hash::Hash;
 use siros_wallet_private_data::session_keys::{
 	Error,
 	keys::Keys,
@@ -56,7 +57,10 @@ impl SessionKeys {
 
 		Ok(DataSignature {
 			signature: signature.signature,
-			step_hash: signature.step_hash.to_vec(),
+			step_hash: signature
+				.step_hash
+				.to_bytes()
+				.map_err(|e| js_error(Error::from(e)))?,
 		})
 	}
 
@@ -145,10 +149,8 @@ impl SessionPermit {
 		#[wasm_bindgen(js_name = stepHash)] step_hash: Vec<u8>,
 	) -> Result<SessionPermitData, JsValue> {
 		let crypto = web_crypto()?;
-		let step_hash =
-			<[u8; 32]>::try_from(step_hash.as_slice()).map_err(|_| {
-				js_error(Error::InvalidInput("step hash must be 32 bytes"))
-			})?;
+		let step_hash = Hash::from_bytes(&step_hash)
+			.map_err(|_| js_error(Error::InvalidInput("invalid step hash")))?;
 
 		let data = self
 			.inner
@@ -170,10 +172,8 @@ impl SessionPermit {
 		signature: &[u8],
 	) -> Result<SessionPermitData, JsValue> {
 		let crypto = web_crypto()?;
-		let step_hash =
-			<[u8; 32]>::try_from(step_hash.as_slice()).map_err(|_| {
-				js_error(Error::InvalidInput("step hash must be 32 bytes"))
-			})?;
+		let step_hash = Hash::from_bytes(&step_hash)
+			.map_err(|_| js_error(Error::InvalidInput("invalid step hash")))?;
 
 		let result = verify(
 			&crypto,
@@ -191,8 +191,12 @@ impl SessionPermit {
 
 	/// The permit's ID. Leaves out the signature, which can change without the
 	/// key.
-	pub fn hash(&self) -> Vec<u8> {
-		self.inner.hash().to_vec()
+	pub fn hash(&self) -> Result<Vec<u8>, JsValue> {
+		self
+			.inner
+			.hash()
+			.to_bytes()
+			.map_err(|e| js_error(Error::from(e)))
 	}
 
 	/// Doesn't check the signature: use `verifySelf` too.
@@ -294,11 +298,16 @@ pub async fn wrap_key_for_account_recipients(
 	let wrapped_permits = res
 		.wrapped_permits
 		.into_iter()
-		.map(|permit| WrappedPermit {
-			permit_hash: permit.permit_hash.to_vec(),
-			wrapped_key: permit.wrapped_key,
+		.map(|permit| {
+			Ok(WrappedPermit {
+				permit_hash: permit
+					.permit_hash
+					.to_bytes()
+					.map_err(|e| js_error(Error::from(e)))?,
+				wrapped_key: permit.wrapped_key,
+			})
 		})
-		.collect::<Vec<_>>();
+		.collect::<Result<Vec<_>, JsValue>>()?;
 
 	Ok(WrappedKeys {
 		ephemeral_public_key: res.ephemeral_public_key,

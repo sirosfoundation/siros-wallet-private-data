@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::{
 	deps::{clock::Clock, crypto::Crypto},
+	hash::Hash,
 	session_keys::{
 		keys::Keys,
 		resources::{Error, Result},
@@ -77,7 +77,7 @@ impl Permit {
 		&self,
 		crypto: &C,
 		chain: &Chain,
-		step_hash: &[u8; 32],
+		step_hash: &Hash,
 	) -> Result<PermitData> {
 		let data = self.data()?;
 
@@ -106,11 +106,11 @@ impl Permit {
 		Ok(data)
 	}
 
-	/// The permit's ID: SHA-256 of its data. Object headers tag each session's
+	/// The permit's ID: hash of its data. Object headers tag each session's
 	/// wrapped CEK with it. The signature is left out, since an ECDSA signature
 	/// can be changed without the key and would change the ID.
-	pub fn hash(&self) -> [u8; 32] {
-		Sha256::digest(&self.data).into()
+	pub fn hash(&self) -> Hash {
+		Hash::new(&self.data)
 	}
 
 	pub fn data(&self) -> Result<PermitData> {

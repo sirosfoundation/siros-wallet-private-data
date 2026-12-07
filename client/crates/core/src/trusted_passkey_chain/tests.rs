@@ -1,6 +1,5 @@
 use ciborium::value::Value;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use super::chain::*;
 use super::passkey::*;
@@ -10,6 +9,7 @@ use super::unlocked::Unlocked;
 use crate::deps::crypto::{Crypto, KeyPair};
 use crate::deps::test_crypto::TestCrypto;
 use crate::encryption::wrap_key;
+use crate::hash::Hash;
 use crate::resources::CoreError;
 
 /// =======================================================================
@@ -206,7 +206,7 @@ mod parsed_step_parse {
 	#[test]
 	fn unpacks_the_body() {
 		let parsed = ParsedStep::parse(packed_sample()).unwrap();
-		assert_eq!(parsed.body.prev, Some([7; 32]));
+		assert_eq!(parsed.body.prev, Some(sample_prev()));
 		assert_eq!(credential_ids(&parsed), vec![vec![1; 16], vec![2; 16]]);
 		assert_eq!(parsed.body.passkeys[1].ecdh_public_key, vec![2; 65]);
 	}
@@ -214,7 +214,7 @@ mod parsed_step_parse {
 	#[test]
 	fn hashes_the_packed_body() {
 		let packed = packed_sample();
-		let expected: [u8; 32] = Sha256::digest(&packed.body).into();
+		let expected = Hash::sha512(&packed.body);
 
 		let parsed = ParsedStep::parse(packed).unwrap();
 
@@ -334,12 +334,75 @@ mod chain_append {
 	}
 
 	#[test]
+	fn accepts_a_step_linking_with_sha384() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let b = member(&crypto, 2).await;
+			let s1 = raw_step(&crypto, None, &[&a], &[&a]).await;
+			let mut chain = chain_from(vec![s1.clone()]);
+			let s2 =
+				raw_step(&crypto, Some(Hash::sha384(&s1.body)), &[&a, &b], &[&a, &b])
+					.await;
+
+			chain.append(&crypto, s2).await.unwrap();
+
+			assert_eq!(trusted_ids(&chain), vec![a.id(), b.id()]);
+		});
+	}
+
+	#[test]
+	fn rejects_a_sha384_prev_of_another_step() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (mut chain, a) = chain_started_by(&crypto, 1).await;
+			let b = member(&crypto, 2).await;
+			let step = raw_step(
+				&crypto,
+				Some(Hash::sha384(b"elsewhere")),
+				&[&a, &b],
+				&[&a, &b],
+			)
+			.await;
+
+			assert_eq!(code(chain.append(&crypto, step).await), "invalid_step");
+		});
+	}
+
+	#[test]
+	fn rejects_a_prev_with_an_unsupported_hash_algorithm() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (mut chain, a) = chain_started_by(&crypto, 1).await;
+			let b = member(&crypto, 2).await;
+			let sha256 = Value::Array(vec![
+				Value::Integer((-16).into()),
+				Value::Bytes(vec![0; 32]),
+			]);
+			let body = pack(&RawPrevStepBody {
+				version: 1,
+				prev: sha256,
+				passkeys: vec![a.entry(), b.entry()],
+			});
+			let step = signed_body(&crypto, body, &[&a, &b]).await;
+
+			assert_eq!(code(chain.append(&crypto, step).await), "invalid_step");
+		});
+	}
+
+	#[test]
 	fn rejects_a_step_that_doesnt_link_to_the_last_step() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let (mut chain, a) = chain_started_by(&crypto, 1).await;
 			let b = member(&crypto, 2).await;
-			let step = raw_step(&crypto, Some([0; 32]), &[&a, &b], &[&a, &b]).await;
+			let step = raw_step(
+				&crypto,
+				Some(Hash::sha512(b"elsewhere")),
+				&[&a, &b],
+				&[&a, &b],
+			)
+			.await;
 
 			assert_eq!(code(chain.append(&crypto, step).await), "invalid_step");
 		});
@@ -672,6 +735,22 @@ mod load_chain {
 	}
 
 	#[test]
+	fn accepts_a_remembered_sha384_hash() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, a, _, c) = proposal_example(&crypto).await;
+			let remembered = Some(Hash::sha384(&steps[2].body));
+
+			let chain =
+				load_chain(&crypto, steps, &c.id(), &c.keys.public, remembered)
+					.await
+					.unwrap();
+
+			assert_eq!(trusted_ids(&chain), vec![a.id(), c.id()]);
+		});
+	}
+
+	#[test]
 	fn rejects_a_passkey_that_was_removed() {
 		pollster::block_on(async {
 			let crypto = crypto();
@@ -725,6 +804,20 @@ mod reload_chain {
 	}
 
 	#[test]
+	fn accepts_a_remembered_sha384_hash() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, a, _, c) = proposal_example(&crypto).await;
+			let step_2 = Hash::sha384(&steps[1].body);
+
+			let chain = reload_chain(&crypto, steps, &c.id(), step_2).await.unwrap();
+
+			assert_eq!(chain.steps.len(), 4);
+			assert_eq!(trusted_ids(&chain), vec![a.id(), c.id()]);
+		});
+	}
+
+	#[test]
 	fn fails_if_the_remembered_step_is_missing() {
 		pollster::block_on(async {
 			let crypto = crypto();
@@ -768,6 +861,116 @@ mod reload_chain {
 			let result = reload_chain(&crypto, steps, &b.id(), step_3).await;
 
 			assert_eq!(code(result), "passkey_not_trusted");
+		});
+	}
+}
+
+mod mixed_hash_algorithms {
+	use super::*;
+
+	#[test]
+	fn loads_a_chain_whose_links_switch_algorithms() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, members) = mixed_chain(&crypto, &alternating()).await;
+			let a = &members[0];
+
+			let chain = load_chain(&crypto, steps, &a.id(), &a.keys.public, None)
+				.await
+				.unwrap();
+
+			assert_eq!(chain.steps.len(), 5);
+			assert_eq!(chain.rejected_steps(), 0);
+			assert_eq!(trusted_ids(&chain), member_ids(&members));
+		});
+	}
+
+	#[test]
+	fn writes_on_top_of_a_sha384_link_and_still_verifies() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, members) = mixed_chain(&crypto, &alternating()).await;
+			let a = &members[0];
+			let mut chain = load_chain(&crypto, steps, &a.id(), &a.keys.public, None)
+				.await
+				.unwrap();
+			let new = member(&crypto, 9).await;
+
+			let step = create_next_step_adding_passkey(
+				&crypto,
+				&chain,
+				new.entry(),
+				a.chain_signer(),
+				new.chain_signer(),
+			)
+			.await
+			.unwrap();
+			chain.append(&crypto, step).await.unwrap();
+
+			let loaded = load_chain(
+				&crypto,
+				chain.packed_steps(),
+				&a.id(),
+				&a.keys.public,
+				None,
+			)
+			.await
+			.unwrap();
+
+			assert_eq!(loaded.steps.len(), 6);
+			assert_eq!(loaded.rejected_steps(), 0);
+			assert_eq!(
+				loaded.steps[5].body.prev,
+				Some(Hash::new(&loaded.steps[4].packed.body))
+			);
+		});
+	}
+
+	#[test]
+	fn reloads_from_any_step_remembered_with_either_algorithm() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (steps, members) = mixed_chain(&crypto, &alternating()).await;
+			let a = &members[0];
+
+			for step in &steps {
+				for remembered in [Hash::sha384(&step.body), Hash::sha512(&step.body)] {
+					let chain = reload_chain(&crypto, steps.clone(), &a.id(), remembered)
+						.await
+						.unwrap();
+
+					assert_eq!(chain.steps.len(), 5);
+					assert_eq!(chain.rejected_steps(), 0);
+				}
+			}
+		});
+	}
+
+	#[test]
+	fn rejects_a_link_hashing_the_wrong_step_in_a_mixed_chain() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (mut steps, members) =
+				mixed_chain(&crypto, &[Hash::sha512, Hash::sha384]).await;
+			let a = &members[0];
+			let stranger = member(&crypto, 9).await;
+			// links to step 2 with SHA-384, skipping the head (step 3)
+			let skipping = raw_step(
+				&crypto,
+				Some(Hash::sha384(&steps[1].body)),
+				&[&members[0], &members[1], &members[2], &stranger],
+				&[&members[0], &stranger],
+			)
+			.await;
+			steps.push(skipping);
+
+			let chain = load_chain(&crypto, steps, &a.id(), &a.keys.public, None)
+				.await
+				.unwrap();
+
+			assert_eq!(chain.steps.len(), 3);
+			assert_eq!(chain.rejected_steps(), 1);
+			assert_eq!(code(chain.check_writable()), "steps_rejected");
 		});
 	}
 }
@@ -1858,7 +2061,7 @@ fn pack<T: Serialize>(value: &T) -> Vec<u8> {
 fn step_body() -> StepBody {
 	StepBody {
 		version: 1,
-		prev: Some([7; 32]),
+		prev: Some(sample_prev()),
 		passkeys: vec![passkey(1), passkey(2)],
 	}
 }
@@ -2041,7 +2244,7 @@ async fn chain_started_by(crypto: &TestCrypto, id: u8) -> (Chain, Member) {
 /// Any step, valid or not, the way a malicious backend could make one.
 async fn raw_step(
 	crypto: &TestCrypto,
-	prev: Option<[u8; 32]>,
+	prev: Option<Hash>,
 	listed: &[&Member],
 	signed_by: &[&Member],
 ) -> PackedStep {
@@ -2069,6 +2272,37 @@ async fn proposal_example(
 	(vec![s1, s2, s3, s4], a, b, c)
 }
 
+/// A starts the chain, then each link adds one passkey, signed by A and the
+/// new passkey, with `prev` hashed by that link's algorithm.
+async fn mixed_chain(
+	crypto: &TestCrypto,
+	links: &[fn(&[u8]) -> Hash],
+) -> (Vec<PackedStep>, Vec<Member>) {
+	let mut members = vec![member(crypto, 1).await];
+	let mut steps =
+		vec![raw_step(crypto, None, &[&members[0]], &[&members[0]]).await];
+
+	for (i, link) in links.iter().enumerate() {
+		members.push(member(crypto, i as u8 + 2).await);
+		let listed: Vec<&Member> = members.iter().collect();
+		let new = members.last().unwrap();
+		let prev = link(&steps.last().unwrap().body);
+		steps
+			.push(raw_step(crypto, Some(prev), &listed, &[&members[0], new]).await);
+	}
+
+	(steps, members)
+}
+
+/// Links switching back and forth: SHA-512, SHA-384, SHA-512, SHA-384.
+fn alternating() -> Vec<fn(&[u8]) -> Hash> {
+	vec![Hash::sha512, Hash::sha384, Hash::sha512, Hash::sha384]
+}
+
+fn member_ids(members: &[Member]) -> Vec<Vec<u8>> {
+	members.iter().map(|m| m.id()).collect()
+}
+
 /// Trusted setup: parses steps into a chain without checking them.
 fn chain_from(steps: Vec<PackedStep>) -> Chain {
 	Chain {
@@ -2080,12 +2314,17 @@ fn chain_from(steps: Vec<PackedStep>) -> Chain {
 	}
 }
 
-fn hash(step: &PackedStep) -> [u8; 32] {
-	Sha256::digest(&step.body).into()
+fn hash(step: &PackedStep) -> Hash {
+	Hash::sha512(&step.body)
 }
 
-fn last_hash(chain: &Chain) -> Option<[u8; 32]> {
+fn last_hash(chain: &Chain) -> Option<Hash> {
 	chain.steps.last().map(|s| s.hash)
+}
+
+/// A `prev` that doesn't point at any real step.
+fn sample_prev() -> Hash {
+	Hash::sha512(b"sample prev")
 }
 
 fn trusted_ids(chain: &Chain) -> Vec<Vec<u8>> {
@@ -2205,7 +2444,15 @@ fn version_in(step: &PackedStep) -> Option<Value> {
 struct RawStepBody {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	version: Option<Value>,
-	prev: Option<[u8; 32]>,
+	prev: Option<Hash>,
+	passkeys: Vec<Passkey>,
+}
+
+/// Like `StepBody`, but `prev` can be any CBOR value.
+#[derive(Serialize)]
+struct RawPrevStepBody {
+	version: u8,
+	prev: Value,
 	passkeys: Vec<Passkey>,
 }
 
@@ -2229,7 +2476,7 @@ async fn versioned_step(
 /// `raw_step` with another version number.
 async fn versioned_raw_step(
 	crypto: &TestCrypto,
-	prev: Option<[u8; 32]>,
+	prev: Option<Hash>,
 	listed: &[&Member],
 	signed_by: &[&Member],
 	n: u64,

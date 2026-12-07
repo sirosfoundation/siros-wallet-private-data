@@ -1,11 +1,12 @@
 use crate::{
 	deps::{clock::Clock, crypto::Crypto},
 	encryption::wrap_key,
+	hash::Hash,
 	session_keys::{
 		permit::{Permit, PermitData},
 		resources::{Error, Result},
 	},
-	trusted_passkey_chain::{Chain, Passkey},
+	trusted_passkey_chain::Chain,
 };
 
 /// Writers only wrap for the last step's passkeys and permits that still
@@ -70,7 +71,7 @@ async fn filter_verified_permits<C: Crypto, K: Clock>(
 	clock: &K,
 	chain: &Chain,
 	permits: &[Permit],
-) -> Result<Vec<([u8; 32], PermitData)>> {
+) -> Result<Vec<(Hash, PermitData)>> {
 	let mut verified = Vec::new();
 	for permit in permits {
 		if verified.iter().any(|(h, _)| h == &permit.hash()) {
@@ -116,6 +117,6 @@ pub struct WrappedPasskey {
 }
 
 pub struct WrappedPermit {
-	pub permit_hash: [u8; 32],
+	pub permit_hash: Hash,
 	pub wrapped_key: Vec<u8>,
 }

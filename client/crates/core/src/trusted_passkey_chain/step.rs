@@ -1,11 +1,11 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::passkey::Passkey;
 use crate::{
 	deps::crypto::Crypto,
+	hash::Hash,
 	trusted_passkey_chain::{
 		ChainSigner,
 		resources::{Error, Result},
@@ -43,7 +43,7 @@ pub(super) async fn build_step<C: Crypto>(
 pub struct ParsedStep {
 	pub(super) packed: PackedStep,
 	pub(super) body: StepBody,
-	pub(super) hash: [u8; 32],
+	pub(super) hash: Hash,
 }
 
 impl ParsedStep {
@@ -51,13 +51,9 @@ impl ParsedStep {
 	pub fn parse(packed: PackedStep) -> Result<ParsedStep> {
 		let body = ciborium::from_reader(packed.body.as_slice())
 			.map_err(|_| Error::InvalidStep("can't read step body"))?;
-		let hash = Sha256::digest(&packed.body);
+		let hash = Hash::new(&packed.body);
 
-		Ok(ParsedStep {
-			packed,
-			body,
-			hash: hash.into(),
-		})
+		Ok(ParsedStep { packed, body, hash })
 	}
 
 	/// Get the signer ids of this step
@@ -117,6 +113,6 @@ pub struct Signature {
 pub struct StepBody {
 	#[serde(default)]
 	pub(super) version: u8,
-	pub(super) prev: Option<[u8; 32]>,
+	pub(super) prev: Option<Hash>,
 	pub(super) passkeys: Vec<Passkey>,
 }

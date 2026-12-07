@@ -4,7 +4,7 @@ use sha2::{Digest, Sha384, Sha512};
 
 /// A hash together with its algorithm, encoded as the CBOR pair `[alg, hash]`
 /// with COSE algorithm ids (RFC 9054).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Hash {
 	Sha384([u8; 48]),
 	Sha512([u8; 64]),
@@ -14,15 +14,23 @@ impl Hash {
 	pub const SHA384: i64 = -43;
 	pub const SHA512: i64 = -44;
 
+	/// Hashes `data` with the algorithm writers use. Readers accept any
+	/// supported one, so this can change without breaking stored hashes.
+	pub fn new(data: &[u8]) -> Self {
+		Self::sha512(data)
+	}
+
 	pub fn sha384(data: &[u8]) -> Self {
 		let mut bytes = [0; 48];
 		bytes.copy_from_slice(&Sha384::digest(data));
+
 		Hash::Sha384(bytes)
 	}
 
 	pub fn sha512(data: &[u8]) -> Self {
 		let mut bytes = [0; 64];
 		bytes.copy_from_slice(&Sha512::digest(data));
+
 		Hash::Sha512(bytes)
 	}
 
@@ -195,6 +203,11 @@ mod tests {
 
 		assert_eq!(hash.digest(), &Sha512::digest(b"abc")[..]);
 		assert_eq!(hash.cose_alg(), -44);
+	}
+
+	#[test]
+	fn new_writes_sha512() {
+		assert_eq!(Hash::new(b"abc"), Hash::sha512(b"abc"));
 	}
 
 	#[test]

@@ -1,6 +1,5 @@
 use ciborium::value::Value;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::Error;
 use super::keys::Keys;
@@ -10,6 +9,7 @@ use crate::deps::crypto::Crypto;
 use crate::deps::test_clock::TestClock;
 use crate::deps::test_crypto::TestCrypto;
 use crate::encryption::wrap_key;
+use crate::hash::Hash;
 use crate::resources::CoreError;
 use crate::session_keys::recipients::{
 	WrappedKeys, wrap_key_for_account_recipients,
@@ -616,7 +616,9 @@ mod session_permit_verify {
 			let chain = chain_started_by(&crypto, &a).await;
 			let permit = permit_by(&crypto, &chain, &a).await;
 
-			let result = permit.verify_self(&crypto, &chain, &[0; 32]).await;
+			let result = permit
+				.verify_self(&crypto, &chain, &Hash::sha512(b"elsewhere"))
+				.await;
 
 			assert_eq!(code(result), "invalid_permit");
 		});
@@ -819,14 +821,14 @@ mod session_permit_hash {
 	use super::*;
 
 	#[test]
-	fn is_the_sha256_of_the_permit_data() {
+	fn is_the_sha512_of_the_permit_data() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let permit = permit_by(&crypto, &chain, &a).await;
 
-			let expected: [u8; 32] = Sha256::digest(&raw(&permit).data).into();
+			let expected = Hash::sha512(&raw(&permit).data);
 			assert_eq!(permit.hash(), expected);
 		});
 	}
@@ -1655,12 +1657,15 @@ mod data_signature_verify {
 			let chain = chain_started_by(&crypto, &a).await;
 			let (keys, permit) = session(&crypto, &chain, &a).await;
 			let step = chain.head_hash().unwrap();
-			let unlabelled = [&b"wallet"[..], &step[..], &permit.hash()[..]].concat();
+			let step_bytes = step.to_bytes().unwrap();
+			let permit_bytes = permit.hash().to_bytes().unwrap();
+			let unlabelled =
+				[&b"wallet"[..], &step_bytes[..], &permit_bytes[..]].concat();
 			let as_permit = [
 				&b"wallet-session-permit-v1"[..],
 				&b"wallet"[..],
-				&step[..],
-				&permit.hash()[..],
+				&step_bytes[..],
+				&permit_bytes[..],
 			]
 			.concat();
 
@@ -1744,7 +1749,7 @@ mod data_signature_verify {
 				&crypto,
 				&chain,
 				&permit,
-				&[0; 32],
+				&Hash::sha512(b"elsewhere"),
 				b"wallet",
 				&signed.signature,
 			)
@@ -2529,7 +2534,7 @@ mod permit_version {
 					.await
 					.unwrap()
 			);
-			assert_eq!(permit.hash(), <[u8; 32]>::from(Sha256::digest(&raw.data)));
+			assert_eq!(permit.hash(), Hash::sha512(&raw.data));
 		});
 	}
 
@@ -2820,9 +2825,16 @@ async fn sign_now(
 }
 
 /// What a data signature covers, written out by hand so the tests pin the
-/// format: the label, the data, the step, then the permit.
-fn data_bytes(step: &[u8; 32], permit_hash: &[u8; 32], data: &[u8]) -> Vec<u8> {
-	[&b"wallet-data-v1"[..], data, &step[..], &permit_hash[..]].concat()
+/// format: the label, the data, the step, then the permit, each hash as its
+/// CBOR `[alg, hash]` bytes.
+fn data_bytes(step: &Hash, permit_hash: &Hash, data: &[u8]) -> Vec<u8> {
+	[
+		&b"wallet-data-v1"[..],
+		data,
+		&step.to_bytes().unwrap()[..],
+		&permit_hash.to_bytes().unwrap()[..],
+	]
+	.concat()
 }
 
 /// Same wire format as `Keys`, with public fields for tampering.
@@ -2994,14 +3006,11 @@ fn passkey_entries(wrapped: &WrappedKeys) -> Vec<(Vec<u8>, Vec<u8>)> {
 }
 
 /// (permit hash, wrapped key) for each session entry.
-fn session_entries(wrapped: &WrappedKeys) -> Vec<([u8; 32], Vec<u8>)> {
+fn session_entries(wrapped: &WrappedKeys) -> Vec<(Hash, Vec<u8>)> {
 	wrapped
 		.wrapped_permits
 		.iter()
-		.map(|e| {
-			let hash: [u8; 32] = e.permit_hash.clone().try_into().unwrap();
-			(hash, e.wrapped_key.clone())
-		})
+		.map(|e| (e.permit_hash, e.wrapped_key.clone()))
 		.collect()
 }
 
@@ -3014,7 +3023,7 @@ fn passkey_ids(wrapped: &WrappedKeys) -> Vec<Vec<u8>> {
 	)
 }
 
-fn session_hashes(wrapped: &WrappedKeys) -> Vec<[u8; 32]> {
+fn session_hashes(wrapped: &WrappedKeys) -> Vec<Hash> {
 	let mut hashes: Vec<_> = session_entries(wrapped)
 		.into_iter()
 		.map(|(h, _)| h)
@@ -3031,7 +3040,7 @@ fn passkey_entry(wrapped: &WrappedKeys, id: &[u8]) -> Vec<u8> {
 		.expect("no entry for this passkey")
 }
 
-fn session_entry(wrapped: &WrappedKeys, hash: &[u8; 32]) -> Vec<u8> {
+fn session_entry(wrapped: &WrappedKeys, hash: &Hash) -> Vec<u8> {
 	session_entries(wrapped)
 		.into_iter()
 		.find(|(entry_hash, _)| entry_hash == hash)
@@ -3076,7 +3085,7 @@ fn sorted(mut ids: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
 	ids
 }
 
-fn sorted_hashes(permits: &[Permit]) -> Vec<[u8; 32]> {
+fn sorted_hashes(permits: &[Permit]) -> Vec<Hash> {
 	let mut hashes: Vec<_> = permits.iter().map(|p| p.hash()).collect();
 	hashes.sort();
 	hashes
