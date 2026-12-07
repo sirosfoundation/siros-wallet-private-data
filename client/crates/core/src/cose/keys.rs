@@ -1,6 +1,7 @@
 use coset::{
 	CoseKey, CoseKeyBuilder, KeyType, Label, cbor::value::Value, iana,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{
 	algorithms::Curve,
@@ -9,7 +10,7 @@ use crate::{
 
 /// One variant per key type, so a non-EC key (e.g. ML-KEM) can be added
 /// next to EC2.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PublicKey {
 	/// Uncompressed SEC1 bytes: `0x04 || x || y`.
 	Ec2(Curve, Vec<u8>),
