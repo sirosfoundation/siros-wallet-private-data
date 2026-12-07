@@ -1,0 +1,86 @@
+use coset::{
+	CoseKey, CoseKeyBuilder, KeyType, Label, cbor::value::Value, iana,
+};
+
+use crate::cose::resources::{CoseError, Curve, Result};
+
+/// One variant per key type, so a non-EC key (e.g. ML-KEM) can be added
+/// next to EC2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublicKey {
+	/// Uncompressed SEC1 bytes: `0x04 || x || y`.
+	Ec2(Curve, Vec<u8>),
+}
+
+pub fn to_cose_key(public_key: &PublicKey) -> Result<CoseKey> {
+	match public_key {
+		PublicKey::Ec2(curve, bytes) => {
+			let size = curve.coordinate_size();
+			let Some((&0x04, xy)) = bytes.split_first() else {
+				return Err(CoseError::Invalid("not an uncompressed point"));
+			};
+			if xy.len() != 2 * size {
+				return Err(CoseError::Invalid("bad length"));
+			}
+
+			let (x, y) = xy.split_at(size);
+
+			Ok(
+				CoseKeyBuilder::new_ec2_pub_key(
+					curve.to_iana(),
+					x.to_vec(),
+					y.to_vec(),
+				)
+				.build(),
+			)
+		}
+	}
+}
+
+/// Keys come from untrusted objects, so anything but the exact shape of a
+/// supported public key is refused.
+pub fn from_cose_key(key: &CoseKey) -> Result<PublicKey> {
+	match key.kty {
+		KeyType::Assigned(iana::KeyType::EC2) => ec2_from_cose_key(key),
+		_ => Err(CoseError::UnsupportedKey),
+	}
+}
+
+fn ec2_from_cose_key(key: &CoseKey) -> Result<PublicKey> {
+	if key_param(key, iana::Ec2KeyParameter::D).is_some() {
+		return Err(CoseError::Invalid("public key carries a private key"));
+	}
+
+	let crv = key_param(key, iana::Ec2KeyParameter::Crv)
+		.and_then(|v| v.as_integer())
+		.and_then(|i| i64::try_from(i).ok())
+		.ok_or(CoseError::Invalid("missing crv"))?;
+
+	let curve = Curve::ALLOWED
+		.into_iter()
+		.find(|c| c.to_iana() as i64 == crv)
+		.ok_or(CoseError::UnsupportedKey)?;
+
+	// y as a bool would be a compressed point, which we never write
+	let (Some(Value::Bytes(x)), Some(Value::Bytes(y))) = (
+		key_param(key, iana::Ec2KeyParameter::X),
+		key_param(key, iana::Ec2KeyParameter::Y),
+	) else {
+		return Err(CoseError::Invalid("x and y must be byte strings"));
+	};
+
+	let size = curve.coordinate_size();
+	if x.len() != size || y.len() != size {
+		return Err(CoseError::Invalid("bad coordinate length"));
+	}
+
+	Ok(PublicKey::Ec2(curve, [&[0x04][..], x, y].concat()))
+}
+
+fn key_param(key: &CoseKey, label: iana::Ec2KeyParameter) -> Option<&Value> {
+	key
+		.params
+		.iter()
+		.find(|(l, _)| *l == Label::Int(label as i64))
+		.map(|(_, v)| v)
+}
