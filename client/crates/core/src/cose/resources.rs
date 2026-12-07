@@ -47,7 +47,9 @@ impl EncryptAlg {
 	}
 
 	pub fn nonce_len(&self) -> usize {
-		12
+		match self {
+			EncryptAlg::A256Gcm => 12,
+		}
 	}
 }
 
