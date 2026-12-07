@@ -167,7 +167,10 @@ async fn verify<C: Crypto>(
 	tbs: &[u8],
 	signature: &[u8],
 ) -> Result<()> {
-	if !crypto.verify(alg, public_key.bytes(), tbs, signature).await? {
+	if !crypto
+		.verify(alg, public_key.bytes(), tbs, signature)
+		.await?
+	{
 		return Err(CoseError::BadSignature);
 	}
 	Ok(())

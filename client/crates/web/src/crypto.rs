@@ -2,7 +2,7 @@ use js_sys::Promise;
 use js_sys::Uint8Array;
 use siros_wallet_private_data::deps::crypto::Crypto;
 use siros_wallet_private_data::deps::crypto::CryptoError;
-use siros_wallet_private_data::deps::crypto::KeyPair;
+use siros_wallet_private_data::deps::crypto::RawKeyPair;
 use wasm_bindgen::prelude::*;
 
 use crate::utils::bytes;
@@ -141,7 +141,7 @@ impl Crypto for WebCrypto {
 		bytes(self.js_unwrap_key(kek.into(), wrapped.into())).await
 	}
 
-	async fn ecdh_generate(&self) -> Result<KeyPair> {
+	async fn ecdh_generate(&self) -> Result<RawKeyPair> {
 		key_pair(self.js_ecdh_generate()).await
 	}
 
@@ -149,7 +149,7 @@ impl Crypto for WebCrypto {
 		bytes(self.js_ecdh(private.into(), public.into())).await
 	}
 
-	async fn sign_generate(&self) -> Result<KeyPair> {
+	async fn sign_generate(&self) -> Result<RawKeyPair> {
 		key_pair(self.js_sign_generate()).await
 	}
 

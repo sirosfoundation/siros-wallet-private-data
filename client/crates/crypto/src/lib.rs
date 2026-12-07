@@ -10,7 +10,7 @@ use p256::{PublicKey, SecretKey};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use sha2::Sha256;
-use siros_wallet_private_data::deps::crypto::{Crypto, CryptoError, KeyPair};
+use siros_wallet_private_data::deps::crypto::{Crypto, CryptoError, RawKeyPair};
 
 type Result<T> = std::result::Result<T, CryptoError>;
 
@@ -120,7 +120,7 @@ impl Crypto for RustCrypto {
 		Ok(out.to_vec())
 	}
 
-	async fn ecdh_generate(&self) -> Result<KeyPair> {
+	async fn ecdh_generate(&self) -> Result<RawKeyPair> {
 		generate()
 	}
 
@@ -134,7 +134,7 @@ impl Crypto for RustCrypto {
 		Ok(shared.raw_secret_bytes().to_vec())
 	}
 
-	async fn sign_generate(&self) -> Result<KeyPair> {
+	async fn sign_generate(&self) -> Result<RawKeyPair> {
 		generate()
 	}
 
@@ -187,12 +187,12 @@ impl Crypto for RustCrypto {
 }
 
 /// A P-256 key pair: PKCS#8 private key, uncompressed SEC1 public key.
-fn generate() -> Result<KeyPair> {
+fn generate() -> Result<RawKeyPair> {
 	let secret = SecretKey::random(&mut OsRng);
 	let private = secret
 		.to_pkcs8_der()
 		.map_err(|_| failed("can't encode private key"))?;
-	Ok(KeyPair {
+	Ok(RawKeyPair {
 		private: private.as_bytes().to_vec(),
 		public: secret
 			.public_key()

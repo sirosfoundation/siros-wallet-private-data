@@ -3,11 +3,10 @@ use coset::Label;
 
 use crate::{
 	cose::{
-		self,
+		self, header_value,
 		keys::PublicKey,
 		resources::{PAYLOAD_HASH_ALG, Typ},
 		signing::{check_hash_envelope, verify_sign1},
-		header_value,
 	},
 	deps::{clock::Clock, crypto::Crypto},
 	hash::Hash,
@@ -119,9 +118,7 @@ pub async fn verify<C: Crypto>(
 
 	check_hash_envelope(&sign1, &hash)?;
 
-	let PublicKey::Ec2(_, public_key_bytes) = permit_data.signing_public_key();
-
-	verify_sign1(crypto, &sign1, public_key_bytes).await?;
+	verify_sign1(crypto, &sign1, permit_data.signing_public_key()).await?;
 
 	Ok((permit_data, step_hash))
 }

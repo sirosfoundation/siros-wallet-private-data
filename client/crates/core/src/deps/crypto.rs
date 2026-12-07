@@ -3,7 +3,7 @@ use crate::algorithms::{Curve, EncryptAlg, SignAlg};
 type Result<T> = std::result::Result<T, CryptoError>;
 
 /// PKCS#8 private key, uncompressed SEC1 public key.
-pub struct KeyPair {
+pub struct RawKeyPair {
 	pub private: Vec<u8>,
 	pub public: Vec<u8>,
 }
@@ -44,7 +44,7 @@ pub trait Crypto {
 
 	async fn unwrap_key(&self, kek: &[u8], wrapped: &[u8]) -> Result<Vec<u8>>;
 
-	async fn ecdh_generate(&self, curve: Curve) -> Result<KeyPair>;
+	async fn ecdh_generate(&self, curve: Curve) -> Result<RawKeyPair>;
 
 	/// The shared secret: the x coordinate.
 	async fn ecdh(
@@ -54,7 +54,7 @@ pub trait Crypto {
 		public: &[u8],
 	) -> Result<Vec<u8>>;
 
-	async fn sign_generate(&self, alg: SignAlg) -> Result<KeyPair>;
+	async fn sign_generate(&self, alg: SignAlg) -> Result<RawKeyPair>;
 
 	/// For ECDSA, returns r || s.
 	async fn sign(

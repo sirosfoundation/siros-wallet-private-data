@@ -20,7 +20,7 @@ use super::{
 use crate::{
 	algorithms::{Curve, EncryptAlg, KeyAgreementAlg, SignAlg},
 	deps::{
-		crypto::{Crypto, KeyPair},
+		crypto::{Crypto, RawKeyPair},
 		test_crypto::TestCrypto,
 	},
 	hash::Hash,
@@ -49,7 +49,9 @@ mod sign1 {
 				.unwrap();
 
 				let sign1 = parse_sign1(&bytes, typ).unwrap();
-				verify_sign1(&crypto, &sign1, &es256_public(&key)).await.unwrap();
+				verify_sign1(&crypto, &sign1, &es256_public(&key))
+					.await
+					.unwrap();
 				assert_eq!(sign1.payload.as_deref(), Some(&b"payload"[..]), "{typ:?}");
 			}
 		});
@@ -396,8 +398,7 @@ mod sign1 {
 			let reparsed =
 				parse_sign1(&sign1.to_vec().unwrap(), Typ::DataV1).unwrap();
 
-			let result =
-				verify_sign1(&crypto, &reparsed, &es256_public(&key)).await;
+			let result = verify_sign1(&crypto, &reparsed, &es256_public(&key)).await;
 
 			assert!(matches!(result, Err(CoseError::BadSignature)));
 		});
@@ -469,8 +470,7 @@ mod sign1 {
 			.unwrap();
 			let sign1 = parse_sign1(&bytes, Typ::DataV1).unwrap();
 
-			let result =
-				verify_sign1(&crypto, &sign1, &es256_public(&other)).await;
+			let result = verify_sign1(&crypto, &sign1, &es256_public(&other)).await;
 
 			assert!(matches!(result, Err(CoseError::BadSignature)));
 		});
@@ -860,7 +860,9 @@ mod hash_envelope {
 
 				let sign1 = parse_sign1(&bytes, Typ::DataV1).unwrap();
 
-				verify_sign1(&crypto, &sign1, &es256_public(&key)).await.unwrap();
+				verify_sign1(&crypto, &sign1, &es256_public(&key))
+					.await
+					.unwrap();
 				assert_eq!(sign1.payload.as_deref(), Some(hash.digest()));
 				assert_eq!(
 					header_value(&sign1.protected.header, PAYLOAD_HASH_ALG),
@@ -1136,9 +1138,7 @@ mod cose_key {
 			assert_eq!(public, cose_wg_public_key());
 			let sign1 =
 				CoseSign1::from_tagged_slice(&from_hex(COSE_WG_SIGN1)).unwrap();
-			verify_sign1(&crypto(), &sign1, &public)
-				.await
-				.unwrap();
+			verify_sign1(&crypto(), &sign1, &public).await.unwrap();
 		});
 	}
 
@@ -2384,11 +2384,11 @@ fn crypto() -> TestCrypto {
 	TestCrypto::new(&[0; 32])
 }
 
-async fn key(crypto: &TestCrypto) -> KeyPair {
+async fn key(crypto: &TestCrypto) -> RawKeyPair {
 	crypto.sign_generate(SignAlg::Es256).await.unwrap()
 }
 
-fn es256_public(key: &KeyPair) -> PublicKey {
+fn es256_public(key: &RawKeyPair) -> PublicKey {
 	PublicKey::Ec2(Curve::P256, key.public.clone())
 }
 
@@ -2398,7 +2398,7 @@ async fn signed_sign1(
 	crypto: &TestCrypto,
 	protected: Header,
 	unprotected: Header,
-	key: &KeyPair,
+	key: &RawKeyPair,
 ) -> Vec<u8> {
 	let mut sign1 = CoseSign1Builder::new()
 		.protected(protected)
@@ -2541,13 +2541,13 @@ fn cose_wg_recipient_protected() -> ProtectedHeader {
 
 const EPHEMERAL_KEY: i64 = iana::HeaderAlgorithmParameter::EphemeralKey as i64;
 
-async fn ecdh_key(crypto: &TestCrypto) -> KeyPair {
+async fn ecdh_key(crypto: &TestCrypto) -> RawKeyPair {
 	crypto.ecdh_generate(Curve::P256).await.unwrap()
 }
 
 async fn seal_for(
 	crypto: &TestCrypto,
-	recipients: &[(&[u8], &KeyPair)],
+	recipients: &[(&[u8], &RawKeyPair)],
 	plaintext: &[u8],
 	external_aad: &[u8],
 ) -> Vec<u8> {
@@ -2578,7 +2578,7 @@ async fn open(
 	crypto: &TestCrypto,
 	bytes: &[u8],
 	kid: &[u8],
-	key: &KeyPair,
+	key: &RawKeyPair,
 	external_aad: &[u8],
 ) -> Result<Vec<u8>, CoseError> {
 	decrypt(
@@ -2599,7 +2599,7 @@ async fn open_by_hand(
 	crypto: &TestCrypto,
 	bytes: &[u8],
 	index: usize,
-	key: &KeyPair,
+	key: &RawKeyPair,
 	external_aad: &[u8],
 ) -> (Vec<u8>, Vec<u8>) {
 	let message = CoseEncrypt::from_slice(bytes).unwrap();

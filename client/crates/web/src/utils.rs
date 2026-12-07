@@ -1,7 +1,7 @@
 use js_sys::Array;
 use js_sys::Reflect;
 use js_sys::{Promise, Uint8Array};
-use siros_wallet_private_data::deps::crypto::{CryptoError, KeyPair};
+use siros_wallet_private_data::deps::crypto::{CryptoError, RawKeyPair};
 use siros_wallet_private_data::resources::CoreError;
 use siros_wallet_private_data::trusted_passkey_chain::Error;
 use wasm_bindgen::prelude::*;
@@ -23,14 +23,14 @@ pub async fn bytes(promise: Promise) -> CryptoResult<Vec<u8>> {
 	Ok(Uint8Array::new(&resolve(promise).await?).to_vec())
 }
 
-pub async fn key_pair(promise: Promise) -> CryptoResult<KeyPair> {
+pub async fn key_pair(promise: Promise) -> CryptoResult<RawKeyPair> {
 	let value = resolve(promise).await?;
 	let field = |name: &str| -> CryptoResult<Vec<u8>> {
 		let field = Reflect::get(&value, &name.into())
 			.map_err(|err| CryptoError::Failed(message(&err)))?;
 		Ok(Uint8Array::new(&field).to_vec())
 	};
-	Ok(KeyPair {
+	Ok(RawKeyPair {
 		private: field("private")?,
 		public: field("public")?,
 	})

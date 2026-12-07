@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-	algorithms::SignAlg,
-	cose::{self, resources::Typ},
+	algorithms::{Curve, EncryptAlg, SignAlg},
+	cose::{self, keys::PublicKey, resources::Typ},
 	deps::crypto::Crypto,
 	trusted_passkey_chain::{
 		PackedStep,
@@ -24,14 +24,14 @@ pub struct Passkey {
 	#[serde(with = "serde_bytes")]
 	pub(super) hkdf_input: Vec<u8>,
 
-	#[serde(with = "serde_bytes")]
-	pub(super) chain_signing_public_key: Vec<u8>,
+	pub(super) chain_signing_alg: SignAlg,
+
+	pub(super) chain_signing_public_key: PublicKey,
 
 	#[serde(with = "serde_bytes")]
 	pub(super) chain_signing_private_key_encrypted: Vec<u8>,
 
-	#[serde(with = "serde_bytes")]
-	pub(super) ecdh_public_key: Vec<u8>,
+	pub(super) ecdh_public_key: PublicKey,
 
 	#[serde(with = "serde_bytes")]
 	pub(super) ecdh_private_key_encrypted: Vec<u8>,
@@ -47,34 +47,55 @@ impl Passkey {
 		prf_input: Vec<u8>,
 		prf_output: &[u8],
 	) -> Result<(Self, Unlocked)> {
-		let chain_signing = crypto.sign_generate().await?;
-		let ecdh = crypto.ecdh_generate().await?;
+		let chain_signing_alg = SignAlg::CURRENT;
+		let chain_signing = crypto.sign_generate(chain_signing_alg).await?;
+		let ecdh = crypto.ecdh_generate(Curve::CURRENT).await?;
 
 		// fresh salt for HKDF, stored so we can derive the same key later
 		let hkdf_input = crypto.random(32).await?;
 		let wrapping_key = crypto.hkdf(prf_output, &hkdf_input, HKDF_INFO).await?;
 
 		let chain_signing_aad = derive_aad(&credential_id, b"chain-sign");
-		let chain_signing_private_key_encrypted = crypto
-			.encrypt(&wrapping_key, &chain_signing.private, &chain_signing_aad)
-			.await?;
+		let chain_signing_private_key_encrypted = cose::encryption::encrypt0(
+			crypto,
+			EncryptAlg::CURRENT,
+			Typ::PrivateKeyV1,
+			&wrapping_key,
+			&chain_signing.private,
+			&chain_signing_aad,
+		)
+		.await?;
 
 		let ecdh_aad = derive_aad(&credential_id, b"ecdh");
-		let ecdh_private_key_encrypted = crypto
-			.encrypt(&wrapping_key, &ecdh.private, &ecdh_aad)
-			.await?;
+		let ecdh_private_key_encrypted = cose::encryption::encrypt0(
+			crypto,
+			EncryptAlg::CURRENT,
+			Typ::PrivateKeyV1,
+			&wrapping_key,
+			&ecdh.private,
+			&ecdh_aad,
+		)
+		.await?;
 
 		let passkey = Self {
 			credential_id: credential_id.clone(),
 			prf_input,
 			hkdf_input,
-			chain_signing_public_key: chain_signing.public,
+			chain_signing_alg,
+			chain_signing_public_key: PublicKey::Ec2(
+				chain_signing_alg.curve(),
+				chain_signing.public,
+			),
 			chain_signing_private_key_encrypted,
-			ecdh_public_key: ecdh.public,
+			ecdh_public_key: PublicKey::Ec2(Curve::CURRENT, ecdh.public),
 			ecdh_private_key_encrypted,
 		};
 
-		let signer = ChainSigner::new(credential_id.clone(), chain_signing.private);
+		let signer = ChainSigner::new(
+			credential_id.clone(),
+			chain_signing_alg,
+			chain_signing.private,
+		);
 
 		let ecdh_private_key = ecdh.private;
 
@@ -154,11 +175,11 @@ impl Passkey {
 		&self.prf_input
 	}
 
-	pub fn chain_signing_public_key(&self) -> &Vec<u8> {
+	pub fn chain_signing_public_key(&self) -> &PublicKey {
 		&self.chain_signing_public_key
 	}
 
-	pub fn ecdh_public_key(&self) -> &Vec<u8> {
+	pub fn ecdh_public_key(&self) -> &PublicKey {
 		&self.ecdh_public_key
 	}
 }

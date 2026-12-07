@@ -6,7 +6,7 @@ use super::passkey::*;
 use super::resources::Error;
 use super::step::*;
 use super::unlocked::Unlocked;
-use crate::deps::crypto::{Crypto, KeyPair};
+use crate::deps::crypto::{Crypto, RawKeyPair};
 use crate::deps::test_crypto::TestCrypto;
 use crate::encryption::wrap_key;
 use crate::hash::Hash;
@@ -2095,21 +2095,21 @@ fn signature(id: u8) -> Signature {
 }
 
 /// Like `passkey(id)`, but with a real signing key pair.
-async fn passkey_with_keys(crypto: &TestCrypto, id: u8) -> (Passkey, KeyPair) {
+async fn passkey_with_keys(crypto: &TestCrypto, id: u8) -> (Passkey, RawKeyPair) {
 	let keys = crypto.sign_generate().await.unwrap();
 	let mut entry = passkey(id);
 	entry.chain_signing_public_key = keys.public.clone();
 	(entry, keys)
 }
 
-fn signer(id: u8, keys: &KeyPair) -> ChainSigner {
+fn signer(id: u8, keys: &RawKeyPair) -> ChainSigner {
 	ChainSigner::new(vec![id; 16], keys.private.clone())
 }
 
 /// A new chain with passkey 1, the step it returned, and passkey 1's keys.
 async fn one_passkey_chain(
 	crypto: &TestCrypto,
-) -> (Chain, PackedStep, KeyPair) {
+) -> (Chain, PackedStep, RawKeyPair) {
 	let (first, keys) = passkey_with_keys(crypto, 1).await;
 	let (chain, packed) =
 		create_chain(crypto, first, signer(1, &keys)).await.unwrap();
@@ -2119,7 +2119,7 @@ async fn one_passkey_chain(
 /// A one-passkey chain and the parsed step adding passkey 2 to it.
 async fn adding_step(
 	crypto: &TestCrypto,
-) -> (Chain, ParsedStep, KeyPair, KeyPair) {
+) -> (Chain, ParsedStep, RawKeyPair, RawKeyPair) {
 	let (chain, _, first_keys) = one_passkey_chain(crypto).await;
 	let (second, second_keys) = passkey_with_keys(crypto, 2).await;
 	let packed = create_next_step_adding_passkey(
@@ -2140,14 +2140,14 @@ async fn adding_step(
 }
 
 /// A chain with passkeys 1 and 2, and passkey 1's keys.
-async fn two_passkey_chain(crypto: &TestCrypto) -> (Chain, KeyPair) {
+async fn two_passkey_chain(crypto: &TestCrypto) -> (Chain, RawKeyPair) {
 	let (mut chain, step, first_keys, _) = adding_step(crypto).await;
 	chain.append(crypto, step.packed).await.unwrap();
 	(chain, first_keys)
 }
 
 /// A two-passkey chain and the parsed step where passkey 1 removes passkey 2.
-async fn removing_step(crypto: &TestCrypto) -> (Chain, ParsedStep, KeyPair) {
+async fn removing_step(crypto: &TestCrypto) -> (Chain, ParsedStep, RawKeyPair) {
 	let (chain, first_keys) = two_passkey_chain(crypto).await;
 	let packed = create_next_step_removing_passkey(
 		crypto,
@@ -2180,7 +2180,7 @@ fn signer_ids(step: &ParsedStep) -> Vec<Vec<u8>> {
 
 async fn verifies(
 	crypto: &TestCrypto,
-	keys: &KeyPair,
+	keys: &RawKeyPair,
 	step: &ParsedStep,
 	signature: usize,
 ) -> bool {
@@ -2193,7 +2193,7 @@ async fn verifies(
 /// `keys` is the chain signing key pair, `data_keys` the data signing one.
 struct Member {
 	entry: Passkey,
-	keys: KeyPair,
+	keys: RawKeyPair,
 }
 
 impl Member {
@@ -2226,8 +2226,8 @@ async fn member(crypto: &TestCrypto, id: u8) -> Member {
 	Member { entry, keys }
 }
 
-fn copy_keys(keys: &KeyPair) -> KeyPair {
-	KeyPair {
+fn copy_keys(keys: &RawKeyPair) -> RawKeyPair {
+	RawKeyPair {
 		private: keys.private.clone(),
 		public: keys.public.clone(),
 	}
@@ -2416,7 +2416,7 @@ async fn real_member(crypto: &TestCrypto, id: u8) -> Member {
 		Passkey::new(crypto, vec![id; 16], PRF_INPUT.to_vec(), &PRF_OUTPUT)
 			.await
 			.unwrap();
-	let keys = KeyPair {
+	let keys = RawKeyPair {
 		private: unlocked.signer.key.clone(),
 		public: entry.chain_signing_public_key.clone(),
 	};

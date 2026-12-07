@@ -17,7 +17,7 @@ use std::io::{Read, Write};
 
 use crate::algorithms::{Curve, EncryptAlg, SignAlg};
 
-use super::crypto::{Crypto, CryptoError, KeyPair};
+use super::crypto::{Crypto, CryptoError, RawKeyPair};
 
 type Result<T> = std::result::Result<T, CryptoError>;
 
@@ -105,7 +105,7 @@ impl Crypto for TestCrypto {
 		Ok(out.to_vec())
 	}
 
-	async fn ecdh_generate(&self, curve: Curve) -> Result<KeyPair> {
+	async fn ecdh_generate(&self, curve: Curve) -> Result<RawKeyPair> {
 		match curve {
 			Curve::P256 => p256_key_pair(),
 			Curve::P384 | Curve::P521 => Err(CryptoError::NotImplemented),
@@ -124,7 +124,7 @@ impl Crypto for TestCrypto {
 		}
 	}
 
-	async fn sign_generate(&self, alg: SignAlg) -> Result<KeyPair> {
+	async fn sign_generate(&self, alg: SignAlg) -> Result<RawKeyPair> {
 		match alg {
 			SignAlg::Es256 => p256_key_pair(),
 		}
@@ -189,13 +189,13 @@ fn failed(message: impl Into<String>) -> CryptoError {
 }
 
 /// The same keys work for ECDH and ECDSA.
-fn p256_key_pair() -> Result<KeyPair> {
+fn p256_key_pair() -> Result<RawKeyPair> {
 	let secret = SecretKey::random(&mut OsRng);
 	let private = secret
 		.to_pkcs8_der()
 		.map_err(|_| failed("can't encode private key"))?;
 
-	Ok(KeyPair {
+	Ok(RawKeyPair {
 		private: private.as_bytes().to_vec(),
 		public: secret
 			.public_key()
