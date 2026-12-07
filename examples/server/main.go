@@ -106,9 +106,9 @@ func (s *server) putPermit(w http.ResponseWriter, r *http.Request, account strin
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// The permit is named by the hex SHA-256 of its data.
+// The permit is named by its hash's text form (base64url).
 func (s *server) deletePermit(w http.ResponseWriter, r *http.Request, account string) {
-	hash, err := privatedata.ParsePermitHash(r.PathValue("hash"))
+	hash, err := privatedata.ParseHashString(r.PathValue("hash"))
 	if err != nil {
 		fail(w, r, err)
 		return
@@ -389,10 +389,9 @@ func humanize(key string, value any) any {
 		}
 		return out
 	case []any:
-		// The example page sends `prev` as a list of numbers, not bytes.
 		if key == "prev" {
-			if b, ok := asBytes(v); ok {
-				return hex.EncodeToString(b)
+			if hash, ok := asHash(v); ok {
+				return hash.String()
 			}
 		}
 		out := make([]any, len(v))
@@ -413,16 +412,15 @@ func humanize(key string, value any) any {
 	return value
 }
 
-func asBytes(list []any) ([]byte, bool) {
-	out := make([]byte, len(list))
-	for i, item := range list {
-		n, ok := item.(uint64)
-		if !ok || n > 255 {
-			return nil, false
-		}
-		out[i] = byte(n)
+// asHash reads a decoded [alg, digest] back as a Hash, with the same checks
+// the server uses.
+func asHash(pair []any) (privatedata.Hash, bool) {
+	data, err := cbor.Marshal(pair)
+	if err != nil {
+		return privatedata.Hash{}, false
 	}
-	return out, true
+	hash, err := privatedata.ParseHash(data)
+	return hash, err == nil
 }
 
 func must[T any](value T, err error) T {
