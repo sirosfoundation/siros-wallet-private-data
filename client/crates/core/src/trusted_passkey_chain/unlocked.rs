@@ -1,5 +1,5 @@
-use crate::encryption::unwrap_key;
-use crate::trusted_passkey_chain::resources::{Error, Result};
+use crate::cose;
+use crate::trusted_passkey_chain::resources::Result;
 use crate::{deps::crypto::Crypto, trusted_passkey_chain::ChainSigner};
 
 /// The unlocked chain data, containing the ECDH private key and signer.
@@ -20,20 +20,23 @@ impl Unlocked {
 		&self.signer
 	}
 
-	pub async fn unwrap_key<C: Crypto>(
+	pub async fn decrypt<C: Crypto>(
 		&self,
 		crypto: &C,
-		ephemeral_public: &[u8],
-		wrapped_key: &[u8],
+		bytes: &[u8],
+		external_aad: &[u8],
 	) -> Result<Vec<u8>> {
-		let result = unwrap_key(
+		let kid = self.signer.id();
+
+		let result = cose::encryption::decrypt(
 			crypto,
+			bytes,
+			cose::resources::Typ::EncryptedV1,
+			kid,
 			&self.ecdh_private_key,
-			ephemeral_public,
-			wrapped_key,
+			external_aad,
 		)
-		.await
-		.map_err(|_| Error::InvalidInput("can't unwrap the key"))?;
+		.await?;
 
 		Ok(result)
 	}
