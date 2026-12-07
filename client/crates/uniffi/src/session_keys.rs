@@ -980,6 +980,116 @@ mod tests {
 		assert_ne!(first.ephemeral_public_key, second.ephemeral_public_key);
 	}
 
+	#[test]
+	fn a_session_restores_after_another_tab_added_a_passkey() {
+		// What the example page and wallet-frontend do on reload: rebuild the
+		// chain from the remembered step and check the permit against the head.
+		let chain = alice_chain();
+		let (keys, permit) = session(&chain);
+		let remembered = chain.head_hash().unwrap();
+		add_bob(&chain);
+
+		let reloaded = TrustedPasskeyChain::reload(
+			chain.steps().unwrap(),
+			ALICE.to_vec(),
+			remembered.clone(),
+		)
+		.unwrap();
+		let keys = SessionKeys::from_bytes(keys.to_bytes().unwrap()).unwrap();
+		let permit = SessionPermit::from_bytes(permit.to_bytes().unwrap()).unwrap();
+
+		assert_ne!(reloaded.head_hash().unwrap(), remembered);
+		let data = permit
+			.verify_self(&reloaded, reloaded.head_hash().unwrap())
+			.unwrap();
+		assert_eq!(data.credential_id(), ALICE.to_vec());
+		assert!(permit.matches(&keys).unwrap());
+	}
+
+	#[test]
+	fn a_restored_session_signs_under_the_new_head_after_a_passkey_was_added() {
+		let chain = alice_chain();
+		let (keys, permit) = session(&chain);
+		let remembered = chain.head_hash().unwrap();
+		add_bob(&chain);
+		let reloaded = TrustedPasskeyChain::reload(
+			chain.steps().unwrap(),
+			ALICE.to_vec(),
+			remembered,
+		)
+		.unwrap();
+
+		let signed = keys
+			.sign_data(&reloaded, &permit, b"wallet".to_vec())
+			.unwrap();
+
+		assert_eq!(signed.step_hash, reloaded.head_hash().unwrap());
+		assert!(
+			permit
+				.verify_data(
+					&reloaded,
+					signed.step_hash,
+					b"wallet".to_vec(),
+					signed.signature
+				)
+				.is_ok()
+		);
+	}
+
+	#[test]
+	fn a_permit_still_checks_out_against_the_step_it_was_made_under() {
+		// Readers check an object against the step it names, which can be older
+		// than the head.
+		let chain = alice_chain();
+		let (_, permit) = session(&chain);
+		let issued_under = chain.head_hash().unwrap();
+		add_bob(&chain);
+
+		assert!(permit.verify_self(&chain, issued_under).is_ok());
+		assert!(
+			permit
+				.verify_self(&chain, chain.head_hash().unwrap())
+				.is_ok()
+		);
+	}
+
+	#[test]
+	fn a_session_doesnt_restore_after_another_tab_removed_its_passkey() {
+		let chain = alice_and_bob_chain();
+		let bob = load_as_bob(&chain);
+		session(&bob);
+		let remembered = bob.head_hash().unwrap();
+		let step = chain
+			.create_next_step_removing_passkey(BOB.to_vec())
+			.unwrap();
+		chain.append(step).unwrap();
+
+		let reloaded = TrustedPasskeyChain::reload(
+			chain.steps().unwrap(),
+			BOB.to_vec(),
+			remembered,
+		);
+
+		assert_eq!(error_code(reloaded), "passkey_not_trusted");
+	}
+
+	#[test]
+	fn a_removed_passkeys_permit_fails_against_the_new_head() {
+		// The second line of defence: even with a chain that loaded, a permit
+		// from a passkey that's no longer in the head doesn't check out there.
+		let chain = alice_and_bob_chain();
+		let bob = load_as_bob(&chain);
+		let (_, bobs_permit) = session(&bob);
+		let step = chain
+			.create_next_step_removing_passkey(BOB.to_vec())
+			.unwrap();
+		chain.append(step).unwrap();
+
+		let result = bobs_permit.verify_self(&chain, chain.head_hash().unwrap());
+
+		assert_eq!(error_code(result), "invalid_permit");
+	}
+
 	fn alice_chain() -> TrustedPasskeyChain {
 		TrustedPasskeyChain::create(
 			ALICE.to_vec(),
@@ -1050,6 +1160,18 @@ mod tests {
 			None,
 		)
 		.unwrap()
+	}
+
+	/// What another tab does: Alice adds Bob, and the step lands on the backend.
+	fn add_bob(chain: &TrustedPasskeyChain) {
+		let step = chain
+			.create_next_step_adding_passkey(
+				BOB.to_vec(),
+				PRF_INPUT.to_vec(),
+				BOB_PRF_OUTPUT.to_vec(),
+			)
+			.unwrap();
+		chain.append(step).unwrap();
 	}
 
 	fn passkey_ids(wrapped: &WrappedKeys) -> Vec<Vec<u8>> {
