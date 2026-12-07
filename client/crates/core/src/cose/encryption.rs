@@ -1,12 +1,12 @@
 use coset::{
-	CborSerializable, CoseEncrypt0, CoseEncrypt0Builder,
-	EncryptionContext,
-	HeaderBuilder, ProtectedHeader, enc_structure_data,
+	CborSerializable, CoseEncrypt0, CoseEncrypt0Builder, CoseKdfContextBuilder,
+	EncryptionContext, HeaderBuilder, ProtectedHeader, SuppPubInfo,
+	enc_structure_data,
 };
 
 use crate::{
 	cose::{
-		resources::{CoseError, EncryptAlg, Result, Typ},
+		resources::{CoseError, EncryptAlg, KeyAgreementAlg, Result, Typ},
 		utils::{check_encrypt_alg, check_typ, protected},
 	},
 	deps::crypto::Crypto,
@@ -129,10 +129,28 @@ pub async fn decrypt<C: Crypto>(
 
 /// ECDH-ES + A256KW (RFC 9053 §5): HKDF-SHA-256 over the shared secret, with
 /// a `COSE_KDF_Context` that binds the recipient's protected header.
-async fn kek<C: Crypto>(
+pub(super) async fn kek<C: Crypto>(
 	crypto: &C,
+	alg: KeyAgreementAlg,
 	ecdh_secret: &[u8],
-	recipient_protected: &[u8],
+	recipient_protected: &ProtectedHeader,
 ) -> Result<Vec<u8>> {
-	todo!()
+	let context = CoseKdfContextBuilder::new()
+		.algorithm(alg.wrap_alg())
+		.supp_pub_info(SuppPubInfo {
+			key_data_length: (alg.kek_len() * 8) as u64,
+			protected: recipient_protected.clone(),
+			other: None,
+		})
+		.build()
+		.to_vec()
+		.map_err(|_| CoseError::Invalid("encode failed"))?;
+
+	let kek = crypto.hkdf(ecdh_secret, &[], &context).await?;
+
+	if kek.len() != alg.kek_len() {
+		return Err(CoseError::Invalid("wrong kek length"));
+	}
+
+	Ok(kek)
 }

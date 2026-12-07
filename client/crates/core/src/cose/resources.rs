@@ -59,7 +59,8 @@ pub enum KeyAgreementAlg {
 }
 
 impl KeyAgreementAlg {
-	pub const ALLOWED: [KeyAgreementAlg; 1] = [KeyAgreementAlg::EcdhEsA256Kw];
+	pub(super) const ALLOWED: [KeyAgreementAlg; 1] =
+		[KeyAgreementAlg::EcdhEsA256Kw];
 
 	pub fn to_iana(&self) -> iana::Algorithm {
 		match self {

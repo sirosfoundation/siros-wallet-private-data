@@ -7,9 +7,12 @@ use coset::{
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 
 use super::{
-	encryption::{decrypt0, encrypt0},
+	encryption::{decrypt0, encrypt0, kek},
 	keys::{PublicKey, from_cose_key, to_cose_key},
-	resources::{CoseError, Curve, EncryptAlg, PAYLOAD_HASH_ALG, SignAlg, Typ},
+	resources::{
+		CoseError, Curve, EncryptAlg, KeyAgreementAlg, PAYLOAD_HASH_ALG, SignAlg,
+		Typ,
+	},
 	signing::{
 		Signer, check_hash_envelope, create_hash_envelope, create_sign,
 		create_sign1, parse_sign, parse_sign1, verify_sign_signature, verify_sign1,
@@ -1311,7 +1314,9 @@ mod encrypt0 {
 			assert_eq!(encrypt0.unprotected.iv.len(), 12);
 			assert_eq!(
 				encrypt0.unprotected,
-				HeaderBuilder::new().iv(encrypt0.unprotected.iv.clone()).build()
+				HeaderBuilder::new()
+					.iv(encrypt0.unprotected.iv.clone())
+					.build()
 			);
 		});
 	}
@@ -1333,8 +1338,10 @@ mod encrypt0 {
 	fn uses_a_fresh_iv_each_time() {
 		pollster::block_on(async {
 			let crypto = crypto();
-			let first = CoseEncrypt0::from_slice(&seal(&crypto, b"secret", b"").await).unwrap();
-			let second = CoseEncrypt0::from_slice(&seal(&crypto, b"secret", b"").await).unwrap();
+			let first =
+				CoseEncrypt0::from_slice(&seal(&crypto, b"secret", b"").await).unwrap();
+			let second =
+				CoseEncrypt0::from_slice(&seal(&crypto, b"secret", b"").await).unwrap();
 
 			assert_ne!(first.unprotected.iv, second.unprotected.iv);
 			assert_ne!(first.ciphertext, second.ciphertext);
@@ -1355,9 +1362,13 @@ mod encrypt0 {
 				Value::Bytes(encrypt0.protected.original_data.clone().unwrap()),
 				Value::Bytes(b"external".to_vec()),
 			]));
-			let sealed = [encrypt0.unprotected.iv, encrypt0.ciphertext.unwrap()].concat();
+			let sealed =
+				[encrypt0.unprotected.iv, encrypt0.ciphertext.unwrap()].concat();
 
-			assert_eq!(crypto.decrypt(&KEY, &sealed, &aad).await.unwrap(), b"secret");
+			assert_eq!(
+				crypto.decrypt(&KEY, &sealed, &aad).await.unwrap(),
+				b"secret"
+			);
 		});
 	}
 
@@ -1374,7 +1385,8 @@ mod encrypt0 {
 			);
 			assert_eq!(aad, from_hex(COSE_WG_ENCRYPT0_AAD));
 
-			let sealed = [encrypt0.unprotected.iv, encrypt0.ciphertext.unwrap()].concat();
+			let sealed =
+				[encrypt0.unprotected.iv, encrypt0.ciphertext.unwrap()].concat();
 			let opened = crypto()
 				.decrypt(&from_hex(COSE_WG_ENCRYPT0_KEY), &sealed, &aad)
 				.await
@@ -1411,7 +1423,8 @@ mod encrypt0 {
 			let crypto = crypto();
 			let bytes = seal(&crypto, b"secret", b"").await;
 
-			let result = decrypt0(&crypto, &bytes, Typ::PrivateKeyV1, &[8; 32], b"").await;
+			let result =
+				decrypt0(&crypto, &bytes, Typ::PrivateKeyV1, &[8; 32], b"").await;
 
 			assert!(matches!(result, Err(CoseError::DecryptFailed)));
 		});
@@ -1424,7 +1437,8 @@ mod encrypt0 {
 			let bytes = seal(&crypto, b"secret", b"one").await;
 
 			for aad in [&b"two"[..], &b""[..]] {
-				let result = decrypt0(&crypto, &bytes, Typ::PrivateKeyV1, &KEY, aad).await;
+				let result =
+					decrypt0(&crypto, &bytes, Typ::PrivateKeyV1, &KEY, aad).await;
 				assert!(matches!(result, Err(CoseError::DecryptFailed)), "{aad:?}");
 			}
 		});
@@ -1438,9 +1452,14 @@ mod encrypt0 {
 				CoseEncrypt0::from_slice(&seal(&crypto, b"secret", b"").await).unwrap();
 			encrypt0.ciphertext.as_mut().unwrap()[0] ^= 1;
 
-			let result =
-				decrypt0(&crypto, &encrypt0.to_vec().unwrap(), Typ::PrivateKeyV1, &KEY, b"")
-					.await;
+			let result = decrypt0(
+				&crypto,
+				&encrypt0.to_vec().unwrap(),
+				Typ::PrivateKeyV1,
+				&KEY,
+				b"",
+			)
+			.await;
 
 			assert!(matches!(result, Err(CoseError::DecryptFailed)));
 		});
@@ -1454,9 +1473,14 @@ mod encrypt0 {
 				CoseEncrypt0::from_slice(&seal(&crypto, b"secret", b"").await).unwrap();
 			encrypt0.ciphertext.as_mut().unwrap().pop();
 
-			let result =
-				decrypt0(&crypto, &encrypt0.to_vec().unwrap(), Typ::PrivateKeyV1, &KEY, b"")
-					.await;
+			let result = decrypt0(
+				&crypto,
+				&encrypt0.to_vec().unwrap(),
+				Typ::PrivateKeyV1,
+				&KEY,
+				b"",
+			)
+			.await;
 
 			assert!(matches!(result, Err(CoseError::DecryptFailed)));
 		});
@@ -1470,9 +1494,14 @@ mod encrypt0 {
 				CoseEncrypt0::from_slice(&seal(&crypto, b"secret", b"").await).unwrap();
 			encrypt0.unprotected.iv[0] ^= 1;
 
-			let result =
-				decrypt0(&crypto, &encrypt0.to_vec().unwrap(), Typ::PrivateKeyV1, &KEY, b"")
-					.await;
+			let result = decrypt0(
+				&crypto,
+				&encrypt0.to_vec().unwrap(),
+				Typ::PrivateKeyV1,
+				&KEY,
+				b"",
+			)
+			.await;
 
 			assert!(matches!(result, Err(CoseError::DecryptFailed)));
 		});
@@ -1486,15 +1515,22 @@ mod encrypt0 {
 			let mut encrypt0 =
 				CoseEncrypt0::from_slice(&seal(&crypto, b"secret", b"").await).unwrap();
 			let mut header = encrypt0.protected.header.clone();
-			header.rest.push((Label::Int(-65537), Value::Bytes(vec![1])));
+			header
+				.rest
+				.push((Label::Int(-65537), Value::Bytes(vec![1])));
 			encrypt0.protected = ProtectedHeader {
 				original_data: None,
 				header,
 			};
 
-			let result =
-				decrypt0(&crypto, &encrypt0.to_vec().unwrap(), Typ::PrivateKeyV1, &KEY, b"")
-					.await;
+			let result = decrypt0(
+				&crypto,
+				&encrypt0.to_vec().unwrap(),
+				Typ::PrivateKeyV1,
+				&KEY,
+				b"",
+			)
+			.await;
 
 			assert!(matches!(result, Err(CoseError::DecryptFailed)));
 		});
@@ -1525,7 +1561,8 @@ mod encrypt0 {
 				.build();
 			let bytes = raw_encrypt0(protected, unprotected, Some(vec![0; 32]));
 
-			let result = decrypt0(&crypto(), &bytes, Typ::PrivateKeyV1, &KEY, b"").await;
+			let result =
+				decrypt0(&crypto(), &bytes, Typ::PrivateKeyV1, &KEY, b"").await;
 
 			assert!(matches!(result, Err(CoseError::UnsupportedTyp)));
 		});
@@ -1548,9 +1585,13 @@ mod encrypt0 {
 				let unprotected = HeaderBuilder::new().iv(vec![0; 12]).build();
 				let bytes = raw_encrypt0(protected, unprotected, Some(vec![0; 32]));
 
-				let result = decrypt0(&crypto(), &bytes, Typ::PrivateKeyV1, &KEY, b"").await;
+				let result =
+					decrypt0(&crypto(), &bytes, Typ::PrivateKeyV1, &KEY, b"").await;
 
-				assert!(matches!(result, Err(CoseError::UnsupportedAlgorithm)), "{alg:?}");
+				assert!(
+					matches!(result, Err(CoseError::UnsupportedAlgorithm)),
+					"{alg:?}"
+				);
 			}
 		});
 	}
@@ -1561,7 +1602,8 @@ mod encrypt0 {
 			let unprotected = HeaderBuilder::new().iv(vec![0; 12]).build();
 			let bytes = raw_encrypt0(typ_only(), unprotected, Some(vec![0; 32]));
 
-			let result = decrypt0(&crypto(), &bytes, Typ::PrivateKeyV1, &KEY, b"").await;
+			let result =
+				decrypt0(&crypto(), &bytes, Typ::PrivateKeyV1, &KEY, b"").await;
 
 			assert!(matches!(result, Err(CoseError::UnsupportedAlgorithm)));
 		});
@@ -1576,7 +1618,8 @@ mod encrypt0 {
 				.build();
 			let bytes = raw_encrypt0(typ_only(), unprotected, Some(vec![0; 32]));
 
-			let result = decrypt0(&crypto(), &bytes, Typ::PrivateKeyV1, &KEY, b"").await;
+			let result =
+				decrypt0(&crypto(), &bytes, Typ::PrivateKeyV1, &KEY, b"").await;
 
 			assert!(matches!(result, Err(CoseError::UnsupportedAlgorithm)));
 		});
@@ -1589,7 +1632,8 @@ mod encrypt0 {
 				let unprotected = HeaderBuilder::new().iv(vec![0; len]).build();
 				let bytes = raw_encrypt0(a256gcm(), unprotected, Some(vec![0; 32]));
 
-				let result = decrypt0(&crypto(), &bytes, Typ::PrivateKeyV1, &KEY, b"").await;
+				let result =
+					decrypt0(&crypto(), &bytes, Typ::PrivateKeyV1, &KEY, b"").await;
 
 				assert!(matches!(result, Err(CoseError::Invalid(_))), "{len} bytes");
 			}
@@ -1602,7 +1646,8 @@ mod encrypt0 {
 			let unprotected = HeaderBuilder::new().iv(vec![0; 12]).build();
 			let bytes = raw_encrypt0(a256gcm(), unprotected, None);
 
-			let result = decrypt0(&crypto(), &bytes, Typ::PrivateKeyV1, &KEY, b"").await;
+			let result =
+				decrypt0(&crypto(), &bytes, Typ::PrivateKeyV1, &KEY, b"").await;
 
 			assert!(matches!(result, Err(CoseError::Invalid(_))));
 		});
@@ -1624,10 +1669,18 @@ mod encrypt0 {
 					b"",
 				)
 				.await;
-				assert!(matches!(sealed, Err(CoseError::Invalid(_))), "encrypt, {len} bytes");
+				assert!(
+					matches!(sealed, Err(CoseError::Invalid(_))),
+					"encrypt, {len} bytes"
+				);
 
-				let opened = decrypt0(&crypto, &bytes, Typ::PrivateKeyV1, &vec![7; len], b"").await;
-				assert!(matches!(opened, Err(CoseError::Invalid(_))), "decrypt, {len} bytes");
+				let opened =
+					decrypt0(&crypto, &bytes, Typ::PrivateKeyV1, &vec![7; len], b"")
+						.await;
+				assert!(
+					matches!(opened, Err(CoseError::Invalid(_))),
+					"decrypt, {len} bytes"
+				);
 			}
 		});
 	}
@@ -1655,12 +1708,118 @@ mod encrypt0 {
 			];
 
 			for (name, bytes) in cases {
-				let result = decrypt0(&crypto, &bytes, Typ::PrivateKeyV1, &KEY, b"").await;
+				let result =
+					decrypt0(&crypto, &bytes, Typ::PrivateKeyV1, &KEY, b"").await;
 				assert!(matches!(result, Err(CoseError::Invalid(_))), "{name}");
 			}
 		});
 	}
 }
+
+mod kek {
+	use super::*;
+
+	#[test]
+	fn derives_the_cose_wg_kek() {
+		pollster::block_on(async {
+			let protected = cose_wg_recipient_protected();
+
+			let derived = kek(
+				&crypto(),
+				KeyAgreementAlg::EcdhEsA256Kw,
+				&from_hex(COSE_WG_ECDH_SECRET),
+				&protected,
+			)
+			.await
+			.unwrap();
+
+			assert_eq!(derived, from_hex(COSE_WG_KEK));
+		});
+	}
+
+	/// Pins the context to the RFC 9053 bytes the example used, so a
+	/// change in coset's encoding can't go unnoticed.
+	#[test]
+	fn the_cose_wg_context_is_hkdf_info() {
+		pollster::block_on(async {
+			let crypto = crypto();
+
+			let by_hand = crypto
+				.hkdf(
+					&from_hex(COSE_WG_ECDH_SECRET),
+					&[],
+					&from_hex(COSE_WG_KDF_CONTEXT),
+				)
+				.await
+				.unwrap();
+
+			assert_eq!(by_hand, from_hex(COSE_WG_KEK));
+		});
+	}
+
+	/// The recipient's protected header is bound in, so its alg can't be
+	/// swapped without changing the KEK.
+	#[test]
+	fn another_protected_header_gives_another_kek() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let secret = from_hex(COSE_WG_ECDH_SECRET);
+			let other = ProtectedHeader {
+				original_data: None,
+				header: HeaderBuilder::new()
+					.algorithm(iana::Algorithm::ECDH_ES_A128KW)
+					.build(),
+			};
+
+			let derived =
+				kek(&crypto, KeyAgreementAlg::EcdhEsA256Kw, &secret, &other)
+					.await
+					.unwrap();
+
+			assert_ne!(derived, from_hex(COSE_WG_KEK));
+		});
+	}
+
+	#[test]
+	fn another_secret_gives_another_kek() {
+		pollster::block_on(async {
+			let derived = kek(
+				&crypto(),
+				KeyAgreementAlg::EcdhEsA256Kw,
+				&[0; 32],
+				&cose_wg_recipient_protected(),
+			)
+			.await
+			.unwrap();
+
+			assert_ne!(derived, from_hex(COSE_WG_KEK));
+		});
+	}
+
+	#[test]
+	fn is_the_length_the_algorithm_needs() {
+		pollster::block_on(async {
+			let derived = kek(
+				&crypto(),
+				KeyAgreementAlg::EcdhEsA256Kw,
+				&[1; 32],
+				&cose_wg_recipient_protected(),
+			)
+			.await
+			.unwrap();
+
+			assert_eq!(derived.len(), KeyAgreementAlg::EcdhEsA256Kw.kek_len());
+		});
+	}
+}
+
+/// From cose-wg/Examples, ecdh-wrap-examples/p256-wrap-256-01.json.
+const COSE_WG_ECDH_SECRET: &str =
+	"8BED545F07A7F39BD7179403C94E7D9862D0A5630217C289B8B4D953490D6D9E";
+const COSE_WG_KDF_CONTEXT: &str = "842483F6F6F683F6F6F68219010044A101381E";
+const COSE_WG_KEK: &str =
+	"185E6208B1E0ABEE41FCD0890318FFE5320B5FB2D66B4976F7A51A9493E5B502";
+const COSE_WG_RECIPIENT_PROTECTED: &str = "A101381E";
 
 /// COSE_Encrypt0 from cose-wg/Examples, aes-gcm-examples/aes-gcm-enc-03.json.
 const COSE_WG_ENCRYPT0: &str = "D08343A10103A1054C02D1F7E6F26C43D4868D87CE58249D64A5A59A3B04867DCCF6B8EF82F7D1A3B25EF84ECA2BC5D7593A96E943859A9CC24AD3";
@@ -1775,7 +1934,11 @@ fn ec2_key(params: Vec<(i64, Value)>) -> CoseKey {
 	}
 }
 
-async fn seal(crypto: &TestCrypto, plaintext: &[u8], external_aad: &[u8]) -> Vec<u8> {
+async fn seal(
+	crypto: &TestCrypto,
+	plaintext: &[u8],
+	external_aad: &[u8],
+) -> Vec<u8> {
 	encrypt0(
 		crypto,
 		EncryptAlg::A256Gcm,
@@ -1815,4 +1978,13 @@ fn typ_only() -> Header {
 	HeaderBuilder::new()
 		.value(16, Value::Text(Typ::PrivateKeyV1.as_str().into()))
 		.build()
+}
+
+/// Parsed from the example's own bytes, so the KEK is checked against what
+/// it really signed into the context.
+fn cose_wg_recipient_protected() -> ProtectedHeader {
+	ProtectedHeader::from_cbor_bstr(Value::Bytes(from_hex(
+		COSE_WG_RECIPIENT_PROTECTED,
+	)))
+	.unwrap()
 }
