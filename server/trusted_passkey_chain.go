@@ -128,6 +128,20 @@ func (c *TrustedPasskeyChain) Append(
 		return ErrStepBodyUnmarshal
 	}
 
+	// refuse an empty passkey list
+	if len(passkeys) == 0 {
+		return ErrStepNoPasskeys
+	}
+
+	// refuse two passkeys with the same CredentialID
+	seen := map[string]bool{}
+	for _, key := range passkeys {
+		if seen[string(key.CredentialID)] {
+			return ErrStepDuplicatePasskey
+		}
+		seen[string(key.CredentialID)] = true
+	}
+
 	// Get previous steps for prev check
 	prevSteps, err := c.storage.Steps(ctx, account)
 	if err != nil {

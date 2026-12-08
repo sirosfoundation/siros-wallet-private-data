@@ -23,6 +23,8 @@ var (
 	ErrStepBadSignature       = errors.New("step has an invalid signature")
 	ErrStepAlreadyAppended    = errors.New("step is already in the chain")
 	ErrStepUnsupportedVersion = errors.New("unsupported step version")
+	ErrStepNoPasskeys         = errors.New("step has no passkeys")
+	ErrStepDuplicatePasskey   = errors.New("step has duplicate passkey")
 	ErrStepUnreadable         = errors.New("step unreadable")
 )
 
@@ -85,6 +87,8 @@ var errorResponses = []struct {
 	{ErrStepNotSignedByPrev, http.StatusBadRequest, "step_not_signed_by_prev"},
 	{ErrStepBadSignature, http.StatusBadRequest, "step_bad_signature"},
 	{ErrStepUnreadable, http.StatusBadRequest, "step_unreadable"},
+	{ErrStepNoPasskeys, http.StatusBadRequest, "step_no_passkeys"},
+	{ErrStepDuplicatePasskey, http.StatusBadRequest, "step_duplicate_passkey"},
 	{ErrPermitTooLarge, http.StatusRequestEntityTooLarge, "permit_too_large"},
 	{ErrPermitUnmarshal, http.StatusBadRequest, "permit_unreadable"},
 	{ErrPermitDataUnmarshal, http.StatusBadRequest, "permit_data_unreadable"},
