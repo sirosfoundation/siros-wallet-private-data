@@ -3,6 +3,7 @@ use ciborium::value::Value;
 use coset::{
 	Algorithm, AsCborValue, CborSerializable, CoseEncrypt, CoseKey, CoseSign1,
 	CoseSign1Builder, Header, HeaderBuilder, Label, ProtectedHeader,
+	TaggedCborSerializable,
 	cwt::{ClaimName, ClaimsSet, ClaimsSetBuilder, Timestamp},
 	iana,
 };
@@ -1035,15 +1036,18 @@ mod session_permit_to_bytes {
 	}
 
 	#[test]
-	fn is_an_untagged_cose_sign1() {
+	fn is_a_tagged_cose_sign1() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let permit = permit_by(&crypto, &chain, &a).await;
 
-			let Value::Array(parts) = cbor_value(&permit.to_bytes()) else {
-				panic!("expected an untagged array");
+			let Value::Tag(18, content) = cbor_value(&permit.to_bytes()) else {
+				panic!("expected the COSE_Sign1 tag");
+			};
+			let Value::Array(parts) = *content else {
+				panic!("expected an array");
 			};
 			assert_eq!(parts.len(), 4);
 			assert!(matches!(parts[0], Value::Bytes(_)), "protected");
@@ -2282,7 +2286,7 @@ mod session_keys_decrypt {
 			let keys = Keys::generate(&crypto).await.unwrap();
 			let mine = keys.recipient_key().unwrap();
 			let bytes = encrypt_for(&crypto, &[(&b"me"[..], &mine)]).await;
-			let mut object = CoseEncrypt::from_slice(&bytes).unwrap();
+			let mut object = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
 			let mut header = object.protected.header.clone();
 			header.rest = vec![(
 				Label::Int(TYP),
@@ -2294,7 +2298,7 @@ mod session_keys_decrypt {
 			};
 
 			let result = keys
-				.decrypt(&crypto, &object.to_vec().unwrap(), b"me", AAD)
+				.decrypt(&crypto, &object.to_tagged_vec().unwrap(), b"me", AAD)
 				.await;
 
 			assert_eq!(code(result), "unsupported_version");
@@ -2357,7 +2361,7 @@ mod encrypt_for_account_recipients {
 			let mut chain = chain_started_by(&crypto, &a).await;
 			add(&crypto, &mut chain, &a, &b).await;
 			let bytes = encrypt_now(&crypto, &chain, &[]).await.unwrap();
-			let mut entries = CoseEncrypt::from_slice(&bytes).unwrap();
+			let mut entries = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
 			// b's key under a's kid, so b's decrypt finds a's entry
 			for entry in &mut entries.recipients {
 				entry.unprotected.key_id = if entry.unprotected.key_id == a.id() {
@@ -2369,7 +2373,7 @@ mod encrypt_for_account_recipients {
 
 			let result = b
 				.unlocked
-				.decrypt(&crypto, &entries.to_vec().unwrap(), AAD)
+				.decrypt(&crypto, &entries.to_tagged_vec().unwrap(), AAD)
 				.await;
 
 			assert!(result.is_err());
@@ -2693,7 +2697,7 @@ mod encrypt_for_account_recipients {
 				.algorithm(EncryptAlg::CURRENT.to_iana())
 				.value(TYP, Value::Text(Typ::EncryptedV1.as_str().into()))
 				.build();
-			let object = CoseEncrypt::from_slice(&bytes).unwrap();
+			let object = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
 			assert_eq!(object.protected.header, expected);
 		});
 	}
@@ -3217,13 +3221,13 @@ fn with_protected_value(envelope: &[u8], label: i64, value: Value) -> Vec<u8> {
 		original_data: None,
 		header,
 	};
-	sign1.to_vec().unwrap()
+	sign1.to_tagged_vec().unwrap()
 }
 
 fn with_envelope_signature(envelope: &[u8], signature: Vec<u8>) -> Vec<u8> {
 	let mut sign1 = sign1_of(envelope);
 	sign1.signature = signature;
-	sign1.to_vec().unwrap()
+	sign1.to_tagged_vec().unwrap()
 }
 
 /// Same wire format as `Keys`, with public fields for tampering.
@@ -3346,7 +3350,7 @@ fn recipient_key_of(public: Vec<u8>) -> RecipientKey {
 }
 
 fn sign1_of(bytes: &[u8]) -> CoseSign1 {
-	CoseSign1::from_slice(bytes).unwrap()
+	CoseSign1::from_tagged_slice(bytes).unwrap()
 }
 
 /// `permit` with its data changed by `change`, keeping the old signature.
@@ -3363,13 +3367,13 @@ fn with_data(
 fn with_payload(permit: &Permit, payload: Vec<u8>) -> Permit {
 	let mut sign1 = sign1_of(&permit.to_bytes());
 	sign1.payload = Some(payload);
-	Permit::from_bytes(&sign1.to_vec().unwrap()).unwrap()
+	Permit::from_bytes(&sign1.to_tagged_vec().unwrap()).unwrap()
 }
 
 fn with_signature(permit: &Permit, signature: Vec<u8>) -> Permit {
 	let mut sign1 = sign1_of(&permit.to_bytes());
 	sign1.signature = signature;
-	Permit::from_bytes(&sign1.to_vec().unwrap()).unwrap()
+	Permit::from_bytes(&sign1.to_tagged_vec().unwrap()).unwrap()
 }
 
 /// A forgery that's still the right shape.
@@ -3430,7 +3434,7 @@ async fn raw_sign1(
 		.sign(SignAlg::CURRENT, &key.private, &sign1.tbs_data(&[]))
 		.await
 		.unwrap();
-	sign1.to_vec().unwrap()
+	sign1.to_tagged_vec().unwrap()
 }
 
 fn cbor(value: &Value) -> Vec<u8> {
@@ -3534,7 +3538,7 @@ async fn encrypt_at(
 
 /// The kid of every recipient entry, sorted.
 fn kids(bytes: &[u8]) -> Vec<Vec<u8>> {
-	let object = CoseEncrypt::from_slice(bytes).unwrap();
+	let object = CoseEncrypt::from_tagged_slice(bytes).unwrap();
 	sorted(
 		object
 			.recipients
@@ -3552,7 +3556,7 @@ fn permit_kid(permit: &Permit) -> Vec<u8> {
 /// The throwaway public key in every recipient entry.
 fn ephemeral_keys(bytes: &[u8]) -> Vec<PublicKey> {
 	let label = Label::Int(iana::HeaderAlgorithmParameter::EphemeralKey as i64);
-	let object = CoseEncrypt::from_slice(bytes).unwrap();
+	let object = CoseEncrypt::from_tagged_slice(bytes).unwrap();
 	object
 		.recipients
 		.iter()

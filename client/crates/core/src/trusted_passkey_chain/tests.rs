@@ -1,7 +1,7 @@
 use ciborium::value::Value;
 use coset::{
 	CborSerializable, CoseSign, CoseSignBuilder, CoseSignatureBuilder, Header,
-	HeaderBuilder,
+	HeaderBuilder, TaggedCborSerializable,
 };
 use serde::Serialize;
 
@@ -98,15 +98,18 @@ mod create_chain {
 	}
 
 	#[test]
-	fn is_an_untagged_cose_sign_with_exactly_the_step_typ() {
+	fn is_a_tagged_cose_sign_with_exactly_the_step_typ() {
 		pollster::block_on(async {
 			let (_, packed, _) = one_passkey_chain(&crypto()).await;
 
-			let Value::Array(parts) = cbor_value(&packed.bytes) else {
-				panic!("expected an untagged array");
+			let Value::Tag(98, content) = cbor_value(&packed.bytes) else {
+				panic!("expected the COSE_Sign tag");
+			};
+			let Value::Array(parts) = *content else {
+				panic!("expected an array");
 			};
 			assert_eq!(parts.len(), 4);
-			let sign = CoseSign::from_slice(&packed.bytes).unwrap();
+			let sign = CoseSign::from_tagged_slice(&packed.bytes).unwrap();
 			assert_eq!(sign.protected.header, step_protected());
 			assert!(sign.unprotected.is_empty());
 		});
@@ -134,7 +137,7 @@ mod create_chain {
 		pollster::block_on(async {
 			let (chain, packed, _) = one_passkey_chain(&crypto()).await;
 
-			let sign = CoseSign::from_slice(&packed.bytes).unwrap();
+			let sign = CoseSign::from_tagged_slice(&packed.bytes).unwrap();
 			let body = cbor_value(sign.payload.as_deref().unwrap());
 
 			let Value::Map(fields) = body else {
@@ -155,7 +158,7 @@ mod create_chain {
 		pollster::block_on(async {
 			let (_, packed, _) = one_passkey_chain(&crypto()).await;
 
-			let sign = CoseSign::from_slice(&packed.bytes).unwrap();
+			let sign = CoseSign::from_tagged_slice(&packed.bytes).unwrap();
 			let body = cbor_value(sign.payload.as_deref().unwrap());
 			let passkeys = field(&body, "passkeys");
 			let Value::Array(entries) = passkeys else {
@@ -310,7 +313,7 @@ mod parsed_step_parse {
 	#[test]
 	fn hashes_the_protected_header_and_the_body() {
 		let packed = packed_sample();
-		let sign = CoseSign::from_slice(&packed.bytes).unwrap();
+		let sign = CoseSign::from_tagged_slice(&packed.bytes).unwrap();
 		let expected = Hash::sha512(&pack(&Value::Array(vec![
 			Value::Bytes(sign.protected.original_data.unwrap()),
 			Value::Bytes(sign.payload.unwrap()),
@@ -325,11 +328,11 @@ mod parsed_step_parse {
 	#[test]
 	fn the_hash_doesnt_cover_the_signatures() {
 		let honest = packed_sample();
-		let mut sign = CoseSign::from_slice(&honest.bytes).unwrap();
+		let mut sign = CoseSign::from_tagged_slice(&honest.bytes).unwrap();
 		sign.signatures[0].signature[0] ^= 1;
 		sign.signatures.pop();
 		let changed = PackedStep {
-			bytes: sign.to_vec().unwrap(),
+			bytes: sign.to_tagged_vec().unwrap(),
 		};
 
 		let honest = ParsedStep::parse(honest).unwrap();
@@ -393,10 +396,10 @@ mod parsed_step_parse {
 
 	#[test]
 	fn rejects_a_step_without_a_payload() {
-		let mut sign = CoseSign::from_slice(&packed_sample().bytes).unwrap();
+		let mut sign = CoseSign::from_tagged_slice(&packed_sample().bytes).unwrap();
 		sign.payload = None;
 		let step = PackedStep {
-			bytes: sign.to_vec().unwrap(),
+			bytes: sign.to_tagged_vec().unwrap(),
 		};
 
 		assert_eq!(code(ParsedStep::parse(step)), "invalid_step");
@@ -693,13 +696,13 @@ mod chain_append {
 			let stranger = member(&crypto, 9).await;
 			let prev = last_hash(&chain);
 			let honest = raw_step(&crypto, prev, &[&a, &b], &[&a, &b]).await;
-			let mut sign = CoseSign::from_slice(&honest.bytes).unwrap();
+			let mut sign = CoseSign::from_tagged_slice(&honest.bytes).unwrap();
 			sign.payload = Some(pack(&StepBody {
 				prev,
 				passkeys: vec![a.entry(), b.entry(), stranger.entry()],
 			}));
 			let step = PackedStep {
-				bytes: sign.to_vec().unwrap(),
+				bytes: sign.to_tagged_vec().unwrap(),
 			};
 
 			assert_eq!(code(chain.append(&crypto, step).await), "invalid_step");
@@ -716,7 +719,7 @@ mod chain_append {
 			let b = member(&crypto, 2).await;
 			let prev = last_hash(&chain);
 			let honest = raw_step(&crypto, prev, &[&a, &b], &[&a, &b]).await;
-			let mut sign = CoseSign::from_slice(&honest.bytes).unwrap();
+			let mut sign = CoseSign::from_tagged_slice(&honest.bytes).unwrap();
 			let mut header = step_protected();
 			header
 				.rest
@@ -726,7 +729,7 @@ mod chain_append {
 				header,
 			};
 			let step = PackedStep {
-				bytes: sign.to_vec().unwrap(),
+				bytes: sign.to_tagged_vec().unwrap(),
 			};
 
 			assert_eq!(code(chain.append(&crypto, step).await), "invalid_step");
@@ -746,7 +749,7 @@ mod chain_append {
 			let mut chain = chain_from(vec![s1, s2]);
 			let honest =
 				raw_step(&crypto, last_hash(&chain), &[&a, &b, &c], &[&a, &c]).await;
-			let mut sign = CoseSign::from_slice(&honest.bytes).unwrap();
+			let mut sign = CoseSign::from_tagged_slice(&honest.bytes).unwrap();
 			let mut header = sign.signatures[0].protected.header.clone();
 			header.key_id = b.id();
 			sign.signatures[0].protected = coset::ProtectedHeader {
@@ -754,7 +757,7 @@ mod chain_append {
 				header,
 			};
 			let step = PackedStep {
-				bytes: sign.to_vec().unwrap(),
+				bytes: sign.to_tagged_vec().unwrap(),
 			};
 
 			assert_eq!(code(chain.append(&crypto, step).await), "invalid_step");
@@ -769,7 +772,7 @@ mod chain_append {
 			let b = member(&crypto, 2).await;
 			let honest =
 				raw_step(&crypto, last_hash(&chain), &[&a, &b], &[&a, &b]).await;
-			let mut sign = CoseSign::from_slice(&honest.bytes).unwrap();
+			let mut sign = CoseSign::from_tagged_slice(&honest.bytes).unwrap();
 			for signature in &mut sign.signatures {
 				let mut header = signature.protected.header.clone();
 				signature.unprotected.key_id = std::mem::take(&mut header.key_id);
@@ -779,7 +782,7 @@ mod chain_append {
 				};
 			}
 			let step = PackedStep {
-				bytes: sign.to_vec().unwrap(),
+				bytes: sign.to_tagged_vec().unwrap(),
 			};
 
 			assert_eq!(code(chain.append(&crypto, step).await), "invalid_step");
@@ -1952,9 +1955,10 @@ mod passkey_unlock {
 				..passkey
 			};
 
-			for (name, passkey) in
-				[("chain signing key", newer_signing), ("ECDH key", newer_ecdh)]
-			{
+			for (name, passkey) in [
+				("chain signing key", newer_signing),
+				("ECDH key", newer_ecdh),
+			] {
 				let result = passkey.unlock(&crypto, &PRF_OUTPUT).await;
 				assert!(
 					matches!(result, Err(Error::UnsupportedVersion(2))),
@@ -2193,7 +2197,7 @@ mod step_typ {
 				("adding", &adding.packed),
 				("removing", &removing.packed),
 			] {
-				let sign = CoseSign::from_slice(&step.bytes).unwrap();
+				let sign = CoseSign::from_tagged_slice(&step.bytes).unwrap();
 				assert_eq!(sign.protected.header, step_protected(), "{name}");
 			}
 		});
@@ -2630,7 +2634,7 @@ fn fake_signed(payload: Vec<u8>, ids: &[u8]) -> PackedStep {
 		);
 	}
 	PackedStep {
-		bytes: sign.to_vec().unwrap(),
+		bytes: sign.to_tagged_vec().unwrap(),
 	}
 }
 
@@ -2649,9 +2653,11 @@ fn newer_typ() -> Value {
 /// An encrypted private key as a later version might store it. The typ is
 /// read before decrypting, so the rest is left as it was.
 fn with_private_key_version(bytes: &[u8], version: u8) -> Vec<u8> {
-	let mut encrypt0 = coset::CoseEncrypt0::from_slice(bytes).unwrap();
+	let mut encrypt0 = coset::CoseEncrypt0::from_tagged_slice(bytes).unwrap();
 	let mut header = encrypt0.protected.header.clone();
-	header.rest.retain(|(label, _)| *label != coset::Label::Int(TYP));
+	header
+		.rest
+		.retain(|(label, _)| *label != coset::Label::Int(TYP));
 	header.rest.push((
 		coset::Label::Int(TYP),
 		Value::Text(
@@ -2664,7 +2670,7 @@ fn with_private_key_version(bytes: &[u8], version: u8) -> Vec<u8> {
 		original_data: None,
 		header,
 	};
-	encrypt0.to_vec().unwrap()
+	encrypt0.to_tagged_vec().unwrap()
 }
 
 /// Every byte field is filled with `id`, so passkeys are easy to tell apart.
@@ -2944,7 +2950,7 @@ fn hash(step: &PackedStep) -> Hash {
 /// What a step's hash covers, built by hand so the tests pin it: the CBOR
 /// array of the protected header bytes and the body.
 fn hash_input(step: &PackedStep) -> Vec<u8> {
-	let sign = CoseSign::from_slice(&step.bytes).unwrap();
+	let sign = CoseSign::from_tagged_slice(&step.bytes).unwrap();
 	pack(&Value::Array(vec![
 		Value::Bytes(sign.protected.original_data.unwrap()),
 		Value::Bytes(sign.payload.unwrap()),
@@ -3138,7 +3144,7 @@ async fn signed_with_protected(
 		sign.signatures.push(signature);
 	}
 	PackedStep {
-		bytes: sign.to_vec().unwrap(),
+		bytes: sign.to_tagged_vec().unwrap(),
 	}
 }
 

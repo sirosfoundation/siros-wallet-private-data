@@ -77,7 +77,7 @@ mod sign1 {
 			.await
 			.unwrap();
 
-			let sign1 = CoseSign1::from_slice(&bytes).unwrap();
+			let sign1 = CoseSign1::from_tagged_slice(&bytes).unwrap();
 
 			assert_eq!(
 				protected_map(&sign1.protected),
@@ -134,7 +134,7 @@ mod sign1 {
 			)
 			.await
 			.unwrap();
-			let sign1 = CoseSign1::from_slice(&bytes).unwrap();
+			let sign1 = CoseSign1::from_tagged_slice(&bytes).unwrap();
 
 			let sig_structure = cbor(&Value::Array(vec![
 				Value::Text("Signature1".into()),
@@ -416,7 +416,7 @@ mod sign1 {
 			)
 			.await
 			.unwrap();
-			let mut sign1 = CoseSign1::from_slice(&bytes).unwrap();
+			let mut sign1 = CoseSign1::from_tagged_slice(&bytes).unwrap();
 			sign1.payload = Some(b"payloae".to_vec());
 
 			let result = verify_sign1(&crypto, &sign1, &es256_public(&key)).await;
@@ -441,7 +441,7 @@ mod sign1 {
 			)
 			.await
 			.unwrap();
-			let mut sign1 = CoseSign1::from_slice(&bytes).unwrap();
+			let mut sign1 = CoseSign1::from_tagged_slice(&bytes).unwrap();
 			let mut header = sign1.protected.header.clone();
 			header.rest = vec![
 				(Label::Int(16), Value::Text(Typ::DataV1.as_str().into())),
@@ -452,7 +452,7 @@ mod sign1 {
 				header,
 			};
 			let reparsed =
-				parse_sign1(&sign1.to_vec().unwrap(), Typ::DataV1).unwrap();
+				parse_sign1(&sign1.to_tagged_vec().unwrap(), Typ::DataV1).unwrap();
 
 			let result = verify_sign1(&crypto, &reparsed, &es256_public(&key)).await;
 
@@ -475,7 +475,7 @@ mod sign1 {
 			)
 			.await
 			.unwrap();
-			let mut sign1 = CoseSign1::from_slice(&bytes).unwrap();
+			let mut sign1 = CoseSign1::from_tagged_slice(&bytes).unwrap();
 			sign1.signature[0] ^= 1;
 
 			let result = verify_sign1(&crypto, &sign1, &es256_public(&key)).await;
@@ -499,7 +499,7 @@ mod sign1 {
 			)
 			.await
 			.unwrap();
-			let mut sign1 = CoseSign1::from_slice(&bytes).unwrap();
+			let mut sign1 = CoseSign1::from_tagged_slice(&bytes).unwrap();
 			sign1.signature.truncate(63);
 
 			let result = verify_sign1(&crypto, &sign1, &es256_public(&key)).await;
@@ -560,6 +560,73 @@ mod sign1 {
 	}
 }
 
+/// Every message is written tagged and only read tagged, so each object has
+/// one encoding, and the bytes say what they are on their own.
+mod tagging {
+	use super::*;
+
+	#[test]
+	fn writes_each_message_with_its_cose_tag() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (sign, sign1, encrypt, encrypt0) = one_of_each(&crypto).await;
+			let cases: [(&str, &[u8], Vec<u8>); 4] = [
+				("COSE_Sign", &[0xd8, 98], untagged_sign(&sign)),
+				("COSE_Sign1", &[0xd2], untagged_sign1(&sign1)),
+				("COSE_Encrypt", &[0xd8, 96], untagged_encrypt(&encrypt)),
+				("COSE_Encrypt0", &[0xd0], untagged_encrypt0(&encrypt0)),
+			];
+			let written = [&sign, &sign1, &encrypt, &encrypt0];
+
+			for ((name, tag, untagged), bytes) in cases.into_iter().zip(written) {
+				assert_eq!(*bytes, [tag, untagged.as_slice()].concat(), "{name}");
+			}
+		});
+	}
+
+	#[test]
+	fn refuses_the_untagged_form() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = ecdh_key(&crypto).await;
+			let (sign, sign1, _, encrypt0) = one_of_each(&crypto).await;
+			let encrypt = seal_for(&crypto, &[(b"a", &a)], b"secret", b"").await;
+
+			let sign = parse_sign(&untagged_sign(&sign), Typ::StepV1);
+			let sign1 = parse_sign1(&untagged_sign1(&sign1), Typ::DataV1);
+			let encrypt =
+				open(&crypto, &untagged_encrypt(&encrypt), b"a", &a, b"").await;
+			let encrypt0 = decrypt0(
+				&crypto,
+				&untagged_encrypt0(&encrypt0),
+				Typ::PrivateKeyV1,
+				&KEY,
+				b"",
+			)
+			.await;
+
+			assert!(matches!(sign, Err(CoseError::Invalid(_))));
+			assert!(matches!(sign1, Err(CoseError::Invalid(_))));
+			assert!(matches!(encrypt, Err(CoseError::Invalid(_))));
+			assert!(matches!(encrypt0, Err(CoseError::Invalid(_))));
+		});
+	}
+
+	#[test]
+	fn refuses_another_messages_tag() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (_, sign1, _, _) = one_of_each(&crypto).await;
+			// the COSE_Encrypt0 tag in front of a COSE_Sign1
+			let retagged = [&[0xd0][..], &untagged_sign1(&sign1)].concat();
+
+			let result = parse_sign1(&retagged, Typ::DataV1);
+
+			assert!(matches!(result, Err(CoseError::Invalid(_))));
+		});
+	}
+}
+
 mod sign {
 	use super::*;
 
@@ -604,7 +671,7 @@ mod sign {
 					.await
 					.unwrap();
 
-			let sign = CoseSign::from_slice(&bytes).unwrap();
+			let sign = CoseSign::from_tagged_slice(&bytes).unwrap();
 
 			assert_eq!(
 				protected_map(&sign.protected),
@@ -637,7 +704,7 @@ mod sign {
 			)
 			.await
 			.unwrap();
-			let sign = CoseSign::from_slice(&bytes).unwrap();
+			let sign = CoseSign::from_tagged_slice(&bytes).unwrap();
 			let signature = &sign.signatures[0];
 
 			let sig_structure = cbor(&Value::Array(vec![
@@ -698,7 +765,7 @@ mod sign {
 			)
 			.await
 			.unwrap();
-			let mut sign = CoseSign::from_slice(&bytes).unwrap();
+			let mut sign = CoseSign::from_tagged_slice(&bytes).unwrap();
 			sign.payload = Some(b"payloae".to_vec());
 
 			for (signature, k) in sign.signatures.iter().zip([&a, &b]) {
@@ -721,14 +788,15 @@ mod sign {
 				create_sign(&crypto, Typ::StepV1, vec![], vec![], &[signer(b"a", &a)])
 					.await
 					.unwrap();
-			let mut sign = CoseSign::from_slice(&bytes).unwrap();
+			let mut sign = CoseSign::from_tagged_slice(&bytes).unwrap();
 			let mut header = sign.signatures[0].protected.header.clone();
 			header.key_id = b"b".to_vec();
 			sign.signatures[0].protected = ProtectedHeader {
 				original_data: None,
 				header,
 			};
-			let reparsed = parse_sign(&sign.to_vec().unwrap(), Typ::StepV1).unwrap();
+			let reparsed =
+				parse_sign(&sign.to_tagged_vec().unwrap(), Typ::StepV1).unwrap();
 
 			let result = verify_sign_signature(
 				&crypto,
@@ -777,7 +845,7 @@ mod sign {
 			)
 			.await
 			.unwrap();
-			let mut sign = CoseSign::from_slice(&bytes).unwrap();
+			let mut sign = CoseSign::from_tagged_slice(&bytes).unwrap();
 			let mut header = sign.signatures[1].protected.header.clone();
 			header.alg = Some(Algorithm::Assigned(iana::Algorithm::ES384));
 			sign.signatures[1].protected = ProtectedHeader {
@@ -785,7 +853,7 @@ mod sign {
 				header,
 			};
 
-			let result = parse_sign(&sign.to_vec().unwrap(), Typ::StepV1);
+			let result = parse_sign(&sign.to_tagged_vec().unwrap(), Typ::StepV1);
 
 			assert!(matches!(result, Err(CoseError::UnsupportedAlgorithm)));
 		});
@@ -1021,7 +1089,8 @@ mod hash_envelope {
 				.sign(SignAlg::Es256, &key.private, &sign1.tbs_data(&[]))
 				.await
 				.unwrap();
-			let sign1 = parse_sign1(&sign1.to_vec().unwrap(), Typ::DataV1).unwrap();
+			let sign1 =
+				parse_sign1(&sign1.to_tagged_vec().unwrap(), Typ::DataV1).unwrap();
 
 			let result = check_hash_envelope(&sign1, &hash);
 
@@ -1045,7 +1114,8 @@ mod hash_envelope {
 				.sign(SignAlg::Es256, &key.private, &sign1.tbs_data(&[]))
 				.await
 				.unwrap();
-			let sign1 = parse_sign1(&sign1.to_vec().unwrap(), Typ::DataV1).unwrap();
+			let sign1 =
+				parse_sign1(&sign1.to_tagged_vec().unwrap(), Typ::DataV1).unwrap();
 
 			let result = check_hash_envelope(&sign1, &hash);
 
@@ -1598,7 +1668,7 @@ mod encrypt0 {
 		pollster::block_on(async {
 			let bytes = seal(&crypto(), b"secret", b"").await;
 
-			let encrypt0 = CoseEncrypt0::from_slice(&bytes).unwrap();
+			let encrypt0 = CoseEncrypt0::from_tagged_slice(&bytes).unwrap();
 
 			assert_eq!(
 				protected_map(&encrypt0.protected),
@@ -1622,7 +1692,7 @@ mod encrypt0 {
 		pollster::block_on(async {
 			let bytes = seal(&crypto(), b"secret", b"").await;
 
-			let encrypt0 = CoseEncrypt0::from_slice(&bytes).unwrap();
+			let encrypt0 = CoseEncrypt0::from_tagged_slice(&bytes).unwrap();
 
 			let ciphertext = encrypt0.ciphertext.unwrap();
 			assert_eq!(ciphertext.len(), b"secret".len() + 16);
@@ -1635,9 +1705,11 @@ mod encrypt0 {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let first =
-				CoseEncrypt0::from_slice(&seal(&crypto, b"secret", b"").await).unwrap();
+				CoseEncrypt0::from_tagged_slice(&seal(&crypto, b"secret", b"").await)
+					.unwrap();
 			let second =
-				CoseEncrypt0::from_slice(&seal(&crypto, b"secret", b"").await).unwrap();
+				CoseEncrypt0::from_tagged_slice(&seal(&crypto, b"secret", b"").await)
+					.unwrap();
 
 			assert_ne!(first.unprotected.iv, second.unprotected.iv);
 			assert_ne!(first.ciphertext, second.ciphertext);
@@ -1651,7 +1723,7 @@ mod encrypt0 {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let bytes = seal(&crypto, b"secret", b"external").await;
-			let encrypt0 = CoseEncrypt0::from_slice(&bytes).unwrap();
+			let encrypt0 = CoseEncrypt0::from_tagged_slice(&bytes).unwrap();
 
 			let aad = cbor(&Value::Array(vec![
 				Value::Text("Encrypt0".into()),
@@ -1703,14 +1775,9 @@ mod encrypt0 {
 	#[test]
 	fn refuses_the_cose_wg_example_for_its_missing_typ() {
 		pollster::block_on(async {
-			let bytes = CoseEncrypt0::from_tagged_slice(&from_hex(COSE_WG_ENCRYPT0))
-				.unwrap()
-				.to_vec()
-				.unwrap();
-
 			let result = decrypt0(
 				&crypto(),
-				&bytes,
+				&from_hex(COSE_WG_ENCRYPT0),
 				Typ::PrivateKeyV1,
 				&from_hex(COSE_WG_ENCRYPT0_KEY),
 				&[],
@@ -1753,12 +1820,13 @@ mod encrypt0 {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let mut encrypt0 =
-				CoseEncrypt0::from_slice(&seal(&crypto, b"secret", b"").await).unwrap();
+				CoseEncrypt0::from_tagged_slice(&seal(&crypto, b"secret", b"").await)
+					.unwrap();
 			encrypt0.ciphertext.as_mut().unwrap()[0] ^= 1;
 
 			let result = decrypt0(
 				&crypto,
-				&encrypt0.to_vec().unwrap(),
+				&encrypt0.to_tagged_vec().unwrap(),
 				Typ::PrivateKeyV1,
 				&KEY,
 				b"",
@@ -1774,12 +1842,13 @@ mod encrypt0 {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let mut encrypt0 =
-				CoseEncrypt0::from_slice(&seal(&crypto, b"secret", b"").await).unwrap();
+				CoseEncrypt0::from_tagged_slice(&seal(&crypto, b"secret", b"").await)
+					.unwrap();
 			encrypt0.ciphertext.as_mut().unwrap().pop();
 
 			let result = decrypt0(
 				&crypto,
-				&encrypt0.to_vec().unwrap(),
+				&encrypt0.to_tagged_vec().unwrap(),
 				Typ::PrivateKeyV1,
 				&KEY,
 				b"",
@@ -1795,12 +1864,13 @@ mod encrypt0 {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let mut encrypt0 =
-				CoseEncrypt0::from_slice(&seal(&crypto, b"secret", b"").await).unwrap();
+				CoseEncrypt0::from_tagged_slice(&seal(&crypto, b"secret", b"").await)
+					.unwrap();
 			encrypt0.unprotected.iv[0] ^= 1;
 
 			let result = decrypt0(
 				&crypto,
-				&encrypt0.to_vec().unwrap(),
+				&encrypt0.to_tagged_vec().unwrap(),
 				Typ::PrivateKeyV1,
 				&KEY,
 				b"",
@@ -1817,7 +1887,8 @@ mod encrypt0 {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let mut encrypt0 =
-				CoseEncrypt0::from_slice(&seal(&crypto, b"secret", b"").await).unwrap();
+				CoseEncrypt0::from_tagged_slice(&seal(&crypto, b"secret", b"").await)
+					.unwrap();
 			let mut header = encrypt0.protected.header.clone();
 			header
 				.rest
@@ -1829,7 +1900,7 @@ mod encrypt0 {
 
 			let result = decrypt0(
 				&crypto,
-				&encrypt0.to_vec().unwrap(),
+				&encrypt0.to_tagged_vec().unwrap(),
 				Typ::PrivateKeyV1,
 				&KEY,
 				b"",
@@ -2159,7 +2230,7 @@ mod encrypt {
 			let a = ecdh_key(&crypto).await;
 			let bytes = seal_for(&crypto, &[(b"a", &a)], b"secret", b"").await;
 
-			let encrypt = CoseEncrypt::from_slice(&bytes).unwrap();
+			let encrypt = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
 
 			assert_eq!(
 				protected_map(&encrypt.protected),
@@ -2186,7 +2257,7 @@ mod encrypt {
 			let a = ecdh_key(&crypto).await;
 			let bytes = seal_for(&crypto, &[(b"a", &a)], b"secret", b"").await;
 
-			let entry = CoseEncrypt::from_slice(&bytes)
+			let entry = CoseEncrypt::from_tagged_slice(&bytes)
 				.unwrap()
 				.recipients
 				.remove(0);
@@ -2230,7 +2301,7 @@ mod encrypt {
 			let bytes =
 				seal_for(&crypto, &[(b"a", &a), (b"b", &b)], b"secret", b"").await;
 
-			let entries = CoseEncrypt::from_slice(&bytes).unwrap().recipients;
+			let entries = CoseEncrypt::from_tagged_slice(&bytes).unwrap().recipients;
 
 			assert_ne!(ephemeral_of(&entries[0]), ephemeral_of(&entries[1]));
 		});
@@ -2253,7 +2324,7 @@ mod encrypt {
 			)
 			.await;
 
-			let entries = CoseEncrypt::from_slice(&bytes).unwrap().recipients;
+			let entries = CoseEncrypt::from_tagged_slice(&bytes).unwrap().recipients;
 			assert!(matches!(
 				ephemeral_of(&entries[0]),
 				PublicKey::Ec2(Curve::P256, _)
@@ -2299,8 +2370,14 @@ mod encrypt {
 
 			assert_ne!(cek_1, cek_2);
 			assert_ne!(
-				CoseEncrypt::from_slice(&first).unwrap().unprotected.iv,
-				CoseEncrypt::from_slice(&second).unwrap().unprotected.iv
+				CoseEncrypt::from_tagged_slice(&first)
+					.unwrap()
+					.unprotected
+					.iv,
+				CoseEncrypt::from_tagged_slice(&second)
+					.unwrap()
+					.unprotected
+					.iv
 			);
 		});
 	}
@@ -2439,11 +2516,11 @@ mod encrypt {
 			];
 
 			for (name, tamper) in cases {
-				let mut encrypt = CoseEncrypt::from_slice(&bytes).unwrap();
+				let mut encrypt = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
 				tamper(&mut encrypt);
 
 				let result =
-					open(&crypto, &encrypt.to_vec().unwrap(), b"a", &a, b"").await;
+					open(&crypto, &encrypt.to_tagged_vec().unwrap(), b"a", &a, b"").await;
 
 				assert!(matches!(result, Err(CoseError::DecryptFailed)), "{name}");
 			}
@@ -2460,12 +2537,12 @@ mod encrypt {
 			let b = ecdh_key(&crypto).await;
 			let bytes =
 				seal_for(&crypto, &[(b"a", &a), (b"b", &b)], b"secret", b"").await;
-			let mut encrypt = CoseEncrypt::from_slice(&bytes).unwrap();
+			let mut encrypt = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
 			encrypt.recipients[0].unprotected.key_id = b"b".to_vec();
 			encrypt.recipients[1].unprotected.key_id = b"a".to_vec();
 
 			let result =
-				open(&crypto, &encrypt.to_vec().unwrap(), b"a", &a, b"").await;
+				open(&crypto, &encrypt.to_tagged_vec().unwrap(), b"a", &a, b"").await;
 
 			assert!(matches!(result, Err(CoseError::DecryptFailed)));
 		});
@@ -2491,7 +2568,7 @@ mod encrypt {
 			let crypto = crypto();
 			let a = ecdh_key(&crypto).await;
 			let bytes = seal_for(&crypto, &[(b"a", &a)], b"secret", b"").await;
-			let mut encrypt = CoseEncrypt::from_slice(&bytes).unwrap();
+			let mut encrypt = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
 			let mut header = encrypt.protected.header.clone();
 			header.rest = vec![(
 				Label::Int(16),
@@ -2500,7 +2577,7 @@ mod encrypt {
 			encrypt.protected = unencoded(header);
 
 			let result =
-				open(&crypto, &encrypt.to_vec().unwrap(), b"a", &a, b"").await;
+				open(&crypto, &encrypt.to_tagged_vec().unwrap(), b"a", &a, b"").await;
 
 			assert!(matches!(result, Err(CoseError::UnsupportedVersion(2))));
 		});
@@ -2514,13 +2591,13 @@ mod encrypt {
 			let bytes = seal_for(&crypto, &[(b"a", &a)], b"secret", b"").await;
 
 			for alg in [iana::Algorithm::A128GCM, iana::Algorithm::ChaCha20Poly1305] {
-				let mut encrypt = CoseEncrypt::from_slice(&bytes).unwrap();
+				let mut encrypt = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
 				let mut header = encrypt.protected.header.clone();
 				header.alg = Some(Algorithm::Assigned(alg));
 				encrypt.protected = unencoded(header);
 
 				let result =
-					open(&crypto, &encrypt.to_vec().unwrap(), b"a", &a, b"").await;
+					open(&crypto, &encrypt.to_tagged_vec().unwrap(), b"a", &a, b"").await;
 
 				assert!(
 					matches!(result, Err(CoseError::UnsupportedAlgorithm)),
@@ -2544,12 +2621,12 @@ mod encrypt {
 				iana::Algorithm::A256KW,
 				iana::Algorithm::Direct,
 			] {
-				let mut encrypt = CoseEncrypt::from_slice(&bytes).unwrap();
+				let mut encrypt = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
 				encrypt.recipients[0].protected =
 					unencoded(HeaderBuilder::new().algorithm(alg).build());
 
 				let result =
-					open(&crypto, &encrypt.to_vec().unwrap(), b"a", &a, b"").await;
+					open(&crypto, &encrypt.to_tagged_vec().unwrap(), b"a", &a, b"").await;
 
 				assert!(
 					matches!(result, Err(CoseError::UnsupportedAlgorithm)),
@@ -2565,13 +2642,13 @@ mod encrypt {
 			let crypto = crypto();
 			let a = ecdh_key(&crypto).await;
 			let bytes = seal_for(&crypto, &[(b"a", &a)], b"secret", b"").await;
-			let mut encrypt = CoseEncrypt::from_slice(&bytes).unwrap();
+			let mut encrypt = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
 			encrypt.recipients[0].protected = unencoded(Header::default());
 			encrypt.recipients[0].unprotected.alg =
 				Some(Algorithm::Assigned(iana::Algorithm::ECDH_ES_A256KW));
 
 			let result =
-				open(&crypto, &encrypt.to_vec().unwrap(), b"a", &a, b"").await;
+				open(&crypto, &encrypt.to_tagged_vec().unwrap(), b"a", &a, b"").await;
 
 			assert!(matches!(result, Err(CoseError::UnsupportedAlgorithm)));
 		});
@@ -2603,7 +2680,7 @@ mod encrypt {
 			];
 
 			for (name, value) in cases {
-				let mut encrypt = CoseEncrypt::from_slice(&bytes).unwrap();
+				let mut encrypt = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
 				match value {
 					Some(value) => set_ephemeral(&mut encrypt.recipients[0], value),
 					None => encrypt.recipients[0]
@@ -2613,7 +2690,7 @@ mod encrypt {
 				}
 
 				let result =
-					open(&crypto, &encrypt.to_vec().unwrap(), b"a", &a, b"").await;
+					open(&crypto, &encrypt.to_tagged_vec().unwrap(), b"a", &a, b"").await;
 
 				assert!(matches!(result, Err(CoseError::Invalid(_))), "{name}");
 			}
@@ -2631,14 +2708,14 @@ mod encrypt {
 				(-2, Value::Bytes(vec![1; 32])),
 				(-3, Value::Bytes(vec![2; 32])),
 			]);
-			let mut encrypt = CoseEncrypt::from_slice(&bytes).unwrap();
+			let mut encrypt = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
 			set_ephemeral(
 				&mut encrypt.recipients[0],
 				secp256k1.to_cbor_value().unwrap(),
 			);
 
 			let result =
-				open(&crypto, &encrypt.to_vec().unwrap(), b"a", &a, b"").await;
+				open(&crypto, &encrypt.to_tagged_vec().unwrap(), b"a", &a, b"").await;
 
 			assert!(matches!(result, Err(CoseError::UnsupportedKey)));
 		});
@@ -2652,11 +2729,11 @@ mod encrypt {
 			let bytes = seal_for(&crypto, &[(b"a", &a)], b"secret", b"").await;
 			let mut okp = p256_key();
 			okp.kty = KeyType::Assigned(iana::KeyType::OKP);
-			let mut encrypt = CoseEncrypt::from_slice(&bytes).unwrap();
+			let mut encrypt = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
 			set_ephemeral(&mut encrypt.recipients[0], okp.to_cbor_value().unwrap());
 
 			let result =
-				open(&crypto, &encrypt.to_vec().unwrap(), b"a", &a, b"").await;
+				open(&crypto, &encrypt.to_tagged_vec().unwrap(), b"a", &a, b"").await;
 
 			assert!(matches!(result, Err(CoseError::UnsupportedKey)));
 		});
@@ -2668,11 +2745,11 @@ mod encrypt {
 			let crypto = crypto();
 			let a = ecdh_key(&crypto).await;
 			let bytes = seal_for(&crypto, &[(b"a", &a)], b"secret", b"").await;
-			let mut encrypt = CoseEncrypt::from_slice(&bytes).unwrap();
+			let mut encrypt = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
 			encrypt.recipients[0].ciphertext = None;
 
 			let result =
-				open(&crypto, &encrypt.to_vec().unwrap(), b"a", &a, b"").await;
+				open(&crypto, &encrypt.to_tagged_vec().unwrap(), b"a", &a, b"").await;
 
 			assert!(matches!(result, Err(CoseError::Invalid(_))));
 		});
@@ -2686,11 +2763,11 @@ mod encrypt {
 			let bytes = seal_for(&crypto, &[(b"a", &a)], b"secret", b"").await;
 
 			for len in [0, 11, 13, 16] {
-				let mut encrypt = CoseEncrypt::from_slice(&bytes).unwrap();
+				let mut encrypt = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
 				encrypt.unprotected.iv = vec![0; len];
 
 				let result =
-					open(&crypto, &encrypt.to_vec().unwrap(), b"a", &a, b"").await;
+					open(&crypto, &encrypt.to_tagged_vec().unwrap(), b"a", &a, b"").await;
 
 				assert!(matches!(result, Err(CoseError::Invalid(_))), "{len} bytes");
 			}
@@ -2703,11 +2780,11 @@ mod encrypt {
 			let crypto = crypto();
 			let a = ecdh_key(&crypto).await;
 			let bytes = seal_for(&crypto, &[(b"a", &a)], b"secret", b"").await;
-			let mut encrypt = CoseEncrypt::from_slice(&bytes).unwrap();
+			let mut encrypt = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
 			encrypt.ciphertext = None;
 
 			let result =
-				open(&crypto, &encrypt.to_vec().unwrap(), b"a", &a, b"").await;
+				open(&crypto, &encrypt.to_tagged_vec().unwrap(), b"a", &a, b"").await;
 
 			assert!(matches!(result, Err(CoseError::Invalid(_))));
 		});
@@ -2796,7 +2873,7 @@ async fn signed_sign1(
 		.sign(SignAlg::Es256, &key.private, &sign1.tbs_data(&[]))
 		.await
 		.unwrap();
-	sign1.to_vec().unwrap()
+	sign1.to_tagged_vec().unwrap()
 }
 
 /// A signed `COSE_Sign1` with ES256 and `typ` as its typ.
@@ -2914,7 +2991,7 @@ fn raw_encrypt0(
 	if let Some(ciphertext) = ciphertext {
 		builder = builder.ciphertext(ciphertext);
 	}
-	builder.build().to_vec().unwrap()
+	builder.build().to_tagged_vec().unwrap()
 }
 
 fn a256gcm() -> Header {
@@ -3020,7 +3097,7 @@ async fn open_by_hand(
 	key: &RawKeyPair,
 	external_aad: &[u8],
 ) -> (Vec<u8>, Vec<u8>) {
-	let message = CoseEncrypt::from_slice(bytes).unwrap();
+	let message = CoseEncrypt::from_tagged_slice(bytes).unwrap();
 	let entry = &message.recipients[index];
 
 	let PublicKey::Ec2(curve, ephemeral) = ephemeral_of(entry);
@@ -3092,4 +3169,57 @@ fn unencoded(header: Header) -> ProtectedHeader {
 		original_data: None,
 		header,
 	}
+}
+
+/// One of each message type, as the create functions write them.
+async fn one_of_each(
+	crypto: &TestCrypto,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+	let key = key(crypto).await;
+	let a = ecdh_key(crypto).await;
+	let sign =
+		create_sign(crypto, Typ::StepV1, vec![], vec![], &[signer(b"a", &key)])
+			.await
+			.unwrap();
+	let sign1 = create_sign1(
+		crypto,
+		SignAlg::Es256,
+		Typ::DataV1,
+		vec![],
+		vec![],
+		&key.private,
+	)
+	.await
+	.unwrap();
+	let encrypt = seal_for(crypto, &[(b"a", &a)], b"secret", b"").await;
+	let encrypt0 = seal(crypto, b"secret", b"").await;
+	(sign, sign1, encrypt, encrypt0)
+}
+
+fn untagged_sign(bytes: &[u8]) -> Vec<u8> {
+	CoseSign::from_tagged_slice(bytes)
+		.unwrap()
+		.to_vec()
+		.unwrap()
+}
+
+fn untagged_sign1(bytes: &[u8]) -> Vec<u8> {
+	CoseSign1::from_tagged_slice(bytes)
+		.unwrap()
+		.to_vec()
+		.unwrap()
+}
+
+fn untagged_encrypt(bytes: &[u8]) -> Vec<u8> {
+	CoseEncrypt::from_tagged_slice(bytes)
+		.unwrap()
+		.to_vec()
+		.unwrap()
+}
+
+fn untagged_encrypt0(bytes: &[u8]) -> Vec<u8> {
+	CoseEncrypt0::from_tagged_slice(bytes)
+		.unwrap()
+		.to_vec()
+		.unwrap()
 }

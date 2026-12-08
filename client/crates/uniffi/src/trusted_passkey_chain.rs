@@ -299,7 +299,7 @@ pub struct UnverifiedPasskey {
 
 #[cfg(test)]
 mod tests {
-	use coset::{CborSerializable, CoseEncrypt};
+	use coset::{CoseEncrypt, TaggedCborSerializable};
 
 	use super::*;
 	use crate::session_keys::encrypt_for_account_recipients;
@@ -712,14 +712,14 @@ mod tests {
 	}
 
 	fn with_changed_wrapped_key(bytes: &[u8], kid: &[u8]) -> Vec<u8> {
-		let mut encrypt = CoseEncrypt::from_slice(bytes).unwrap();
+		let mut encrypt = CoseEncrypt::from_tagged_slice(bytes).unwrap();
 		let recipient = encrypt
 			.recipients
 			.iter_mut()
 			.find(|r| r.unprotected.key_id == kid)
 			.expect("no recipient for this kid");
 		recipient.ciphertext.as_mut().unwrap()[0] ^= 1;
-		encrypt.to_vec().unwrap()
+		encrypt.to_tagged_vec().unwrap()
 	}
 
 	// The only call to `unverified_passkeys`, so dropping its `Result` changes

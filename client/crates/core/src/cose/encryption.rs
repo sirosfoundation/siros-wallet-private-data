@@ -2,7 +2,8 @@ use coset::{
 	AsCborValue, CborSerializable, CoseEncrypt, CoseEncrypt0,
 	CoseEncrypt0Builder, CoseEncryptBuilder, CoseKdfContextBuilder, CoseKey,
 	CoseRecipient, CoseRecipientBuilder, EncryptionContext, HeaderBuilder,
-	ProtectedHeader, SuppPubInfo, enc_structure_data, iana,
+	ProtectedHeader, SuppPubInfo, TaggedCborSerializable, enc_structure_data,
+	iana,
 };
 
 use crate::{
@@ -63,7 +64,7 @@ pub async fn encrypt0<C: Crypto>(
 
 	let result = builder
 		.build()
-		.to_vec()
+		.to_tagged_vec()
 		.map_err(|_| CoseError::Invalid("failed building encrypt0"))?;
 
 	Ok(result)
@@ -76,7 +77,7 @@ pub async fn decrypt0<C: Crypto>(
 	key: &[u8],
 	external_aad: &[u8],
 ) -> Result<Vec<u8>> {
-	let cose_encrypt0 = CoseEncrypt0::from_slice(bytes)
+	let cose_encrypt0 = CoseEncrypt0::from_tagged_slice(bytes)
 		.map_err(|_| CoseError::Invalid("not a COSE_Encrypt0"))?;
 
 	check_typ(&cose_encrypt0.protected.header, typ)?;
@@ -158,7 +159,7 @@ pub async fn encrypt<C: Crypto>(
 
 	builder
 		.build()
-		.to_vec()
+		.to_tagged_vec()
 		.map_err(|_| CoseError::Invalid("encode failed"))
 }
 
@@ -170,7 +171,7 @@ pub async fn decrypt<C: Crypto>(
 	private_key: &[u8],
 	external_aad: &[u8],
 ) -> Result<Vec<u8>> {
-	let cose_encrypt = CoseEncrypt::from_slice(bytes)
+	let cose_encrypt = CoseEncrypt::from_tagged_slice(bytes)
 		.map_err(|_| CoseError::Invalid("not a COSE_Encrypt"))?;
 
 	check_typ(&cose_encrypt.protected.header, typ)?;

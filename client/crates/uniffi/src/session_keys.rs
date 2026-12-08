@@ -287,7 +287,7 @@ mod tests {
 	use std::time::{SystemTime, UNIX_EPOCH};
 
 	use coset::cbor::value::Value;
-	use coset::{CborSerializable, CoseEncrypt, CoseSign1, Label, iana};
+	use coset::{CoseEncrypt, CoseSign1, Label, TaggedCborSerializable, iana};
 
 	use super::*;
 
@@ -1168,7 +1168,7 @@ mod tests {
 
 	/// The kid of every recipient in a `COSE_Encrypt`, sorted.
 	fn recipient_kids(bytes: &[u8]) -> Vec<Vec<u8>> {
-		let encrypt = CoseEncrypt::from_slice(bytes).unwrap();
+		let encrypt = CoseEncrypt::from_tagged_slice(bytes).unwrap();
 		sorted(
 			encrypt
 				.recipients
@@ -1180,7 +1180,7 @@ mod tests {
 
 	/// The throwaway public key in the recipient entry for `kid`.
 	fn ephemeral_key(bytes: &[u8], kid: &[u8]) -> Value {
-		let encrypt = CoseEncrypt::from_slice(bytes).unwrap();
+		let encrypt = CoseEncrypt::from_tagged_slice(bytes).unwrap();
 		let recipient = encrypt
 			.recipients
 			.iter()
@@ -1197,7 +1197,7 @@ mod tests {
 	}
 
 	fn with_ephemeral_key(bytes: &[u8], kid: &[u8], key: Value) -> Vec<u8> {
-		let mut encrypt = CoseEncrypt::from_slice(bytes).unwrap();
+		let mut encrypt = CoseEncrypt::from_tagged_slice(bytes).unwrap();
 		let recipient = encrypt
 			.recipients
 			.iter_mut()
@@ -1210,24 +1210,24 @@ mod tests {
 			.find(|(label, _)| *label == ephemeral_label())
 			.expect("no ephemeral key");
 		entry.1 = key;
-		encrypt.to_vec().unwrap()
+		encrypt.to_tagged_vec().unwrap()
 	}
 
 	fn with_changed_wrapped_key(bytes: &[u8], kid: &[u8]) -> Vec<u8> {
-		let mut encrypt = CoseEncrypt::from_slice(bytes).unwrap();
+		let mut encrypt = CoseEncrypt::from_tagged_slice(bytes).unwrap();
 		let recipient = encrypt
 			.recipients
 			.iter_mut()
 			.find(|r| r.unprotected.key_id == kid)
 			.expect("no recipient for this kid");
 		recipient.ciphertext.as_mut().unwrap()[0] ^= 1;
-		encrypt.to_vec().unwrap()
+		encrypt.to_tagged_vec().unwrap()
 	}
 
 	fn with_changed_ciphertext(bytes: &[u8]) -> Vec<u8> {
-		let mut encrypt = CoseEncrypt::from_slice(bytes).unwrap();
+		let mut encrypt = CoseEncrypt::from_tagged_slice(bytes).unwrap();
 		encrypt.ciphertext.as_mut().unwrap()[0] ^= 1;
-		encrypt.to_vec().unwrap()
+		encrypt.to_tagged_vec().unwrap()
 	}
 
 	fn ephemeral_label() -> Label {
@@ -1235,22 +1235,22 @@ mod tests {
 	}
 
 	fn with_changed_signature(envelope: &[u8]) -> Vec<u8> {
-		let mut sign1 = CoseSign1::from_slice(envelope).unwrap();
+		let mut sign1 = CoseSign1::from_tagged_slice(envelope).unwrap();
 		sign1.signature[0] ^= 1;
-		sign1.to_vec().unwrap()
+		sign1.to_tagged_vec().unwrap()
 	}
 
 	/// Replaces the step hash header, or drops it for `None`. Breaks the
 	/// signature too, but the header is read first.
 	fn with_step_hash_header(envelope: &[u8], value: Option<Value>) -> Vec<u8> {
-		let mut sign1 = CoseSign1::from_slice(envelope).unwrap();
+		let mut sign1 = CoseSign1::from_tagged_slice(envelope).unwrap();
 		sign1.protected.original_data = None;
 		let rest = &mut sign1.protected.header.rest;
 		rest.retain(|(label, _)| *label != Label::Int(STEP_HASH_HEADER));
 		if let Some(value) = value {
 			rest.push((Label::Int(STEP_HASH_HEADER), value));
 		}
-		sign1.to_vec().unwrap()
+		sign1.to_tagged_vec().unwrap()
 	}
 
 	/// Step hash headers the reader must refuse before looking at the chain.

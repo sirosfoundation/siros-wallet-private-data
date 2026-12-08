@@ -1,6 +1,7 @@
 use coset::{
-	CborSerializable, CoseSign, CoseSign1, CoseSign1Builder, CoseSignBuilder,
-	CoseSignature, CoseSignatureBuilder, HeaderBuilder, cbor::value::Value,
+	CoseSign, CoseSign1, CoseSign1Builder, CoseSignBuilder, CoseSignature,
+	CoseSignatureBuilder, HeaderBuilder, TaggedCborSerializable,
+	cbor::value::Value,
 };
 
 use crate::{
@@ -51,15 +52,17 @@ pub async fn create_sign<C: Crypto>(
 		sign.signatures.push(signature);
 	}
 
+	// tagged, so the bytes say what they are on their own
 	sign
-		.to_vec()
+		.to_tagged_vec()
 		.map_err(|_| CoseError::Invalid("encode failed"))
 }
 
 /// Checks `typ` and each signature's `alg`, not the signatures themselves:
-/// the keys to check them with are usually in the payload.
+/// the keys to check them with are usually in the payload. Only the tagged
+/// form is accepted, so a step has one encoding.
 pub fn parse_sign(bytes: &[u8], typ: Typ) -> Result<CoseSign> {
-	let sign = CoseSign::from_slice(bytes)
+	let sign = CoseSign::from_tagged_slice(bytes)
 		.map_err(|_| CoseError::Invalid("not a COSE_Sign"))?;
 	check_typ(&sign.protected.header, typ)?;
 
@@ -103,13 +106,13 @@ pub async fn create_sign1<C: Crypto>(
 	sign1.signature = crypto.sign(alg, private_key, &tbs).await?;
 
 	sign1
-		.to_vec()
+		.to_tagged_vec()
 		.map_err(|_| CoseError::Invalid("encode failed"))
 }
 
 /// Checks `typ` and `alg`, not the signature: see `parse_sign`.
 pub fn parse_sign1(bytes: &[u8], typ: Typ) -> Result<CoseSign1> {
-	let sign1 = CoseSign1::from_slice(bytes)
+	let sign1 = CoseSign1::from_tagged_slice(bytes)
 		.map_err(|_| CoseError::Invalid("not a COSE_Sign1"))?;
 
 	check_typ(&sign1.protected.header, typ)?;
