@@ -26,11 +26,42 @@ pub(super) fn protected(
 	builder.build()
 }
 
+/// Only an exact match is accepted. A refused typ is an unknown version when
+/// it's the same media type with another `v=` number, so a client can tell
+/// "update the app" from "not an object of this kind".
 pub(super) fn check_typ(header: &Header, typ: Typ) -> Result<()> {
 	match header_value(header, TYP) {
 		Some(Value::Text(text)) if text == typ.as_str() => Ok(()),
+		Some(Value::Text(text)) => match other_version(text, typ) {
+			Some(version) => Err(CoseError::UnsupportedVersion(version)),
+			None => Err(CoseError::UnsupportedTyp),
+		},
 		_ => Err(CoseError::UnsupportedTyp),
 	}
+}
+
+/// The version `text` names, if it's `typ`'s media type with a different
+/// `v=` number.
+fn other_version(text: &str, typ: Typ) -> Option<u8> {
+	let (media_type, version) = media_type_and_version(text)?;
+	let (expected_type, expected_version) = media_type_and_version(typ.as_str())?;
+	if media_type != expected_type {
+		return None;
+	}
+
+	let version: u8 = version.parse().ok()?;
+	let expected: u8 = expected_version.parse().ok()?;
+	(version != expected).then_some(version)
+}
+
+fn media_type_and_version(text: &str) -> Option<(&str, &str)> {
+	let mut parts = text.split(';').map(str::trim);
+	let media_type = parts.next()?;
+	let version = parts.next()?.strip_prefix("v=")?.trim();
+	if parts.next().is_some() {
+		return None;
+	}
+	Some((media_type, version))
 }
 
 pub(super) fn check_sign_alg(header: &Header) -> Result<SignAlg> {

@@ -9,7 +9,7 @@ use coset::{
 use crate::{
 	cose::{
 		self,
-		keys::{PublicKey, from_cose_key, to_cose_key},
+		keys::{Key, RecipientKey, SigningKey, from_cose_key, to_cose_key},
 		resources::{CoseError, Typ},
 	},
 	deps::{clock::Clock, crypto::Crypto},
@@ -46,8 +46,8 @@ impl Permit {
 		// 1. assemble the permit data
 		let data = PermitData {
 			credential_id: signer.id().to_vec(),
-			signing_public_key: keys.signing_public_key(),
-			ecdh_public_key: keys.ecdh_public_key(),
+			signing_key: keys.signing_key()?,
+			recipient_key: keys.recipient_key()?,
 			expires_at: clock.now().saturating_add(valid_for_secs),
 		};
 
@@ -97,16 +97,12 @@ impl Permit {
 			));
 		};
 
-		cose::signing::verify_sign1(
-			crypto,
-			&sign1,
-			passkey.chain_signing_public_key(),
-		)
-		.await
-		.map_err(|e| match e {
-			CoseError::BadSignature => Error::InvalidPermit("bad signature"),
-			other => other.into(),
-		})?;
+		cose::signing::verify_sign1(crypto, &sign1, passkey.chain_signing_key())
+			.await
+			.map_err(|e| match e {
+				CoseError::BadSignature => Error::InvalidPermit("bad signature"),
+				other => other.into(),
+			})?;
 
 		Ok(data)
 	}
@@ -126,12 +122,17 @@ impl Permit {
 		PermitData::from_sign1(&parse(&self.bytes)?)
 	}
 
-	/// Whether this permit is for `keys`: both its public keys are theirs.
+	/// Whether this permit is for `keys`: both its keys, with their algs, are
+	/// theirs.
 	pub fn matches(&self, keys: &Keys) -> Result<bool> {
 		let data = self.data()?;
+		let signing = keys.signing_key()?;
+		let recipient = keys.recipient_key()?;
 		Ok(
-			data.signing_public_key == keys.signing_public_key()
-				&& data.ecdh_public_key == keys.ecdh_public_key(),
+			data.signing_key.public() == signing.public()
+				&& data.signing_key.alg() == signing.alg()
+				&& data.recipient_key.public() == recipient.public()
+				&& data.recipient_key.alg() == recipient.alg(),
 		)
 	}
 
@@ -150,18 +151,24 @@ impl Permit {
 	}
 }
 
+/// A permit from an unknown version says so; anything else that isn't a
+/// permit is just invalid.
 fn parse(bytes: &[u8]) -> Result<coset::CoseSign1> {
-	cose::signing::parse_sign1(bytes, Typ::PermitV1)
-		.map_err(|_| Error::InvalidPermit("not a permit"))
+	cose::signing::parse_sign1(bytes, Typ::PermitV1).map_err(|e| match e {
+		CoseError::UnsupportedVersion(version) => {
+			Error::UnsupportedVersion(version)
+		}
+		_ => Error::InvalidPermit("not a permit"),
+	})
 }
 
 pub struct PermitData {
 	/// The credential ID of the passkey.
 	credential_id: Vec<u8>,
 	/// The session's public signing key.
-	signing_public_key: PublicKey,
-	/// The session's public ECDH key.
-	ecdh_public_key: PublicKey,
+	signing_key: SigningKey,
+	/// The session's public key that objects are encrypted to.
+	recipient_key: RecipientKey,
 	/// Expiration time of the permit.
 	expires_at: u64,
 }
@@ -171,12 +178,12 @@ impl PermitData {
 		&self.credential_id
 	}
 
-	pub fn signing_public_key(&self) -> &PublicKey {
-		&self.signing_public_key
+	pub fn signing_key(&self) -> &SigningKey {
+		&self.signing_key
 	}
 
-	pub fn ecdh_public_key(&self) -> &PublicKey {
-		&self.ecdh_public_key
+	pub fn recipient_key(&self) -> &RecipientKey {
+		&self.recipient_key
 	}
 
 	/// Unix time in seconds after which writers stop using the permit.
@@ -237,20 +244,20 @@ impl PermitData {
 		}
 
 		// RFC 8747: cnf is a map, with the key under 1 (COSE_Key)
-		let signing_public_key = match cnf {
+		let signing_key = match cnf {
 			Some(Value::Map(entries)) => match entries.as_slice() {
-				[(label, key)] if *label == Value::from(1) => public_key(key.clone())?,
+				[(label, key)] if *label == Value::from(1) => read_key(key.clone())?,
 				_ => return Err(Error::InvalidPermit("cnf must hold one COSE_Key")),
 			},
 			_ => return Err(Error::InvalidPermit("no cnf")),
 		};
-		let ecdh_public_key =
-			public_key(ecdh.ok_or(Error::InvalidPermit("no ECDH key"))?)?;
+		let recipient_key =
+			read_key(ecdh.ok_or(Error::InvalidPermit("no ECDH key"))?)?;
 
 		Ok(Self {
 			credential_id,
-			signing_public_key,
-			ecdh_public_key,
+			signing_key,
+			recipient_key,
 			expires_at,
 		})
 	}
@@ -264,25 +271,24 @@ impl PermitData {
 			.expiration_time(Timestamp::WholeSeconds(expires_at))
 			.claim(
 				iana::CwtClaimName::Cnf,
-				Value::Map(vec![(
-					Value::from(1),
-					cose_key_value(&self.signing_public_key)?,
-				)]),
+				Value::Map(vec![(Value::from(1), cose_key_value(&self.signing_key)?)]),
 			)
-			.private_claim(ECDH_KEY_CLAIM, cose_key_value(&self.ecdh_public_key)?)
+			.private_claim(ECDH_KEY_CLAIM, cose_key_value(&self.recipient_key)?)
 			.build();
 
 		Ok(claims)
 	}
 }
 
-fn cose_key_value(key: &PublicKey) -> Result<Value> {
+fn cose_key_value<K: Key>(key: &K) -> Result<Value> {
 	to_cose_key(key)?
 		.to_cbor_value()
 		.map_err(|_| Error::Internal("can't encode a COSE_Key".into()))
 }
 
-fn public_key(value: Value) -> Result<PublicKey> {
+/// The `COSE_Key`'s `alg` decides which kind of key it is, so a signing key
+/// can't be read as a recipient key or the other way round.
+fn read_key<K: Key>(value: Value) -> Result<K> {
 	let key = CoseKey::from_cbor_value(value)
 		.map_err(|_| Error::InvalidPermit("not a COSE_Key"))?;
 

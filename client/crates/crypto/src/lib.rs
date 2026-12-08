@@ -10,7 +10,9 @@ use p256::{PublicKey, SecretKey};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use sha2::Sha256;
-use siros_wallet_private_data::deps::crypto::{Crypto, CryptoError, RawKeyPair};
+use siros_wallet_private_data::deps::crypto::{
+	Crypto, CryptoError, RawKeyPair,
+};
 
 type Result<T> = std::result::Result<T, CryptoError>;
 

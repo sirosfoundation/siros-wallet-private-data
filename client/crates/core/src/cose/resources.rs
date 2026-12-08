@@ -32,9 +32,12 @@ impl Typ {
 pub enum CoseError {
 	#[error("invalid COSE: {0}")]
 	Invalid(&'static str),
-	/// Also what an unknown version looks like, since `typ` carries it.
+	/// Also what an unknown kind of object looks like.
 	#[error("unsupported typ")]
 	UnsupportedTyp,
+	/// The right kind of object, from a version this code doesn't know.
+	#[error("unsupported version: {0}")]
+	UnsupportedVersion(u8),
 	#[error("unsupported algorithm")]
 	UnsupportedAlgorithm,
 	#[error("unsupported key type or curve")]

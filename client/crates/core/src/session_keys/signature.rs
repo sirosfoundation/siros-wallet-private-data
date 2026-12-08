@@ -4,7 +4,6 @@ use coset::Label;
 use crate::{
 	cose::{
 		self, header_value,
-		keys::PublicKey,
 		resources::{PAYLOAD_HASH_ALG, Typ},
 		signing::{check_hash_envelope, verify_sign1},
 	},
@@ -118,7 +117,7 @@ pub async fn verify<C: Crypto>(
 
 	check_hash_envelope(&sign1, &hash)?;
 
-	verify_sign1(crypto, &sign1, permit_data.signing_public_key()).await?;
+	verify_sign1(crypto, &sign1, permit_data.signing_key()).await?;
 
 	Ok((permit_data, step_hash))
 }

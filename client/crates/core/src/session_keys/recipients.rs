@@ -1,5 +1,5 @@
 use crate::{
-	algorithms::{EncryptAlg, KeyAgreementAlg},
+	algorithms::{Alg, EncryptAlg},
 	cose::{self, encryption::Recipient, resources::Typ},
 	deps::{clock::Clock, crypto::Crypto},
 	hash::Hash,
@@ -34,7 +34,7 @@ pub async fn encrypt_for_account_recipients<C: Crypto, K: Clock>(
 
 	let passkeys = chain.trusted_passkeys()?.iter().map(|passkey| Recipient {
 		kid: passkey.credential_id(),
-		public_key: passkey.ecdh_public_key(),
+		key: passkey.recipient_key(),
 	});
 
 	let sessions =
@@ -43,7 +43,7 @@ pub async fn encrypt_for_account_recipients<C: Crypto, K: Clock>(
 			.zip(&permit_kids)
 			.map(|((_, data), kid)| Recipient {
 				kid,
-				public_key: data.ecdh_public_key(),
+				key: data.recipient_key(),
 			});
 
 	let recipients: Vec<Recipient> = passkeys.chain(sessions).collect();
@@ -51,7 +51,6 @@ pub async fn encrypt_for_account_recipients<C: Crypto, K: Clock>(
 	let result = cose::encryption::encrypt(
 		crypto,
 		EncryptAlg::CURRENT,
-		KeyAgreementAlg::CURRENT,
 		Typ::EncryptedV1,
 		&recipients,
 		plaintext,

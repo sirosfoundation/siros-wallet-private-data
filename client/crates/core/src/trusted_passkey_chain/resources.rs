@@ -79,6 +79,9 @@ impl From<CoseError> for Error {
 			CoseError::DecryptFailed => Self::InvalidInput("can't decrypt"),
 			CoseError::NoRecipient => Self::InvalidInput("no entry for this session"),
 			CoseError::UnsupportedTyp => Self::InvalidInput("unsupported typ"),
+			CoseError::UnsupportedVersion(version) => {
+				Self::UnsupportedVersion(version)
+			}
 			CoseError::UnsupportedAlgorithm => {
 				Self::InvalidInput("unsupported algorithm")
 			}

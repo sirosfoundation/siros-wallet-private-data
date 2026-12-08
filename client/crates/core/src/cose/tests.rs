@@ -9,7 +9,11 @@ use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 
 use super::{
 	encryption::{Recipient, decrypt, decrypt0, encrypt, encrypt0, kek},
-	keys::{PublicKey, from_cose_key, to_cose_key},
+	keys::{
+		Key, PublicKey, RecipientKey, SigningKey, ec2_from_cose_key,
+		ec2_to_cose_key, from_cose_key, generate_recipient_key,
+		generate_signing_key, to_cose_key,
+	},
 	resources::{CoseError, PAYLOAD_HASH_ALG, Typ},
 	signing::{
 		Signer, check_hash_envelope, create_hash_envelope, create_sign,
@@ -18,7 +22,7 @@ use super::{
 	utils::header_value,
 };
 use crate::{
-	algorithms::{Curve, EncryptAlg, KeyAgreementAlg, SignAlg},
+	algorithms::{Alg, Curve, EncryptAlg, KeyAgreementAlg, SignAlg},
 	deps::{
 		crypto::{Crypto, RawKeyPair},
 		test_crypto::TestCrypto,
@@ -198,6 +202,8 @@ mod sign1 {
 		});
 	}
 
+	/// Only an exact match is accepted, and a near miss isn't a version
+	/// either: it's just not an object of this kind.
 	#[test]
 	fn refuses_a_typ_that_isnt_written_exactly() {
 		pollster::block_on(async {
@@ -205,19 +211,69 @@ mod sign1 {
 			let key = key(&crypto).await;
 			let variants = [
 				"application/wallet-data+cose;v=1",
-				"application/wallet-data+cose; v=2",
 				"application/wallet-data+cose",
 				"Application/Wallet-Data+COSE; v=1",
 				"application/wallet-data+cose; v=1 ",
+				" application/wallet-data+cose; v=1",
+				"application/wallet-data+cose; v=01",
+				"application/wallet-data+cose; v=1; v=2",
 				"wallet-data-v1",
 			];
 			for typ in variants {
-				let protected = HeaderBuilder::new()
-					.algorithm(iana::Algorithm::ES256)
-					.value(16, Value::Text(typ.into()))
-					.build();
-				let bytes =
-					signed_sign1(&crypto, protected, Header::default(), &key).await;
+				let bytes = sign1_with_typ(&crypto, typ, &key).await;
+
+				let result = parse_sign1(&bytes, Typ::DataV1);
+
+				assert!(matches!(result, Err(CoseError::UnsupportedTyp)), "{typ:?}");
+			}
+		});
+	}
+
+	/// The same media type with another version number, so the caller can
+	/// tell an update is needed.
+	#[test]
+	fn refuses_another_version_as_an_unsupported_version() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let key = key(&crypto).await;
+			let cases = [
+				("application/wallet-data+cose; v=2", 2),
+				("application/wallet-data+cose; v=0", 0),
+				("application/wallet-data+cose; v=255", 255),
+				("application/wallet-data+cose;v=2", 2),
+				("application/wallet-data+cose ;  v=3 ", 3),
+			];
+			for (typ, version) in cases {
+				let bytes = sign1_with_typ(&crypto, typ, &key).await;
+
+				let result = parse_sign1(&bytes, Typ::DataV1);
+
+				assert!(
+					matches!(result, Err(CoseError::UnsupportedVersion(v)) if v == version),
+					"{typ:?}"
+				);
+			}
+		});
+	}
+
+	/// Only a number that fits is a version; another media type at any
+	/// version is still the wrong kind of object.
+	#[test]
+	fn a_version_needs_the_same_media_type_and_a_number() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let key = key(&crypto).await;
+			let variants = [
+				"application/wallet-data+cose; v=256",
+				"application/wallet-data+cose; v=-1",
+				"application/wallet-data+cose; v=two",
+				"application/wallet-data+cose; v=",
+				"application/wallet-data+cose; version=2",
+				"application/wallet-step+cose; v=2",
+				"application/wallet-data+cose; v=2; x=1",
+			];
+			for typ in variants {
+				let bytes = sign1_with_typ(&crypto, typ, &key).await;
 
 				let result = parse_sign1(&bytes, Typ::DataV1);
 
@@ -483,14 +539,10 @@ mod sign1 {
 			let key = key(&crypto).await;
 			let sign = create_sign(
 				&crypto,
-				SignAlg::Es256,
 				Typ::DataV1,
 				vec![],
 				vec![],
-				&[Signer {
-					kid: b"a",
-					private_key: &key.private,
-				}],
+				&[signer(b"a", &key)],
 			)
 			.await
 			.unwrap();
@@ -519,20 +571,10 @@ mod sign {
 			let b = key(&crypto).await;
 			let bytes = create_sign(
 				&crypto,
-				SignAlg::Es256,
 				Typ::StepV1,
 				vec![],
 				b"payload".to_vec(),
-				&[
-					Signer {
-						kid: b"a",
-						private_key: &a.private,
-					},
-					Signer {
-						kid: b"b",
-						private_key: &b.private,
-					},
-				],
+				&[signer(b"a", &a), signer(b"b", &b)],
 			)
 			.await
 			.unwrap();
@@ -557,19 +599,10 @@ mod sign {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = key(&crypto).await;
-			let bytes = create_sign(
-				&crypto,
-				SignAlg::Es256,
-				Typ::StepV1,
-				vec![],
-				vec![],
-				&[Signer {
-					kid: b"a",
-					private_key: &a.private,
-				}],
-			)
-			.await
-			.unwrap();
+			let bytes =
+				create_sign(&crypto, Typ::StepV1, vec![], vec![], &[signer(b"a", &a)])
+					.await
+					.unwrap();
 
 			let sign = CoseSign::from_slice(&bytes).unwrap();
 
@@ -597,14 +630,10 @@ mod sign {
 			let a = key(&crypto).await;
 			let bytes = create_sign(
 				&crypto,
-				SignAlg::Es256,
 				Typ::StepV1,
 				vec![],
 				b"payload".to_vec(),
-				&[Signer {
-					kid: b"a",
-					private_key: &a.private,
-				}],
+				&[signer(b"a", &a)],
 			)
 			.await
 			.unwrap();
@@ -633,20 +662,10 @@ mod sign {
 			let b = key(&crypto).await;
 			let bytes = create_sign(
 				&crypto,
-				SignAlg::Es256,
 				Typ::StepV1,
 				vec![],
 				vec![],
-				&[
-					Signer {
-						kid: b"a",
-						private_key: &a.private,
-					},
-					Signer {
-						kid: b"b",
-						private_key: &b.private,
-					},
-				],
+				&[signer(b"a", &a), signer(b"b", &b)],
 			)
 			.await
 			.unwrap();
@@ -672,20 +691,10 @@ mod sign {
 			let b = key(&crypto).await;
 			let bytes = create_sign(
 				&crypto,
-				SignAlg::Es256,
 				Typ::StepV1,
 				vec![],
 				b"payload".to_vec(),
-				&[
-					Signer {
-						kid: b"a",
-						private_key: &a.private,
-					},
-					Signer {
-						kid: b"b",
-						private_key: &b.private,
-					},
-				],
+				&[signer(b"a", &a), signer(b"b", &b)],
 			)
 			.await
 			.unwrap();
@@ -708,19 +717,10 @@ mod sign {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = key(&crypto).await;
-			let bytes = create_sign(
-				&crypto,
-				SignAlg::Es256,
-				Typ::StepV1,
-				vec![],
-				vec![],
-				&[Signer {
-					kid: b"a",
-					private_key: &a.private,
-				}],
-			)
-			.await
-			.unwrap();
+			let bytes =
+				create_sign(&crypto, Typ::StepV1, vec![], vec![], &[signer(b"a", &a)])
+					.await
+					.unwrap();
 			let mut sign = CoseSign::from_slice(&bytes).unwrap();
 			let mut header = sign.signatures[0].protected.header.clone();
 			header.key_id = b"b".to_vec();
@@ -748,19 +748,10 @@ mod sign {
 			let crypto = crypto();
 			let a = key(&crypto).await;
 			for made in TYPS {
-				let bytes = create_sign(
-					&crypto,
-					SignAlg::Es256,
-					made,
-					vec![],
-					vec![],
-					&[Signer {
-						kid: b"a",
-						private_key: &a.private,
-					}],
-				)
-				.await
-				.unwrap();
+				let bytes =
+					create_sign(&crypto, made, vec![], vec![], &[signer(b"a", &a)])
+						.await
+						.unwrap();
 				for read in TYPS.into_iter().filter(|t| *t != made) {
 					let result = parse_sign(&bytes, read);
 					assert!(
@@ -779,20 +770,10 @@ mod sign {
 			let a = key(&crypto).await;
 			let bytes = create_sign(
 				&crypto,
-				SignAlg::Es256,
 				Typ::StepV1,
 				vec![],
 				vec![],
-				&[
-					Signer {
-						kid: b"a",
-						private_key: &a.private,
-					},
-					Signer {
-						kid: b"b",
-						private_key: &a.private,
-					},
-				],
+				&[signer(b"a", &a), signer(b"b", &a)],
 			)
 			.await
 			.unwrap();
@@ -1077,39 +1058,103 @@ mod cose_key {
 	use super::*;
 
 	#[test]
-	fn round_trips_a_public_key() {
+	fn round_trips_a_signing_key() {
 		pollster::block_on(async {
 			let crypto = crypto();
-			let public = PublicKey::Ec2(Curve::P256, key(&crypto).await.public);
+			let key = es256_public(&key(&crypto).await);
 
-			let decoded = from_cose_key(&to_cose_key(&public).unwrap()).unwrap();
+			let decoded: SigningKey =
+				from_cose_key(&to_cose_key(&key).unwrap()).unwrap();
 
-			assert_eq!(decoded, public);
+			assert_eq!(decoded, key);
 		});
+	}
+
+	#[test]
+	fn round_trips_a_recipient_key_on_every_allowed_curve() {
+		for curve in Curve::ALLOWED {
+			let size = curve.coordinate_size();
+			let key = RecipientKey::new(
+				PublicKey::Ec2(
+					curve,
+					[vec![0x04], vec![1; size], vec![2; size]].concat(),
+				),
+				KeyAgreementAlg::EcdhEsA256Kw,
+			)
+			.unwrap();
+
+			let decoded: RecipientKey =
+				from_cose_key(&to_cose_key(&key).unwrap()).unwrap();
+
+			assert_eq!(decoded, key, "{curve:?}");
+		}
 	}
 
 	#[test]
 	fn round_trips_through_bytes() {
 		pollster::block_on(async {
 			let crypto = crypto();
-			let public = PublicKey::Ec2(Curve::P256, key(&crypto).await.public);
-			let bytes = to_cose_key(&public).unwrap().to_vec().unwrap();
+			let key = es256_public(&key(&crypto).await);
+			let bytes = to_cose_key(&key).unwrap().to_vec().unwrap();
 
-			let decoded =
+			let decoded: SigningKey =
 				from_cose_key(&CoseKey::from_slice(&bytes).unwrap()).unwrap();
 
-			assert_eq!(decoded, public);
+			assert_eq!(decoded, key);
 		});
 	}
 
 	#[test]
-	fn writes_exactly_kty_crv_x_and_y() {
+	fn writes_exactly_kty_alg_crv_x_and_y() {
 		let x = vec![1; 32];
 		let y = vec![2; 32];
 		let public =
 			PublicKey::Ec2(Curve::P256, [vec![0x04], x.clone(), y.clone()].concat());
+		let signing = SigningKey::new(public.clone(), SignAlg::Es256).unwrap();
+		let recipient =
+			RecipientKey::new(public, KeyAgreementAlg::EcdhEsA256Kw).unwrap();
 
-		let bytes = to_cose_key(&public).unwrap().to_vec().unwrap();
+		for (name, bytes, alg) in [
+			(
+				"signing",
+				to_cose_key(&signing).unwrap().to_vec().unwrap(),
+				-7,
+			),
+			(
+				"recipient",
+				to_cose_key(&recipient).unwrap().to_vec().unwrap(),
+				-31,
+			),
+		] {
+			let map: Value = ciborium::from_reader(bytes.as_slice()).unwrap();
+			assert_eq!(
+				map,
+				Value::Map(vec![
+					(int(1), int(2)),
+					(int(3), int(alg)),
+					(int(-1), int(1)),
+					(int(-2), Value::Bytes(x.clone())),
+					(int(-3), Value::Bytes(y.clone())),
+				]),
+				"{name}"
+			);
+		}
+	}
+
+	/// Used for the throwaway key in a recipient entry, whose alg is in the
+	/// entry's header.
+	#[test]
+	fn the_shape_alone_has_no_alg() {
+		let x = vec![1; 32];
+		let y = vec![2; 32];
+
+		let bytes = ec2_to_cose_key(
+			Curve::P256,
+			&[vec![0x04], x.clone(), y.clone()].concat(),
+		)
+		.unwrap()
+		.to_vec()
+		.unwrap();
 
 		let map: Value = ciborium::from_reader(bytes.as_slice()).unwrap();
 		assert_eq!(
@@ -1124,22 +1169,121 @@ mod cose_key {
 	}
 
 	#[test]
-	fn reads_the_cose_wg_key_and_verifies_its_example() {
+	fn reads_the_cose_wg_key_with_its_alg_and_verifies_its_example() {
 		pollster::block_on(async {
-			let key = CoseKeyBuilder::new_ec2_pub_key(
-				iana::EllipticCurve::P_256,
-				from_base64url(COSE_WG_X),
-				from_base64url(COSE_WG_Y),
-			)
-			.build();
+			let key = with_alg(
+				CoseKeyBuilder::new_ec2_pub_key(
+					iana::EllipticCurve::P_256,
+					from_base64url(COSE_WG_X),
+					from_base64url(COSE_WG_Y),
+				)
+				.build(),
+				iana::Algorithm::ES256,
+			);
 
-			let public = from_cose_key(&key).unwrap();
+			let public: SigningKey = from_cose_key(&key).unwrap();
 
 			assert_eq!(public, cose_wg_public_key());
 			let sign1 =
 				CoseSign1::from_tagged_slice(&from_hex(COSE_WG_SIGN1)).unwrap();
 			verify_sign1(&crypto(), &sign1, &public).await.unwrap();
 		});
+	}
+
+	/// Without its alg, a key could be used for anything, so it's refused.
+	#[test]
+	fn refuses_a_key_without_an_alg() {
+		let key = p256_key();
+
+		let signing = from_cose_key::<SigningKey>(&key);
+		let recipient = from_cose_key::<RecipientKey>(&key);
+
+		assert!(matches!(signing, Err(CoseError::UnsupportedAlgorithm)));
+		assert!(matches!(recipient, Err(CoseError::UnsupportedAlgorithm)));
+	}
+
+	/// The alg decides the kind, so a recipient key can't pass for a signing
+	/// key or the other way round.
+	#[test]
+	fn refuses_a_key_of_the_other_kind() {
+		let recipient = with_alg(p256_key(), iana::Algorithm::ECDH_ES_A256KW);
+		let signing = with_alg(p256_key(), iana::Algorithm::ES256);
+
+		let as_signing = from_cose_key::<SigningKey>(&recipient);
+		let as_recipient = from_cose_key::<RecipientKey>(&signing);
+
+		assert!(matches!(as_signing, Err(CoseError::UnsupportedAlgorithm)));
+		assert!(matches!(as_recipient, Err(CoseError::UnsupportedAlgorithm)));
+	}
+
+	#[test]
+	fn refuses_an_alg_that_isnt_allowed() {
+		for alg in [
+			iana::Algorithm::ES384,
+			iana::Algorithm::ES512,
+			iana::Algorithm::EdDSA,
+			iana::Algorithm::PS256,
+		] {
+			let result = from_cose_key::<SigningKey>(&with_alg(p256_key(), alg));
+			assert!(
+				matches!(result, Err(CoseError::UnsupportedAlgorithm)),
+				"{alg:?}"
+			);
+		}
+		for alg in [
+			iana::Algorithm::ECDH_ES_A128KW,
+			iana::Algorithm::ECDH_SS_A256KW,
+			iana::Algorithm::ECDH_ES_HKDF_256,
+			iana::Algorithm::A256KW,
+		] {
+			let result = from_cose_key::<RecipientKey>(&with_alg(p256_key(), alg));
+			assert!(
+				matches!(result, Err(CoseError::UnsupportedAlgorithm)),
+				"{alg:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn refuses_an_alg_only_as_text() {
+		let mut key = p256_key();
+		key.alg = Some(Algorithm::Text("ES256".into()));
+
+		let result = from_cose_key::<SigningKey>(&key);
+
+		assert!(matches!(result, Err(CoseError::UnsupportedAlgorithm)));
+	}
+
+	/// ES256 is P-256 only.
+	#[test]
+	fn refuses_a_signing_alg_on_the_wrong_curve() {
+		for curve in [Curve::P384, Curve::P521] {
+			let size = curve.coordinate_size();
+			let key = with_alg(
+				ec2_key(vec![
+					(-1, int(curve.to_iana() as i64)),
+					(-2, Value::Bytes(vec![1; size])),
+					(-3, Value::Bytes(vec![2; size])),
+				]),
+				iana::Algorithm::ES256,
+			);
+
+			let result = from_cose_key::<SigningKey>(&key);
+
+			assert!(matches!(result, Err(CoseError::Invalid(_))), "{curve:?}");
+		}
+	}
+
+	#[test]
+	fn new_refuses_a_signing_alg_on_the_wrong_curve() {
+		let public = PublicKey::Ec2(
+			Curve::P384,
+			[vec![0x04], vec![1; 48], vec![2; 48]].concat(),
+		);
+
+		let result = SigningKey::new(public, SignAlg::Es256);
+
+		assert!(matches!(result, Err(CoseError::Invalid(_))));
 	}
 
 	#[test]
@@ -1153,8 +1297,13 @@ mod cose_key {
 			("one byte long", [vec![0x04], vec![1; 65]].concat()),
 		];
 		for (name, bytes) in cases {
-			let result = to_cose_key(&PublicKey::Ec2(Curve::P256, bytes));
-			assert!(matches!(result, Err(CoseError::Invalid(_))), "{name}");
+			let shape = ec2_to_cose_key(Curve::P256, &bytes);
+			let typed = to_cose_key(
+				&SigningKey::new(PublicKey::Ec2(Curve::P256, bytes), SignAlg::Es256)
+					.unwrap(),
+			);
+			assert!(matches!(shape, Err(CoseError::Invalid(_))), "{name}");
+			assert!(matches!(typed, Err(CoseError::Invalid(_))), "{name}");
 		}
 	}
 
@@ -1165,27 +1314,27 @@ mod cose_key {
 			iana::KeyType::Symmetric,
 			iana::KeyType::RSA,
 		] {
-			let mut key = p256_key();
+			let mut key = with_alg(p256_key(), iana::Algorithm::ES256);
 			key.kty = KeyType::Assigned(kty);
 
-			let result = from_cose_key(&key);
+			let typed = from_cose_key::<SigningKey>(&key);
+			let shape = ec2_from_cose_key(&key);
 
-			assert!(matches!(result, Err(CoseError::UnsupportedKey)), "{kty:?}");
+			assert!(matches!(typed, Err(CoseError::UnsupportedKey)), "{kty:?}");
+			assert!(matches!(shape, Err(CoseError::UnsupportedKey)), "{kty:?}");
 		}
 	}
 
 	#[test]
-	fn round_trips_every_allowed_curve() {
+	fn reads_the_shape_on_every_allowed_curve() {
 		for curve in Curve::ALLOWED {
 			let size = curve.coordinate_size();
-			let public = PublicKey::Ec2(
-				curve,
-				[vec![0x04], vec![1; size], vec![2; size]].concat(),
-			);
+			let bytes = [vec![0x04], vec![1; size], vec![2; size]].concat();
 
-			let decoded = from_cose_key(&to_cose_key(&public).unwrap()).unwrap();
+			let decoded =
+				ec2_from_cose_key(&ec2_to_cose_key(curve, &bytes).unwrap()).unwrap();
 
-			assert_eq!(decoded, public, "{curve:?}");
+			assert_eq!(decoded, PublicKey::Ec2(curve, bytes), "{curve:?}");
 		}
 	}
 
@@ -1203,23 +1352,27 @@ mod cose_key {
 				(-3, Value::Bytes(vec![2; size])),
 			]);
 
-			let result = from_cose_key(&key);
+			let shape = ec2_from_cose_key(&key);
+			let typed = from_cose_key::<RecipientKey>(&with_alg(
+				key,
+				iana::Algorithm::ECDH_ES_A256KW,
+			));
 
-			assert!(
-				matches!(result, Err(CoseError::UnsupportedKey)),
-				"{curve:?}"
-			);
+			assert!(matches!(shape, Err(CoseError::UnsupportedKey)), "{curve:?}");
+			assert!(matches!(typed, Err(CoseError::UnsupportedKey)), "{curve:?}");
 		}
 	}
 
 	#[test]
 	fn refuses_a_key_that_carries_its_private_part() {
-		let mut key = p256_key();
+		let mut key = with_alg(p256_key(), iana::Algorithm::ES256);
 		key.params.push((Label::Int(-4), Value::Bytes(vec![3; 32])));
 
-		let result = from_cose_key(&key);
+		let shape = ec2_from_cose_key(&key);
+		let typed = from_cose_key::<SigningKey>(&key);
 
-		assert!(matches!(result, Err(CoseError::Invalid(_))));
+		assert!(matches!(shape, Err(CoseError::Invalid(_))));
+		assert!(matches!(typed, Err(CoseError::Invalid(_))));
 	}
 
 	#[test]
@@ -1266,8 +1419,145 @@ mod cose_key {
 			),
 		];
 		for (name, params) in cases {
-			let result = from_cose_key(&ec2_key(params));
-			assert!(matches!(result, Err(CoseError::Invalid(_))), "{name}");
+			let shape = ec2_from_cose_key(&ec2_key(params.clone()));
+			let typed = from_cose_key::<SigningKey>(&with_alg(
+				ec2_key(params),
+				iana::Algorithm::ES256,
+			));
+			assert!(matches!(shape, Err(CoseError::Invalid(_))), "{name}");
+			assert!(matches!(typed, Err(CoseError::Invalid(_))), "{name}");
+		}
+	}
+}
+
+mod typed_keys {
+	use super::*;
+
+	#[test]
+	fn generates_a_signing_key_for_its_alg() {
+		pollster::block_on(async {
+			let crypto = crypto();
+
+			let pair = generate_signing_key(&crypto, SignAlg::Es256).await.unwrap();
+
+			assert_eq!(pair.public.alg(), SignAlg::Es256);
+			assert!(matches!(
+				pair.public.public(),
+				PublicKey::Ec2(Curve::P256, _)
+			));
+			let signature = crypto
+				.sign(SignAlg::Es256, &pair.private, b"data")
+				.await
+				.unwrap();
+			assert!(
+				crypto
+					.verify(
+						SignAlg::Es256,
+						pair.public.public().bytes(),
+						b"data",
+						&signature
+					)
+					.await
+					.unwrap()
+			);
+		});
+	}
+
+	#[test]
+	fn generates_a_recipient_key_on_the_curve_asked_for() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			for curve in [Curve::P256, Curve::P384] {
+				let pair =
+					generate_recipient_key(&crypto, KeyAgreementAlg::EcdhEsA256Kw, curve)
+						.await
+						.unwrap();
+
+				assert_eq!(pair.public.alg(), KeyAgreementAlg::EcdhEsA256Kw);
+				let PublicKey::Ec2(got, bytes) = pair.public.public();
+				assert_eq!(*got, curve);
+				assert_eq!(bytes.len(), 1 + 2 * curve.coordinate_size(), "{curve:?}");
+			}
+		});
+	}
+
+	/// The curve writers use for new keys has to work, or no one could make a
+	/// session or a passkey.
+	#[test]
+	fn generates_a_recipient_key_on_the_current_curve() {
+		pollster::block_on(async {
+			let pair = generate_recipient_key(
+				&crypto(),
+				KeyAgreementAlg::CURRENT,
+				Curve::CURRENT,
+			)
+			.await
+			.unwrap();
+
+			let PublicKey::Ec2(curve, _) = pair.public.public();
+			assert_eq!(*curve, Curve::CURRENT);
+		});
+	}
+
+	#[test]
+	fn a_signing_key_serializes_as_its_cose_key() {
+		pollster::block_on(async {
+			let key = es256_public(&key(&crypto()).await);
+
+			let bytes = cbor_of(&key);
+
+			assert_eq!(bytes, to_cose_key(&key).unwrap().to_vec().unwrap());
+			assert_eq!(
+				ciborium::from_reader::<SigningKey, _>(bytes.as_slice()).unwrap(),
+				key
+			);
+		});
+	}
+
+	#[test]
+	fn a_recipient_key_serializes_as_its_cose_key() {
+		pollster::block_on(async {
+			let pair = generate_recipient_key(
+				&crypto(),
+				KeyAgreementAlg::CURRENT,
+				Curve::CURRENT,
+			)
+			.await
+			.unwrap();
+
+			let bytes = cbor_of(&pair.public);
+
+			assert_eq!(bytes, to_cose_key(&pair.public).unwrap().to_vec().unwrap());
+			assert_eq!(
+				ciborium::from_reader::<RecipientKey, _>(bytes.as_slice()).unwrap(),
+				pair.public
+			);
+		});
+	}
+
+	/// Deserializing goes through `from_cose_key`, so stored keys get the same
+	/// checks as keys in permits.
+	#[test]
+	fn deserializing_refuses_what_from_cose_key_refuses() {
+		let mut private = with_alg(p256_key(), iana::Algorithm::ES256);
+		private
+			.params
+			.push((Label::Int(-4), Value::Bytes(vec![3; 32])));
+		let cases: Vec<(&str, Vec<u8>)> = vec![
+			("no alg", p256_key().to_vec().unwrap()),
+			(
+				"a recipient key",
+				with_alg(p256_key(), iana::Algorithm::ECDH_ES_A256KW)
+					.to_vec()
+					.unwrap(),
+			),
+			("carries its private part", private.to_vec().unwrap()),
+			("not a COSE_Key", cbor(&Value::Bytes(vec![4; 65]))),
+		];
+
+		for (name, bytes) in cases {
+			let result = ciborium::from_reader::<SigningKey, _>(bytes.as_slice());
+			assert!(result.is_err(), "{name}");
 		}
 	}
 }
@@ -1917,6 +2207,13 @@ mod encrypt {
 				ephemeral_of(&entry),
 				PublicKey::Ec2(Curve::P256, _)
 			));
+			// shape only: the entry's protected header already names the alg
+			let ephemeral = header_value(&entry.unprotected, EPHEMERAL_KEY).unwrap();
+			let Value::Map(params) = ephemeral else {
+				panic!("the throwaway key isn't a map");
+			};
+			let labels: Vec<_> = params.iter().map(|(l, _)| l.clone()).collect();
+			assert_eq!(labels, vec![int(1), int(-1), int(-2), int(-3)]);
 			assert!(entry.recipients.is_empty());
 			assert_eq!(entry.ciphertext.unwrap().len(), 40);
 		});
@@ -1936,6 +2233,39 @@ mod encrypt {
 			let entries = CoseEncrypt::from_slice(&bytes).unwrap().recipients;
 
 			assert_ne!(ephemeral_of(&entries[0]), ephemeral_of(&entries[1]));
+		});
+	}
+
+	/// Each throwaway key is made on its recipient's curve, so recipients on
+	/// different curves can share one object.
+	#[test]
+	fn recipients_can_be_on_different_curves() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = crypto.ecdh_generate(Curve::P256).await.unwrap();
+			let b = crypto.ecdh_generate(Curve::P384).await.unwrap();
+			let bytes = seal_on(
+				&crypto,
+				&[(b"a", &a), (b"b", &b)],
+				&[Curve::P256, Curve::P384],
+				b"secret",
+				b"",
+			)
+			.await;
+
+			let entries = CoseEncrypt::from_slice(&bytes).unwrap().recipients;
+			assert!(matches!(
+				ephemeral_of(&entries[0]),
+				PublicKey::Ec2(Curve::P256, _)
+			));
+			assert!(matches!(
+				ephemeral_of(&entries[1]),
+				PublicKey::Ec2(Curve::P384, _)
+			));
+			for (kid, key) in [(&b"a"[..], &a), (&b"b"[..], &b)] {
+				let opened = open(&crypto, &bytes, kid, key, b"").await.unwrap();
+				assert_eq!(opened, b"secret", "{kid:?}");
+			}
 		});
 	}
 
@@ -1998,7 +2328,6 @@ mod encrypt {
 			let result = encrypt(
 				&crypto(),
 				EncryptAlg::A256Gcm,
-				KeyAgreementAlg::EcdhEsA256Kw,
 				Typ::EncryptedV1,
 				&[],
 				b"secret",
@@ -2060,11 +2389,10 @@ mod encrypt {
 			let a = ecdh_key(&crypto).await;
 			let other = ecdh_key(&crypto).await;
 			let bytes = seal_for(&crypto, &[(b"a", &a)], b"secret", b"").await;
-			let other_ephemeral =
-				to_cose_key(&PublicKey::Ec2(Curve::P256, other.public.clone()))
-					.unwrap()
-					.to_cbor_value()
-					.unwrap();
+			let other_ephemeral = ec2_to_cose_key(Curve::P256, &other.public)
+				.unwrap()
+				.to_cbor_value()
+				.unwrap();
 			let cases: Vec<(&str, Box<dyn Fn(&mut CoseEncrypt)>)> = vec![
 				(
 					"ciphertext",
@@ -2154,6 +2482,27 @@ mod encrypt {
 				let result = decrypt(&crypto, &bytes, typ, b"a", &a.private, b"").await;
 				assert!(matches!(result, Err(CoseError::UnsupportedTyp)), "{typ:?}");
 			}
+		});
+	}
+
+	#[test]
+	fn refuses_another_version_as_an_unsupported_version() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = ecdh_key(&crypto).await;
+			let bytes = seal_for(&crypto, &[(b"a", &a)], b"secret", b"").await;
+			let mut encrypt = CoseEncrypt::from_slice(&bytes).unwrap();
+			let mut header = encrypt.protected.header.clone();
+			header.rest = vec![(
+				Label::Int(16),
+				Value::Text(Typ::EncryptedV1.as_str().replace("v=1", "v=2")),
+			)];
+			encrypt.protected = unencoded(header);
+
+			let result =
+				open(&crypto, &encrypt.to_vec().unwrap(), b"a", &a, b"").await;
+
+			assert!(matches!(result, Err(CoseError::UnsupportedVersion(2))));
 		});
 	}
 
@@ -2288,6 +2637,24 @@ mod encrypt {
 	}
 
 	#[test]
+	fn refuses_a_throwaway_key_that_isnt_ec2() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = ecdh_key(&crypto).await;
+			let bytes = seal_for(&crypto, &[(b"a", &a)], b"secret", b"").await;
+			let mut okp = p256_key();
+			okp.kty = KeyType::Assigned(iana::KeyType::OKP);
+			let mut encrypt = CoseEncrypt::from_slice(&bytes).unwrap();
+			set_ephemeral(&mut encrypt.recipients[0], okp.to_cbor_value().unwrap());
+
+			let result =
+				open(&crypto, &encrypt.to_vec().unwrap(), b"a", &a, b"").await;
+
+			assert!(matches!(result, Err(CoseError::UnsupportedKey)));
+		});
+	}
+
+	#[test]
 	fn refuses_a_missing_wrapped_key() {
 		pollster::block_on(async {
 			let crypto = crypto();
@@ -2388,8 +2755,20 @@ async fn key(crypto: &TestCrypto) -> RawKeyPair {
 	crypto.sign_generate(SignAlg::Es256).await.unwrap()
 }
 
-fn es256_public(key: &RawKeyPair) -> PublicKey {
-	PublicKey::Ec2(Curve::P256, key.public.clone())
+fn es256_public(key: &RawKeyPair) -> SigningKey {
+	SigningKey::new(
+		PublicKey::Ec2(Curve::P256, key.public.clone()),
+		SignAlg::Es256,
+	)
+	.unwrap()
+}
+
+fn signer<'a>(kid: &'a [u8], key: &'a RawKeyPair) -> Signer<'a> {
+	Signer {
+		alg: SignAlg::Es256,
+		kid,
+		private_key: &key.private,
+	}
 }
 
 /// Signs whatever headers it's given, so tests can make objects the
@@ -2412,14 +2791,27 @@ async fn signed_sign1(
 	sign1.to_vec().unwrap()
 }
 
-fn cose_wg_public_key() -> PublicKey {
+/// A signed `COSE_Sign1` with ES256 and `typ` as its typ.
+async fn sign1_with_typ(
+	crypto: &TestCrypto,
+	typ: &str,
+	key: &RawKeyPair,
+) -> Vec<u8> {
+	let protected = HeaderBuilder::new()
+		.algorithm(iana::Algorithm::ES256)
+		.value(16, Value::Text(typ.into()))
+		.build();
+	signed_sign1(crypto, protected, Header::default(), key).await
+}
+
+fn cose_wg_public_key() -> SigningKey {
 	let bytes = [
 		vec![0x04],
 		from_base64url(COSE_WG_X),
 		from_base64url(COSE_WG_Y),
 	]
 	.concat();
-	PublicKey::Ec2(Curve::P256, bytes)
+	SigningKey::new(PublicKey::Ec2(Curve::P256, bytes), SignAlg::Es256).unwrap()
 }
 
 fn protected_map(protected: &ProtectedHeader) -> Value {
@@ -2551,20 +2943,38 @@ async fn seal_for(
 	plaintext: &[u8],
 	external_aad: &[u8],
 ) -> Vec<u8> {
-	let keys: Vec<PublicKey> = recipients
+	let curves: Vec<Curve> = recipients.iter().map(|_| Curve::P256).collect();
+	seal_on(crypto, recipients, &curves, plaintext, external_aad).await
+}
+
+/// Like `seal_for`, with each recipient's key on its own curve.
+async fn seal_on(
+	crypto: &TestCrypto,
+	recipients: &[(&[u8], &RawKeyPair)],
+	curves: &[Curve],
+	plaintext: &[u8],
+	external_aad: &[u8],
+) -> Vec<u8> {
+	let keys: Vec<RecipientKey> = recipients
 		.iter()
-		.map(|(_, key)| PublicKey::Ec2(Curve::P256, key.public.clone()))
+		.zip(curves)
+		.map(|((_, key), curve)| {
+			RecipientKey::new(
+				PublicKey::Ec2(*curve, key.public.clone()),
+				KeyAgreementAlg::EcdhEsA256Kw,
+			)
+			.unwrap()
+		})
 		.collect();
 	let recipients: Vec<Recipient> = recipients
 		.iter()
 		.zip(&keys)
-		.map(|((kid, _), public_key)| Recipient { kid, public_key })
+		.map(|((kid, _), key)| Recipient { kid, key })
 		.collect();
 
 	encrypt(
 		crypto,
 		EncryptAlg::A256Gcm,
-		KeyAgreementAlg::EcdhEsA256Kw,
 		Typ::EncryptedV1,
 		&recipients,
 		plaintext,
@@ -2642,7 +3052,18 @@ async fn open_by_hand(
 
 fn ephemeral_of(entry: &CoseRecipient) -> PublicKey {
 	let value = header_value(&entry.unprotected, EPHEMERAL_KEY).unwrap();
-	from_cose_key(&CoseKey::from_cbor_value(value.clone()).unwrap()).unwrap()
+	ec2_from_cose_key(&CoseKey::from_cbor_value(value.clone()).unwrap()).unwrap()
+}
+
+fn with_alg(mut key: CoseKey, alg: iana::Algorithm) -> CoseKey {
+	key.alg = Some(Algorithm::Assigned(alg));
+	key
+}
+
+fn cbor_of<T: serde::Serialize>(value: &T) -> Vec<u8> {
+	let mut bytes = Vec::new();
+	ciborium::into_writer(value, &mut bytes).unwrap();
+	bytes
 }
 
 fn set_ephemeral(entry: &mut CoseRecipient, value: Value) {

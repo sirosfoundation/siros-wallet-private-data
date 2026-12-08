@@ -108,7 +108,8 @@ impl Crypto for TestCrypto {
 	async fn ecdh_generate(&self, curve: Curve) -> Result<RawKeyPair> {
 		match curve {
 			Curve::P256 => p256_key_pair(),
-			Curve::P384 | Curve::P521 => Err(CryptoError::NotImplemented),
+			Curve::P384 => p384_key_pair(),
+			Curve::P521 => Err(CryptoError::NotImplemented),
 		}
 	}
 
@@ -120,7 +121,8 @@ impl Crypto for TestCrypto {
 	) -> Result<Vec<u8>> {
 		match curve {
 			Curve::P256 => p256_ecdh(private, public),
-			Curve::P384 | Curve::P521 => Err(CryptoError::NotImplemented),
+			Curve::P384 => p384_ecdh(private, public),
+			Curve::P521 => Err(CryptoError::NotImplemented),
 		}
 	}
 
@@ -212,6 +214,32 @@ fn p256_ecdh(private: &[u8], public: &[u8]) -> Result<Vec<u8>> {
 		PublicKey::from_sec1_bytes(public).map_err(|_| failed("bad public key"))?;
 	let shared =
 		p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), public.as_affine());
+	Ok(shared.raw_secret_bytes().to_vec())
+}
+
+fn p384_key_pair() -> Result<RawKeyPair> {
+	let secret = p384::SecretKey::random(&mut OsRng);
+	let private = secret
+		.to_pkcs8_der()
+		.map_err(|_| failed("can't encode private key"))?;
+
+	Ok(RawKeyPair {
+		private: private.as_bytes().to_vec(),
+		public: secret
+			.public_key()
+			.to_encoded_point(false)
+			.as_bytes()
+			.to_vec(),
+	})
+}
+
+fn p384_ecdh(private: &[u8], public: &[u8]) -> Result<Vec<u8>> {
+	let secret = p384::SecretKey::from_pkcs8_der(private)
+		.map_err(|_| failed("bad private key"))?;
+	let public = p384::PublicKey::from_sec1_bytes(public)
+		.map_err(|_| failed("bad public key"))?;
+	let shared =
+		p384::ecdh::diffie_hellman(secret.to_nonzero_scalar(), public.as_affine());
 	Ok(shared.raw_secret_bytes().to_vec())
 }
 

@@ -1,29 +1,47 @@
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ciborium::value::Value;
+use coset::{
+	Algorithm, AsCborValue, CborSerializable, CoseEncrypt, CoseKey, CoseSign1,
+	CoseSign1Builder, Header, HeaderBuilder, Label, ProtectedHeader,
+	cwt::{ClaimName, ClaimsSet, ClaimsSetBuilder, Timestamp},
+	iana,
+};
 use serde::{Deserialize, Serialize};
 
 use super::Error;
 use super::keys::Keys;
 use super::permit::Permit;
+use super::recipients::encrypt_for_account_recipients;
 use super::signature::{DataSignature, sign, verify};
+use crate::algorithms::{Alg, Curve, EncryptAlg, KeyAgreementAlg, SignAlg};
+use crate::cose::encryption::{Recipient, encrypt};
+use crate::cose::keys::{
+	Key, PublicKey, RecipientKey, SigningKey, ec2_from_cose_key, to_cose_key,
+};
+use crate::cose::resources::{PAYLOAD_HASH_ALG, Typ};
+use crate::cose::signing::{create_hash_envelope, create_sign1, verify_sign1};
 use crate::deps::crypto::Crypto;
 use crate::deps::test_clock::TestClock;
 use crate::deps::test_crypto::TestCrypto;
-use crate::encryption::wrap_key;
 use crate::hash::Hash;
 use crate::resources::CoreError;
-use crate::session_keys::recipients::{
-	WrappedKeys, wrap_key_for_account_recipients,
-};
 use crate::trusted_passkey_chain::{
 	Chain, ChainSigner, Passkey, Unlocked, create_chain,
 	create_next_step_adding_passkey, create_next_step_removing_passkey,
-	load_chain, permit_signed_bytes, reload_chain,
+	load_chain, reload_chain,
 };
 
 const NOW: u64 = 1_800_000_000;
 const VALID_FOR: u64 = 24 * 60 * 60;
 const EXPIRES_AT: u64 = NOW + VALID_FOR;
-const CONTENT_KEY: [u8; 32] = [5; 32];
+const PLAINTEXT: &[u8] = b"the wallet";
+const AAD: &[u8] = b"object header";
+
+/// Written out here rather than imported, so the tests pin the format.
+const TYP: i64 = 16;
+const ECDH_KEY_CLAIM: i64 = -65537;
+const STEP_HASH_HEADER: i64 = -65537;
+const PERMIT_HASH_HEADER: i64 = -65538;
 
 mod session_keys_generate {
 	use super::*;
@@ -35,13 +53,18 @@ mod session_keys_generate {
 			let keys = Keys::generate(&crypto).await.unwrap();
 
 			let sig = crypto
-				.sign(keys.signing_private_key(), b"data")
+				.sign(keys.sign_alg(), keys.signing_private_key(), b"data")
 				.await
 				.unwrap();
 
 			assert!(
 				crypto
-					.verify(keys.signing_public_key(), b"data", &sig)
+					.verify(
+						keys.sign_alg(),
+						keys.signing_public_key().bytes(),
+						b"data",
+						&sig
+					)
 					.await
 					.unwrap()
 			);
@@ -53,14 +76,15 @@ mod session_keys_generate {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let keys = Keys::generate(&crypto).await.unwrap();
-			let other = crypto.ecdh_generate().await.unwrap();
+			let curve = curve_of(&keys.ecdh_public_key());
+			let other = crypto.ecdh_generate(curve).await.unwrap();
 
 			let mine = crypto
-				.ecdh(keys.ecdh_private_key(), &other.public)
+				.ecdh(curve, keys.ecdh_private_key(), &other.public)
 				.await
 				.unwrap();
 			let theirs = crypto
-				.ecdh(&other.private, keys.ecdh_public_key())
+				.ecdh(curve, &other.private, keys.ecdh_public_key().bytes())
 				.await
 				.unwrap();
 
@@ -119,24 +143,30 @@ mod session_keys_to_bytes {
 			let loaded = Keys::from_bytes(&crypto, &keys.to_bytes().unwrap())
 				.await
 				.unwrap();
-			let other = crypto.ecdh_generate().await.unwrap();
+			let curve = curve_of(&keys.ecdh_public_key());
+			let other = crypto.ecdh_generate(curve).await.unwrap();
 
 			let sig = crypto
-				.sign(loaded.signing_private_key(), b"data")
+				.sign(loaded.sign_alg(), loaded.signing_private_key(), b"data")
 				.await
 				.unwrap();
 			let mine = crypto
-				.ecdh(loaded.ecdh_private_key(), &other.public)
+				.ecdh(curve, loaded.ecdh_private_key(), &other.public)
 				.await
 				.unwrap();
 			let theirs = crypto
-				.ecdh(&other.private, keys.ecdh_public_key())
+				.ecdh(curve, &other.private, keys.ecdh_public_key().bytes())
 				.await
 				.unwrap();
 
 			assert!(
 				crypto
-					.verify(keys.signing_public_key(), b"data", &sig)
+					.verify(
+						keys.sign_alg(),
+						keys.signing_public_key().bytes(),
+						b"data",
+						&sig
+					)
 					.await
 					.unwrap()
 			);
@@ -145,20 +175,39 @@ mod session_keys_to_bytes {
 	}
 
 	#[test]
-	fn writes_every_key_as_a_cbor_byte_string() {
+	fn writes_the_private_keys_as_cbor_byte_strings() {
 		pollster::block_on(async {
 			let keys = Keys::generate(&crypto()).await.unwrap();
 
 			let value = cbor_value(&keys.to_bytes().unwrap());
 
-			for name in [
-				"signing_public_key",
-				"signing_private_key",
-				"ecdh_public_key",
-				"ecdh_private_key",
-			] {
+			for name in ["signing_private_key", "ecdh_private_key"] {
 				assert!(matches!(field(&value, name), Value::Bytes(_)), "{name}");
 			}
+		});
+	}
+
+	/// Readers use the stored algs, not `CURRENT`, so keys made before an
+	/// algorithm change keep working.
+	#[test]
+	fn stores_the_algs_it_was_made_with() {
+		pollster::block_on(async {
+			let keys = Keys::generate(&crypto()).await.unwrap();
+
+			let raw = raw_keys(&keys);
+
+			assert_eq!(raw.sign_alg, SignAlg::CURRENT);
+			assert_eq!(raw.curve, Curve::CURRENT);
+			assert_eq!(raw.recipient_alg, KeyAgreementAlg::CURRENT);
+			assert_eq!(keys.signing_key().unwrap().alg(), SignAlg::CURRENT);
+			assert_eq!(
+				keys.recipient_key().unwrap().alg(),
+				KeyAgreementAlg::CURRENT
+			);
+			assert!(matches!(
+				keys.ecdh_public_key(),
+				PublicKey::Ec2(curve, _) if curve == Curve::CURRENT
+			));
 		});
 	}
 
@@ -212,7 +261,7 @@ mod session_keys_from_bytes {
 			let chain = chain_started_by(&crypto, &a).await;
 			let permit = permit_by(&crypto, &chain, &a).await;
 
-			let result = Keys::from_bytes(&crypto, &permit.to_bytes().unwrap()).await;
+			let result = Keys::from_bytes(&crypto, &permit.to_bytes()).await;
 
 			assert_eq!(code(result), "invalid_keys");
 		});
@@ -225,6 +274,9 @@ mod session_keys_from_bytes {
 			let keys = Keys::generate(&crypto).await.unwrap();
 
 			for name in [
+				"sign_alg",
+				"curve",
+				"recipient_alg",
 				"signing_public_key",
 				"signing_private_key",
 				"ecdh_public_key",
@@ -283,6 +335,24 @@ mod session_keys_from_bytes {
 						std::mem::swap(&mut k.signing_private_key, &mut k.ecdh_private_key)
 					}),
 				),
+				(
+					"signing key labelled with another curve",
+					Box::new(|k| {
+						k.signing_public_key =
+							PublicKey::Ec2(Curve::P384, k.signing_public_key.bytes().to_vec())
+					}),
+				),
+				(
+					"ecdh key labelled with another curve than stored",
+					Box::new(|k| {
+						k.ecdh_public_key =
+							PublicKey::Ec2(Curve::P256, k.ecdh_public_key.bytes().to_vec())
+					}),
+				),
+				(
+					"stored curve isn't the ecdh key's",
+					Box::new(|k| k.curve = Curve::P256),
+				),
 			];
 
 			for (name, change) in cases {
@@ -301,7 +371,11 @@ mod session_keys_from_bytes {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let keys = Keys::generate(&crypto).await.unwrap();
-			let off_curve = [&[0x04][..], &[0x01; 64][..]].concat();
+			let signing_off_curve = [&[0x04][..], &[0x01; 64][..]].concat();
+			let ecdh_off_curve = [&[0x04][..], &[0x01; 96][..]].concat();
+			let signing =
+				|bytes: Vec<u8>| PublicKey::Ec2(SignAlg::CURRENT.curve(), bytes);
+			let ecdh = |bytes: Vec<u8>| PublicKey::Ec2(Curve::CURRENT, bytes);
 
 			let cases: Vec<(&str, Box<dyn Fn(&mut RawKeys) + '_>)> = vec![
 				(
@@ -314,15 +388,17 @@ mod session_keys_from_bytes {
 				),
 				(
 					"signing public key is garbage",
-					Box::new(|k| k.signing_public_key = b"garbage".to_vec()),
+					Box::new(|k| k.signing_public_key = signing(b"garbage".to_vec())),
 				),
 				(
 					"signing public key is empty",
-					Box::new(|k| k.signing_public_key = vec![]),
+					Box::new(|k| k.signing_public_key = signing(vec![])),
 				),
 				(
 					"signing public key is off the curve",
-					Box::new(|k| k.signing_public_key = off_curve.clone()),
+					Box::new(|k| {
+						k.signing_public_key = signing(signing_off_curve.clone())
+					}),
 				),
 				(
 					"ecdh private key is garbage",
@@ -334,15 +410,15 @@ mod session_keys_from_bytes {
 				),
 				(
 					"ecdh public key is garbage",
-					Box::new(|k| k.ecdh_public_key = b"garbage".to_vec()),
+					Box::new(|k| k.ecdh_public_key = ecdh(b"garbage".to_vec())),
 				),
 				(
 					"ecdh public key is empty",
-					Box::new(|k| k.ecdh_public_key = vec![]),
+					Box::new(|k| k.ecdh_public_key = ecdh(vec![])),
 				),
 				(
 					"ecdh public key is off the curve",
-					Box::new(|k| k.ecdh_public_key = off_curve.clone()),
+					Box::new(|k| k.ecdh_public_key = ecdh(ecdh_off_curve.clone())),
 				),
 			];
 
@@ -373,8 +449,8 @@ mod session_permit_create {
 
 			let data = permit.data().unwrap();
 			assert_eq!(data.credential_id(), &a.id());
-			assert_eq!(data.signing_public_key(), keys.signing_public_key());
-			assert_eq!(data.ecdh_public_key(), keys.ecdh_public_key());
+			assert_eq!(data.signing_key(), &keys.signing_key().unwrap());
+			assert_eq!(data.recipient_key(), &keys.recipient_key().unwrap());
 			assert_eq!(data.expires_at(), EXPIRES_AT);
 		});
 	}
@@ -410,11 +486,7 @@ mod session_permit_create {
 			let chain = chain_started_by(&crypto, &a).await;
 			let keys = Keys::generate(&crypto).await.unwrap();
 
-			let bytes = create(&crypto, &chain, &a, &keys)
-				.await
-				.unwrap()
-				.to_bytes()
-				.unwrap();
+			let bytes = create(&crypto, &chain, &a, &keys).await.unwrap().to_bytes();
 
 			assert!(!contains(&bytes, keys.signing_private_key()));
 			assert!(!contains(&bytes, keys.ecdh_private_key()));
@@ -422,26 +494,25 @@ mod session_permit_create {
 	}
 
 	#[test]
-	fn is_signed_by_the_chain_key_with_the_permit_label() {
+	fn is_a_cose_sign1_signed_by_the_chain_key() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
-			let raw = raw(&permit_by(&crypto, &chain, &a).await);
+			let keys = Keys::generate(&crypto).await.unwrap();
+			let permit = create(&crypto, &chain, &a, &keys).await.unwrap();
 
-			let labelled = permit_signed_bytes(&raw.data);
-			let chain_key = a.passkey.chain_signing_public_key();
+			let sign1 = sign1_of(&permit.to_bytes());
+
 			assert!(
-				crypto
-					.verify(chain_key, &labelled, &raw.signature)
+				verify_sign1(&crypto, &sign1, a.passkey.chain_signing_key())
 					.await
-					.unwrap()
+					.is_ok()
 			);
 			assert!(
-				!crypto
-					.verify(chain_key, &raw.data, &raw.signature)
+				verify_sign1(&crypto, &sign1, &keys.signing_key().unwrap())
 					.await
-					.unwrap()
+					.is_err()
 			);
 		});
 	}
@@ -497,8 +568,9 @@ mod session_permit_create {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
-			let wrong_key = crypto.sign_generate().await.unwrap();
-			let posing_as_a = ChainSigner::new(a.id(), wrong_key.private);
+			let wrong_key = crypto.sign_generate(SignAlg::CURRENT).await.unwrap();
+			let posing_as_a =
+				ChainSigner::new(a.id(), SignAlg::CURRENT, wrong_key.private);
 			let keys = Keys::generate(&crypto).await.unwrap();
 
 			let result = Permit::create(
@@ -534,8 +606,8 @@ mod session_permit_verify {
 				.unwrap();
 
 			assert_eq!(data.credential_id(), &a.id());
-			assert_eq!(data.signing_public_key(), keys.signing_public_key());
-			assert_eq!(data.ecdh_public_key(), keys.ecdh_public_key());
+			assert_eq!(data.signing_key(), &keys.signing_key().unwrap());
+			assert_eq!(data.recipient_key(), &keys.recipient_key().unwrap());
 			assert_eq!(data.expires_at(), EXPIRES_AT);
 		});
 	}
@@ -648,14 +720,13 @@ mod session_permit_verify {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
-			let wrong_key = crypto.sign_generate().await.unwrap();
-			let mut raw = raw(&permit_by(&crypto, &chain, &a).await);
-			raw.signature = crypto
-				.sign(&wrong_key.private, &permit_signed_bytes(&raw.data))
-				.await
-				.unwrap();
+			let wrong_key = crypto.sign_generate(SignAlg::CURRENT).await.unwrap();
+			let permit = permit_by(&crypto, &chain, &a).await;
+			let forged =
+				signed_permit(&crypto, &wrong_key.private, &claims(&raw_data(&permit)))
+					.await;
 
-			let result = from_raw(&raw)
+			let result = forged
 				.verify_self(&crypto, &chain, &chain.head_hash().unwrap())
 				.await;
 
@@ -689,9 +760,13 @@ mod session_permit_verify {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
-			let other = crypto.sign_generate().await.unwrap();
+			let other = crypto.sign_generate(SignAlg::CURRENT).await.unwrap();
 			let permit = with_data(&permit_by(&crypto, &chain, &a).await, |d| {
-				d.signing_public_key = other.public
+				d.signing_key = SigningKey::new(
+					PublicKey::Ec2(SignAlg::CURRENT.curve(), other.public),
+					SignAlg::CURRENT,
+				)
+				.unwrap()
 			});
 
 			let result = permit
@@ -708,9 +783,9 @@ mod session_permit_verify {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
-			let other = crypto.ecdh_generate().await.unwrap();
+			let other = crypto.ecdh_generate(Curve::CURRENT).await.unwrap();
 			let permit = with_data(&permit_by(&crypto, &chain, &a).await, |d| {
-				d.ecdh_public_key = other.public
+				d.recipient_key = recipient_key_of(other.public)
 			});
 
 			let result = permit
@@ -744,11 +819,12 @@ mod session_permit_verify {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
-			let mut raw = raw(&permit_by(&crypto, &chain, &a).await);
-			let last = raw.signature.len() - 1;
-			raw.signature[last] ^= 1;
+			let permit = permit_by(&crypto, &chain, &a).await;
+			let mut signature = sign1_of(&permit.to_bytes()).signature;
+			let last = signature.len() - 1;
+			signature[last] ^= 1;
 
-			let result = from_raw(&raw)
+			let result = with_signature(&permit, signature)
 				.verify_self(&crypto, &chain, &chain.head_hash().unwrap())
 				.await;
 
@@ -762,10 +838,9 @@ mod session_permit_verify {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
-			let mut raw = raw(&permit_by(&crypto, &chain, &a).await);
-			raw.signature = vec![];
+			let permit = permit_by(&crypto, &chain, &a).await;
 
-			let result = from_raw(&raw)
+			let result = with_signature(&permit, vec![])
 				.verify_self(&crypto, &chain, &chain.head_hash().unwrap())
 				.await;
 
@@ -774,15 +849,14 @@ mod session_permit_verify {
 	}
 
 	#[test]
-	fn rejects_data_that_is_not_permit_data() {
+	fn rejects_claims_that_cant_be_read() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
-			let mut raw = raw(&permit_by(&crypto, &chain, &a).await);
-			raw.data = b"not permit data".to_vec();
+			let permit = permit_by(&crypto, &chain, &a).await;
 
-			let result = from_raw(&raw)
+			let result = with_payload(&permit, b"not claims".to_vec())
 				.verify_self(&crypto, &chain, &chain.head_hash().unwrap())
 				.await;
 
@@ -820,16 +894,23 @@ mod session_permit_verify {
 mod session_permit_hash {
 	use super::*;
 
+	/// Hand-built `Sig_structure`, so the tests pin what the ID covers.
 	#[test]
-	fn is_the_sha512_of_the_permit_data() {
+	fn is_the_sha512_of_what_the_passkey_signed() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let permit = permit_by(&crypto, &chain, &a).await;
+			let sign1 = sign1_of(&permit.to_bytes());
 
-			let expected = Hash::sha512(&raw(&permit).data);
-			assert_eq!(permit.hash(), expected);
+			let sig_structure = cbor(&Value::Array(vec![
+				Value::Text("Signature1".into()),
+				Value::Bytes(sign1.protected.original_data.clone().unwrap()),
+				Value::Bytes(vec![]),
+				Value::Bytes(sign1.payload.clone().unwrap()),
+			]));
+			assert_eq!(permit.hash().unwrap(), Hash::sha512(&sig_structure));
 		});
 	}
 
@@ -843,7 +924,7 @@ mod session_permit_hash {
 			let first = permit_by(&crypto, &chain, &a).await;
 			let second = permit_by(&crypto, &chain, &a).await;
 
-			assert_ne!(first.hash(), second.hash());
+			assert_ne!(first.hash().unwrap(), second.hash().unwrap());
 		});
 	}
 
@@ -855,9 +936,9 @@ mod session_permit_hash {
 			let chain = chain_started_by(&crypto, &a).await;
 			let permit = permit_by(&crypto, &chain, &a).await;
 
-			let parsed = Permit::from_bytes(&permit.to_bytes().unwrap()).unwrap();
+			let parsed = Permit::from_bytes(&permit.to_bytes()).unwrap();
 
-			assert_eq!(parsed.hash(), permit.hash());
+			assert_eq!(parsed.hash().unwrap(), permit.hash().unwrap());
 		});
 	}
 
@@ -868,12 +949,12 @@ mod session_permit_hash {
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let permit = permit_by(&crypto, &chain, &a).await;
-			let mut raw = raw(&permit);
-			raw.signature[0] ^= 1;
-			let changed = from_raw(&raw);
+			let mut signature = sign1_of(&permit.to_bytes()).signature;
+			signature[0] ^= 1;
+			let changed = with_signature(&permit, signature);
 
-			assert_ne!(changed.to_bytes().unwrap(), permit.to_bytes().unwrap());
-			assert_eq!(changed.hash(), permit.hash());
+			assert_ne!(changed.to_bytes(), permit.to_bytes());
+			assert_eq!(changed.hash().unwrap(), permit.hash().unwrap());
 		});
 	}
 
@@ -887,7 +968,7 @@ mod session_permit_hash {
 
 			let changed = with_data(&permit, |d| d.expires_at += 1);
 
-			assert_ne!(changed.hash(), permit.hash());
+			assert_ne!(changed.hash().unwrap(), permit.hash().unwrap());
 		});
 	}
 }
@@ -903,9 +984,9 @@ mod session_permit_to_bytes {
 			let chain = chain_started_by(&crypto, &a).await;
 			let permit = permit_by(&crypto, &chain, &a).await;
 
-			let parsed = Permit::from_bytes(&permit.to_bytes().unwrap()).unwrap();
+			let parsed = Permit::from_bytes(&permit.to_bytes()).unwrap();
 
-			assert_eq!(parsed.to_bytes().unwrap(), permit.to_bytes().unwrap());
+			assert_eq!(parsed.to_bytes(), permit.to_bytes());
 			assert!(
 				parsed
 					.verify_self(&crypto, &chain, &chain.head_hash().unwrap())
@@ -916,42 +997,57 @@ mod session_permit_to_bytes {
 	}
 
 	#[test]
-	fn writes_byte_fields_as_cbor_byte_strings() {
+	fn is_an_untagged_cose_sign1() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let permit = permit_by(&crypto, &chain, &a).await;
 
-			let outer = cbor_value(&permit.to_bytes().unwrap());
-			assert!(matches!(field(&outer, "data"), Value::Bytes(_)));
-			assert!(matches!(field(&outer, "signature"), Value::Bytes(_)));
-
-			let Value::Bytes(data) = field(&outer, "data") else {
-				unreachable!()
+			let Value::Array(parts) = cbor_value(&permit.to_bytes()) else {
+				panic!("expected an untagged array");
 			};
-			let inner = cbor_value(data);
-			assert!(matches!(field(&inner, "credential_id"), Value::Bytes(_)));
-			assert!(matches!(
-				field(&inner, "signing_public_key"),
-				Value::Bytes(_)
-			));
-			assert!(matches!(field(&inner, "ecdh_public_key"), Value::Bytes(_)));
-			assert!(matches!(field(&inner, "expires_at"), Value::Integer(_)));
+			assert_eq!(parts.len(), 4);
+			assert!(matches!(parts[0], Value::Bytes(_)), "protected");
+			assert!(matches!(parts[1], Value::Map(_)), "unprotected");
+			assert!(matches!(parts[2], Value::Bytes(_)), "payload");
+			assert!(matches!(parts[3], Value::Bytes(_)), "signature");
 		});
 	}
 
 	#[test]
-	fn matches_the_test_helpers_wire_format() {
+	fn protects_exactly_alg_and_the_permit_typ() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let permit = permit_by(&crypto, &chain, &a).await;
-			let raw = raw(&permit);
 
-			assert_eq!(pack(&raw), permit.to_bytes().unwrap());
-			assert_eq!(pack(&unpack::<RawPermitData>(&raw.data)), raw.data);
+			let sign1 = sign1_of(&permit.to_bytes());
+
+			let expected = HeaderBuilder::new()
+				.algorithm(SignAlg::CURRENT.to_iana())
+				.value(TYP, Value::Text(Typ::PermitV1.as_str().into()))
+				.build();
+			assert_eq!(sign1.protected.header, expected);
+			assert!(sign1.unprotected.is_empty());
+		});
+	}
+
+	#[test]
+	fn holds_the_claims_as_written_out_by_hand() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let permit = permit_by(&crypto, &chain, &a).await;
+
+			let sign1 = sign1_of(&permit.to_bytes());
+
+			assert_eq!(
+				sign1.payload.unwrap(),
+				claims(&raw_data(&permit)).to_vec().unwrap()
+			);
 		});
 	}
 }
@@ -984,7 +1080,7 @@ mod session_permit_matches {
 			let keys = Keys::from_bytes(&crypto, &keys.to_bytes().unwrap())
 				.await
 				.unwrap();
-			let permit = Permit::from_bytes(&permit.to_bytes().unwrap()).unwrap();
+			let permit = Permit::from_bytes(&permit.to_bytes()).unwrap();
 
 			assert!(permit.matches(&keys).unwrap());
 		});
@@ -1014,19 +1110,64 @@ mod session_permit_matches {
 			let permit = create(&crypto, &chain, &a, &keys).await.unwrap();
 
 			let other_ecdh = with_data(&permit, |d| {
-				d.ecdh_public_key = other.ecdh_public_key().clone()
+				d.recipient_key = other.recipient_key().unwrap()
 			});
-			let other_signing = with_data(&permit, |d| {
-				d.signing_public_key = other.signing_public_key().clone()
-			});
+			let other_signing =
+				with_data(&permit, |d| d.signing_key = other.signing_key().unwrap());
 
 			assert!(!other_ecdh.matches(&keys).unwrap(), "only signing matches");
 			assert!(!other_signing.matches(&keys).unwrap(), "only ecdh matches");
 		});
 	}
 
+	/// Each key's `alg` says what it's for, so swapped keys can't be read at
+	/// all.
 	#[test]
-	fn is_false_when_the_permits_keys_are_swapped() {
+	fn fails_when_the_permits_keys_are_swapped() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let keys = Keys::generate(&crypto).await.unwrap();
+			let permit = create(&crypto, &chain, &a, &keys).await.unwrap();
+			let mut claims = claims(&raw_data(&permit));
+			let signing = cnf_key(&claims);
+			let recipient =
+				claim_value(&claims, ClaimName::PrivateUse(ECDH_KEY_CLAIM));
+			set_claim(&mut claims, cnf(), |v| {
+				*v = Value::Map(vec![(Value::from(1), recipient)])
+			});
+			set_claim(&mut claims, ClaimName::PrivateUse(ECDH_KEY_CLAIM), |v| {
+				*v = signing
+			});
+
+			let swapped = with_payload(&permit, claims.to_vec().unwrap());
+
+			assert_eq!(code(swapped.matches(&keys)), "invalid_permit");
+		});
+	}
+
+	#[test]
+	fn fails_for_a_permit_whose_key_cant_be_read() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let keys = Keys::generate(&crypto).await.unwrap();
+			let permit = create(&crypto, &chain, &a, &keys).await.unwrap();
+			let mut claims = claims(&raw_data(&permit));
+			set_claim(&mut claims, ClaimName::PrivateUse(ECDH_KEY_CLAIM), |v| {
+				*v = Value::Bytes(vec![])
+			});
+
+			let broken = with_payload(&permit, claims.to_vec().unwrap());
+
+			assert_eq!(code(broken.matches(&keys)), "invalid_permit");
+		});
+	}
+
+	#[test]
+	fn fails_for_claims_that_cant_be_read() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
@@ -1034,43 +1175,9 @@ mod session_permit_matches {
 			let keys = Keys::generate(&crypto).await.unwrap();
 			let permit = create(&crypto, &chain, &a, &keys).await.unwrap();
 
-			let swapped = with_data(&permit, |d| {
-				std::mem::swap(&mut d.signing_public_key, &mut d.ecdh_public_key)
-			});
+			let broken = with_payload(&permit, b"not claims".to_vec());
 
-			assert!(!swapped.matches(&keys).unwrap());
-		});
-	}
-
-	#[test]
-	fn is_false_for_a_permit_with_empty_keys() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let a = member(&crypto, 1).await;
-			let chain = chain_started_by(&crypto, &a).await;
-			let keys = Keys::generate(&crypto).await.unwrap();
-			let permit = create(&crypto, &chain, &a, &keys).await.unwrap();
-
-			let empty = with_data(&permit, |d| {
-				d.signing_public_key = vec![];
-				d.ecdh_public_key = vec![];
-			});
-
-			assert!(!empty.matches(&keys).unwrap());
-		});
-	}
-
-	#[test]
-	fn fails_for_permit_data_that_cannot_be_read() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let a = member(&crypto, 1).await;
-			let chain = chain_started_by(&crypto, &a).await;
-			let keys = Keys::generate(&crypto).await.unwrap();
-			let mut raw = raw(&create(&crypto, &chain, &a, &keys).await.unwrap());
-			raw.data = b"not permit data".to_vec();
-
-			assert_eq!(code(from_raw(&raw).matches(&keys)), "invalid_permit");
+			assert_eq!(code(broken.matches(&keys)), "invalid_permit");
 		});
 	}
 
@@ -1084,9 +1191,8 @@ mod session_permit_matches {
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let keys = Keys::generate(&crypto).await.unwrap();
-			let mut raw = raw(&create(&crypto, &chain, &a, &keys).await.unwrap());
-			raw.signature = vec![0; 64];
-			let forged = from_raw(&raw);
+			let permit = create(&crypto, &chain, &a, &keys).await.unwrap();
+			let forged = with_zeroed_signature(&permit);
 
 			assert!(forged.matches(&keys).unwrap());
 			assert_eq!(
@@ -1115,22 +1221,17 @@ mod data_signature_sign {
 			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
 
 			assert_eq!(signed.step_hash, chain.head_hash().unwrap());
-			let data = verify(
-				&crypto,
-				&chain,
-				&permit,
-				&signed.step_hash,
-				b"wallet",
-				&signed.signature,
-			)
-			.await
-			.unwrap();
+			let (data, step_hash) =
+				verify(&crypto, &chain, &permit, &signed.signature, b"wallet")
+					.await
+					.unwrap();
 			assert_eq!(data.credential_id(), &a.id());
+			assert_eq!(step_hash, signed.step_hash);
 		});
 	}
 
 	#[test]
-	fn covers_the_label_the_data_the_step_and_the_permit() {
+	fn is_a_hash_envelope_naming_the_step_and_the_permit() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
@@ -1139,13 +1240,18 @@ mod data_signature_sign {
 
 			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
 
-			let expected = data_bytes(&signed.step_hash, &permit.hash(), b"wallet");
-			assert!(
-				crypto
-					.verify(keys.signing_public_key(), &expected, &signed.signature)
-					.await
-					.unwrap()
-			);
+			let envelope = sign1_of(&signed.signature);
+			let data_hash = Hash::new(b"wallet");
+			let expected = HeaderBuilder::new()
+				.algorithm(keys.sign_alg().to_iana())
+				.value(TYP, Value::Text(Typ::DataV1.as_str().into()))
+				.value(STEP_HASH_HEADER, hash_value(&signed.step_hash))
+				.value(PERMIT_HASH_HEADER, hash_value(&permit.hash().unwrap()))
+				.value(PAYLOAD_HASH_ALG, Value::from(data_hash.cose_alg()))
+				.build();
+			assert_eq!(envelope.protected.header, expected);
+			assert!(envelope.unprotected.is_empty());
+			assert_eq!(envelope.payload.as_deref(), Some(data_hash.digest()));
 		});
 	}
 
@@ -1159,16 +1265,16 @@ mod data_signature_sign {
 
 			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
 
-			let expected = data_bytes(&signed.step_hash, &permit.hash(), b"wallet");
+			let envelope = sign1_of(&signed.signature);
 			assert!(
-				!crypto
-					.verify(
-						a.passkey.chain_signing_public_key(),
-						&expected,
-						&signed.signature
-					)
+				verify_sign1(&crypto, &envelope, &keys.signing_key().unwrap())
 					.await
-					.unwrap()
+					.is_ok()
+			);
+			assert!(
+				verify_sign1(&crypto, &envelope, a.passkey.chain_signing_key())
+					.await
+					.is_err()
 			);
 		});
 	}
@@ -1184,16 +1290,9 @@ mod data_signature_sign {
 			let signed = sign_now(&crypto, &chain, &keys, &permit, b"").await;
 
 			assert!(
-				verify(
-					&crypto,
-					&chain,
-					&permit,
-					&signed.step_hash,
-					b"",
-					&signed.signature
-				)
-				.await
-				.is_ok()
+				verify(&crypto, &chain, &permit, &signed.signature, b"")
+					.await
+					.is_ok()
 			);
 		});
 	}
@@ -1236,16 +1335,9 @@ mod data_signature_sign {
 				sign_now(&crypto, &reloaded, &keys, &permit, b"wallet").await;
 
 			assert!(
-				verify(
-					&crypto,
-					&reloaded,
-					&permit,
-					&signed.step_hash,
-					b"wallet",
-					&signed.signature
-				)
-				.await
-				.is_ok()
+				verify(&crypto, &reloaded, &permit, &signed.signature, b"wallet")
+					.await
+					.is_ok()
 			);
 		});
 	}
@@ -1367,12 +1459,10 @@ mod data_signature_sign {
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let (keys, permit) = session(&crypto, &chain, &a).await;
-			let mut raw = raw(&permit);
-			raw.signature = vec![0; 64];
+			let forged = with_zeroed_signature(&permit);
 
 			let result =
-				sign(&crypto, &clock(), &chain, &keys, &from_raw(&raw), b"wallet")
-					.await;
+				sign(&crypto, &clock(), &chain, &keys, &forged, b"wallet").await;
 
 			assert_eq!(code(result), "invalid_permit");
 		});
@@ -1385,16 +1475,13 @@ mod data_signature_sign {
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let (keys, permit) = session(&crypto, &chain, &a).await;
-			let wrong_key = crypto.sign_generate().await.unwrap();
-			let mut raw = raw(&permit);
-			raw.signature = crypto
-				.sign(&wrong_key.private, &permit_signed_bytes(&raw.data))
-				.await
-				.unwrap();
+			let wrong_key = crypto.sign_generate(SignAlg::CURRENT).await.unwrap();
+			let forged =
+				signed_permit(&crypto, &wrong_key.private, &claims(&raw_data(&permit)))
+					.await;
 
 			let result =
-				sign(&crypto, &clock(), &chain, &keys, &from_raw(&raw), b"wallet")
-					.await;
+				sign(&crypto, &clock(), &chain, &keys, &forged, b"wallet").await;
 
 			assert_eq!(code(result), "invalid_permit");
 		});
@@ -1429,20 +1516,14 @@ mod data_signature_verify {
 			let (keys, permit) = session(&crypto, &chain, &a).await;
 			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
 
-			let data = verify(
-				&crypto,
-				&chain,
-				&permit,
-				&signed.step_hash,
-				b"wallet",
-				&signed.signature,
-			)
-			.await
-			.unwrap();
+			let (data, _) =
+				verify(&crypto, &chain, &permit, &signed.signature, b"wallet")
+					.await
+					.unwrap();
 
 			assert_eq!(data.credential_id(), &a.id());
-			assert_eq!(data.signing_public_key(), keys.signing_public_key());
-			assert_eq!(data.ecdh_public_key(), keys.ecdh_public_key());
+			assert_eq!(data.signing_key(), &keys.signing_key().unwrap());
+			assert_eq!(data.recipient_key(), &keys.recipient_key().unwrap());
 			assert_eq!(data.expires_at(), EXPIRES_AT);
 		});
 	}
@@ -1456,22 +1537,15 @@ mod data_signature_verify {
 			let (keys, permit) = session(&crypto, &chain, &a).await;
 			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
 
-			let result = verify(
-				&crypto,
-				&chain,
-				&permit,
-				&signed.step_hash,
-				b"forged",
-				&signed.signature,
-			)
-			.await;
+			let result =
+				verify(&crypto, &chain, &permit, &signed.signature, b"forged").await;
 
 			assert_eq!(code(result), "invalid_signature");
 		});
 	}
 
-	/// The passkey is still trusted in the later step, so only the step in the
-	/// signed bytes stops this.
+	/// The passkey is still trusted in the later step, so only the signed step
+	/// header stops this.
 	#[test]
 	fn rejects_a_signature_moved_to_a_later_step() {
 		pollster::block_on(async {
@@ -1483,27 +1557,17 @@ mod data_signature_verify {
 			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
 			add(&crypto, &mut chain, &a, &b).await;
 			let step_2 = chain.head_hash().unwrap();
-
-			let moved = verify(
-				&crypto,
-				&chain,
-				&permit,
-				&step_2,
-				b"wallet",
+			let moved = with_protected_value(
 				&signed.signature,
-			)
-			.await;
-			let original = verify(
-				&crypto,
-				&chain,
-				&permit,
-				&signed.step_hash,
-				b"wallet",
-				&signed.signature,
-			)
-			.await;
+				STEP_HASH_HEADER,
+				hash_value(&step_2),
+			);
 
-			assert_eq!(code(moved), "invalid_signature");
+			let result = verify(&crypto, &chain, &permit, &moved, b"wallet").await;
+			let original =
+				verify(&crypto, &chain, &permit, &signed.signature, b"wallet").await;
+
+			assert_eq!(code(result), "invalid_signature");
 			assert!(original.is_ok());
 		});
 	}
@@ -1527,20 +1591,14 @@ mod data_signature_verify {
 			)
 			.await
 			.unwrap();
-			assert_ne!(other_permit.hash(), permit.hash());
+			assert_ne!(other_permit.hash().unwrap(), permit.hash().unwrap());
 			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
 
-			let result = verify(
-				&crypto,
-				&chain,
-				&other_permit,
-				&signed.step_hash,
-				b"wallet",
-				&signed.signature,
-			)
-			.await;
+			let result =
+				verify(&crypto, &chain, &other_permit, &signed.signature, b"wallet")
+					.await;
 
-			assert_eq!(code(result), "invalid_signature");
+			assert_eq!(code(result), "invalid_permit");
 		});
 	}
 
@@ -1554,17 +1612,11 @@ mod data_signature_verify {
 			let (_, other_permit) = session(&crypto, &chain, &a).await;
 			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
 
-			let result = verify(
-				&crypto,
-				&chain,
-				&other_permit,
-				&signed.step_hash,
-				b"wallet",
-				&signed.signature,
-			)
-			.await;
+			let result =
+				verify(&crypto, &chain, &other_permit, &signed.signature, b"wallet")
+					.await;
 
-			assert_eq!(code(result), "invalid_signature");
+			assert_eq!(code(result), "invalid_permit");
 		});
 	}
 
@@ -1580,48 +1632,187 @@ mod data_signature_verify {
 			let last = changed.len() - 1;
 			changed[last] ^= 1;
 
-			let result = verify(
-				&crypto,
-				&chain,
-				&permit,
-				&signed.step_hash,
-				b"wallet",
-				&changed,
-			)
-			.await;
+			let result = verify(&crypto, &chain, &permit, &changed, b"wallet").await;
 
 			assert_eq!(code(result), "invalid_signature");
 		});
 	}
 
 	#[test]
-	fn rejects_malformed_signatures() {
+	fn rejects_malformed_signatures_inside_the_envelope() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let (keys, permit) = session(&crypto, &chain, &a).await;
 			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
+			let signature = sign1_of(&signed.signature).signature;
 			let malformed = [
 				("empty", vec![]),
-				("one byte short", signed.signature[..63].to_vec()),
-				("one byte long", [&signed.signature[..], &[0]].concat()),
-				("all zeros", vec![0; 64]),
+				("one byte short", signature[..signature.len() - 1].to_vec()),
+				("one byte long", [&signature[..], &[0]].concat()),
+				("all zeros", vec![0; signature.len()]),
 			];
 
 			for (name, signature) in malformed {
-				let result = verify(
-					&crypto,
-					&chain,
-					&permit,
-					&signed.step_hash,
-					b"wallet",
-					&signature,
-				)
-				.await;
+				let envelope = with_envelope_signature(&signed.signature, signature);
+
+				let result =
+					verify(&crypto, &chain, &permit, &envelope, b"wallet").await;
 
 				assert_eq!(code(result), "invalid_signature", "{name}");
 			}
+		});
+	}
+
+	#[test]
+	fn rejects_bytes_that_are_not_an_envelope() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
+			let cases = [
+				("empty", vec![]),
+				("garbage", b"not an envelope".to_vec()),
+				(
+					"truncated",
+					signed.signature[..signed.signature.len() - 1].to_vec(),
+				),
+			];
+
+			for (name, bytes) in cases {
+				let result = verify(&crypto, &chain, &permit, &bytes, b"wallet").await;
+
+				assert_eq!(code(result), "invalid_input", "{name}");
+			}
+		});
+	}
+
+	#[test]
+	fn rejects_an_envelope_missing_the_step_or_the_permit() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+			let step = chain.head_hash().unwrap();
+			let permit_hash = permit.hash().unwrap();
+			let cases = [
+				(
+					"no step",
+					vec![(PERMIT_HASH_HEADER, hash_value(&permit_hash))],
+				),
+				("no permit", vec![(STEP_HASH_HEADER, hash_value(&step))]),
+				(
+					"step isn't a hash",
+					vec![
+						(STEP_HASH_HEADER, Value::Bytes(vec![1])),
+						(PERMIT_HASH_HEADER, hash_value(&permit_hash)),
+					],
+				),
+				(
+					"permit isn't a hash",
+					vec![
+						(STEP_HASH_HEADER, hash_value(&step)),
+						(PERMIT_HASH_HEADER, Value::Text("x".into())),
+					],
+				),
+			];
+
+			for (name, headers) in cases {
+				let envelope = create_hash_envelope(
+					&crypto,
+					keys.sign_alg(),
+					Typ::DataV1,
+					headers,
+					&Hash::new(b"wallet"),
+					keys.signing_private_key(),
+				)
+				.await
+				.unwrap();
+
+				let result =
+					verify(&crypto, &chain, &permit, &envelope, b"wallet").await;
+
+				assert_eq!(code(result), "invalid_input", "{name}");
+			}
+		});
+	}
+
+	#[test]
+	fn rejects_an_envelope_with_another_typ() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+			let step = chain.head_hash().unwrap();
+
+			for typ in [Typ::StepV1, Typ::PermitV1, Typ::PrivateKeyV1] {
+				let envelope = create_hash_envelope(
+					&crypto,
+					keys.sign_alg(),
+					typ,
+					hash_headers(&step, &permit.hash().unwrap()),
+					&Hash::new(b"wallet"),
+					keys.signing_private_key(),
+				)
+				.await
+				.unwrap();
+
+				let result =
+					verify(&crypto, &chain, &permit, &envelope, b"wallet").await;
+
+				assert_eq!(code(result), "invalid_input", "{typ:?}");
+			}
+		});
+	}
+
+	/// Data written by a newer client says an update is needed.
+	#[test]
+	fn rejects_an_envelope_from_another_version_as_an_unsupported_version() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
+			let newer = with_protected_value(
+				&signed.signature,
+				TYP,
+				Value::Text(Typ::DataV1.as_str().replace("v=1", "v=2")),
+			);
+
+			let result = verify(&crypto, &chain, &permit, &newer, b"wallet").await;
+
+			assert_eq!(code(result), "unsupported_version");
+		});
+	}
+
+	#[test]
+	fn accepts_an_envelope_hashed_with_sha384() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+			let step = chain.head_hash().unwrap();
+			let envelope = create_hash_envelope(
+				&crypto,
+				keys.sign_alg(),
+				Typ::DataV1,
+				hash_headers(&step, &permit.hash().unwrap()),
+				&Hash::sha384(b"wallet"),
+				keys.signing_private_key(),
+			)
+			.await
+			.unwrap();
+
+			let result = verify(&crypto, &chain, &permit, &envelope, b"wallet").await;
+
+			assert!(result.is_ok());
 		});
 	}
 
@@ -1633,104 +1824,58 @@ mod data_signature_verify {
 			let chain = chain_started_by(&crypto, &a).await;
 			let (_, permit) = session(&crypto, &chain, &a).await;
 			let step = chain.head_hash().unwrap();
-			let other = crypto.sign_generate().await.unwrap();
-			let signature = crypto
-				.sign(
-					&other.private,
-					&data_bytes(&step, &permit.hash(), b"wallet"),
-				)
-				.await
-				.unwrap();
+			let other = crypto.sign_generate(SignAlg::CURRENT).await.unwrap();
+			let envelope = envelope_by(
+				&crypto,
+				&other.private,
+				&step,
+				&permit.hash().unwrap(),
+				b"wallet",
+			)
+			.await;
 
-			let result =
-				verify(&crypto, &chain, &permit, &step, b"wallet", &signature).await;
+			let result = verify(&crypto, &chain, &permit, &envelope, b"wallet").await;
 
 			assert_eq!(code(result), "invalid_signature");
 		});
 	}
 
 	#[test]
-	fn rejects_a_signature_without_the_data_label() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let a = member(&crypto, 1).await;
-			let chain = chain_started_by(&crypto, &a).await;
-			let (keys, permit) = session(&crypto, &chain, &a).await;
-			let step = chain.head_hash().unwrap();
-			let step_bytes = step.to_bytes().unwrap();
-			let permit_bytes = permit.hash().to_bytes().unwrap();
-			let unlabelled =
-				[&b"wallet"[..], &step_bytes[..], &permit_bytes[..]].concat();
-			let as_permit = [
-				&b"wallet-session-permit-v1"[..],
-				&b"wallet"[..],
-				&step_bytes[..],
-				&permit_bytes[..],
-			]
-			.concat();
-
-			for (name, bytes) in
-				[("no label", unlabelled), ("permit label", as_permit)]
-			{
-				let signature = crypto
-					.sign(keys.signing_private_key(), &bytes)
-					.await
-					.unwrap();
-
-				let result =
-					verify(&crypto, &chain, &permit, &step, b"wallet", &signature).await;
-
-				assert_eq!(code(result), "invalid_signature", "{name}");
-			}
-		});
-	}
-
-	#[test]
-	fn rejects_a_permit_signature_reused_as_a_data_signature() {
+	fn rejects_a_permit_passed_as_a_data_signature() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let (_, permit) = session(&crypto, &chain, &a).await;
-			let raw = raw(&permit);
+			let payload = sign1_of(&permit.to_bytes()).payload.unwrap();
 
-			let result = verify(
-				&crypto,
-				&chain,
-				&permit,
-				&chain.head_hash().unwrap(),
-				&raw.data,
-				&raw.signature,
-			)
-			.await;
+			let result =
+				verify(&crypto, &chain, &permit, &permit.to_bytes(), &payload).await;
 
-			assert_eq!(code(result), "invalid_signature");
+			assert_eq!(code(result), "invalid_input");
 		});
 	}
 
-	/// The data signature is genuine, made with the session key over the forged
-	/// permit's own hash. Only the permit check stops it.
+	/// The envelope is genuine, made with the session key under the forged
+	/// permit's hash. Only the permit check stops it.
 	#[test]
-	fn rejects_a_forged_permit_even_with_a_matching_data_signature() {
+	fn rejects_a_forged_permit_even_with_a_matching_envelope() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let (keys, permit) = session(&crypto, &chain, &a).await;
-			let mut raw = raw(&permit);
-			raw.signature = vec![0; 64];
-			let forged = from_raw(&raw);
-			let step = chain.head_hash().unwrap();
-			let signature = crypto
-				.sign(
-					keys.signing_private_key(),
-					&data_bytes(&step, &forged.hash(), b"wallet"),
-				)
-				.await
-				.unwrap();
+			let forged = with_zeroed_signature(&permit);
+			let envelope = envelope_by(
+				&crypto,
+				keys.signing_private_key(),
+				&chain.head_hash().unwrap(),
+				&forged.hash().unwrap(),
+				b"wallet",
+			)
+			.await;
 
-			let result =
-				verify(&crypto, &chain, &forged, &step, b"wallet", &signature).await;
+			let result = verify(&crypto, &chain, &forged, &envelope, b"wallet").await;
 
 			assert_eq!(code(result), "invalid_permit");
 		});
@@ -1743,17 +1888,16 @@ mod data_signature_verify {
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let (keys, permit) = session(&crypto, &chain, &a).await;
-			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
-
-			let result = verify(
+			let envelope = envelope_by(
 				&crypto,
-				&chain,
-				&permit,
+				keys.signing_private_key(),
 				&Hash::sha512(b"elsewhere"),
+				&permit.hash().unwrap(),
 				b"wallet",
-				&signed.signature,
 			)
 			.await;
+
+			let result = verify(&crypto, &chain, &permit, &envelope, b"wallet").await;
 
 			assert_eq!(code(result), "invalid_permit");
 		});
@@ -1770,26 +1914,19 @@ mod data_signature_verify {
 			let (keys, permit) = session(&crypto, &chain, &b).await;
 			let signed = sign_now(&crypto, &chain, &keys, &permit, b"wallet").await;
 			remove(&crypto, &mut chain, &a, &b).await;
-			let step_3 = chain.head_hash().unwrap();
+			let under_step_3 = envelope_by(
+				&crypto,
+				keys.signing_private_key(),
+				&chain.head_hash().unwrap(),
+				&permit.hash().unwrap(),
+				b"wallet",
+			)
+			.await;
 
-			let then = verify(
-				&crypto,
-				&chain,
-				&permit,
-				&signed.step_hash,
-				b"wallet",
-				&signed.signature,
-			)
-			.await;
-			let now = verify(
-				&crypto,
-				&chain,
-				&permit,
-				&step_3,
-				b"wallet",
-				&signed.signature,
-			)
-			.await;
+			let then =
+				verify(&crypto, &chain, &permit, &signed.signature, b"wallet").await;
+			let now =
+				verify(&crypto, &chain, &permit, &under_step_3, b"wallet").await;
 
 			assert!(then.is_ok());
 			assert_eq!(code(now), "invalid_permit");
@@ -1806,16 +1943,16 @@ mod data_signature_verify {
 			let step_1 = chain.head_hash().unwrap();
 			add(&crypto, &mut chain, &a, &b).await;
 			let (keys, permit) = session(&crypto, &chain, &b).await;
-			let signature = crypto
-				.sign(
-					keys.signing_private_key(),
-					&data_bytes(&step_1, &permit.hash(), b"wallet"),
-				)
-				.await
-				.unwrap();
+			let envelope = envelope_by(
+				&crypto,
+				keys.signing_private_key(),
+				&step_1,
+				&permit.hash().unwrap(),
+				b"wallet",
+			)
+			.await;
 
-			let result =
-				verify(&crypto, &chain, &permit, &step_1, b"wallet", &signature).await;
+			let result = verify(&crypto, &chain, &permit, &envelope, b"wallet").await;
 
 			assert_eq!(code(result), "invalid_permit");
 		});
@@ -1838,17 +1975,17 @@ mod data_signature_verify {
 			)
 			.await
 			.unwrap();
-			let step = chain.head_hash().unwrap();
-			let signature = crypto
-				.sign(
-					keys.signing_private_key(),
-					&data_bytes(&step, &expired.hash(), b"wallet"),
-				)
-				.await
-				.unwrap();
+			let envelope = envelope_by(
+				&crypto,
+				keys.signing_private_key(),
+				&chain.head_hash().unwrap(),
+				&expired.hash().unwrap(),
+				b"wallet",
+			)
+			.await;
 
 			let result =
-				verify(&crypto, &chain, &expired, &step, b"wallet", &signature).await;
+				verify(&crypto, &chain, &expired, &envelope, b"wallet").await;
 
 			assert!(result.is_ok());
 		});
@@ -1871,15 +2008,8 @@ mod data_signature_verify {
 			.await
 			.unwrap();
 
-			let result = verify(
-				&crypto,
-				&reloaded,
-				&permit,
-				&signed.step_hash,
-				b"wallet",
-				&signed.signature,
-			)
-			.await;
+			let result =
+				verify(&crypto, &reloaded, &permit, &signed.signature, b"wallet").await;
 
 			assert!(result.is_ok());
 		});
@@ -1898,136 +2028,244 @@ mod session_permit_from_bytes {
 	fn rejects_an_empty_input() {
 		assert_eq!(code(Permit::from_bytes(&[])), "invalid_permit");
 	}
-}
 
-mod session_keys_unwrap_key {
-	use super::*;
-
+	/// `typ` carries the version, so a permit from another version says so.
 	#[test]
-	fn unwraps_a_key_wrapped_for_the_session() {
+	fn rejects_another_version_as_an_unsupported_version() {
 		pollster::block_on(async {
 			let crypto = crypto();
-			let keys = Keys::generate(&crypto).await.unwrap();
-			let (ephemeral, wrapped) =
-				wrap_for(&crypto, keys.ecdh_public_key(), &CONTENT_KEY).await;
+			let typ = Typ::PermitV1.as_str();
+			for (name, version) in [("v=2", "v=2"), ("v=0", "v=0")] {
+				let bytes = raw_sign1(
+					&crypto,
+					HeaderBuilder::new()
+						.algorithm(SignAlg::CURRENT.to_iana())
+						.value(TYP, Value::Text(typ.replace("v=1", version)))
+						.build(),
+					Header::default(),
+				)
+				.await;
 
-			let key = keys
-				.unwrap_key(&crypto, &ephemeral, &wrapped)
-				.await
-				.unwrap();
-
-			assert_eq!(key, CONTENT_KEY);
+				assert_eq!(
+					code(Permit::from_bytes(&bytes)),
+					"unsupported_version",
+					"{name}"
+				);
+			}
 		});
 	}
 
 	#[test]
-	fn unwraps_after_a_round_trip_through_bytes() {
+	fn rejects_a_typ_that_isnt_a_permit_typ() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let typ = Typ::PermitV1.as_str();
+			let cases = [
+				("no version", Value::Text(typ.replace("; v=1", ""))),
+				("v=1 with a trailing space", Value::Text(format!("{typ} "))),
+				("data typ", Value::Text(Typ::DataV1.as_str().into())),
+				("not text", Value::from(1)),
+			];
+
+			for (name, typ) in cases {
+				let bytes = raw_sign1(
+					&crypto,
+					HeaderBuilder::new()
+						.algorithm(SignAlg::CURRENT.to_iana())
+						.value(TYP, typ)
+						.build(),
+					Header::default(),
+				)
+				.await;
+
+				assert_eq!(
+					code(Permit::from_bytes(&bytes)),
+					"invalid_permit",
+					"{name}"
+				);
+			}
+		});
+	}
+
+	#[test]
+	fn rejects_a_missing_typ_or_one_only_in_the_unprotected_header() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let alg_only = || {
+				HeaderBuilder::new()
+					.algorithm(SignAlg::CURRENT.to_iana())
+					.build()
+			};
+			let typ_header = HeaderBuilder::new()
+				.value(TYP, Value::Text(Typ::PermitV1.as_str().into()))
+				.build();
+
+			let missing = raw_sign1(&crypto, alg_only(), Header::default()).await;
+			let unprotected = raw_sign1(&crypto, alg_only(), typ_header).await;
+
+			assert_eq!(code(Permit::from_bytes(&missing)), "invalid_permit");
+			assert_eq!(code(Permit::from_bytes(&unprotected)), "invalid_permit");
+		});
+	}
+}
+
+mod session_keys_decrypt {
+	use super::*;
+
+	#[test]
+	fn opens_what_was_encrypted_for_the_session() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let keys = Keys::generate(&crypto).await.unwrap();
-			let (ephemeral, wrapped) =
-				wrap_for(&crypto, keys.ecdh_public_key(), &CONTENT_KEY).await;
+			let mine = keys.recipient_key().unwrap();
+			let bytes = encrypt_for(&crypto, &[(&b"me"[..], &mine)]).await;
+
+			let plaintext = keys.decrypt(&crypto, &bytes, b"me", AAD).await.unwrap();
+
+			assert_eq!(plaintext, PLAINTEXT);
+		});
+	}
+
+	#[test]
+	fn opens_after_a_round_trip_through_bytes() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let keys = Keys::generate(&crypto).await.unwrap();
+			let mine = keys.recipient_key().unwrap();
+			let bytes = encrypt_for(&crypto, &[(&b"me"[..], &mine)]).await;
 			let restored = Keys::from_bytes(&crypto, &keys.to_bytes().unwrap())
 				.await
 				.unwrap();
 
-			let key = restored
-				.unwrap_key(&crypto, &ephemeral, &wrapped)
-				.await
-				.unwrap();
+			let plaintext =
+				restored.decrypt(&crypto, &bytes, b"me", AAD).await.unwrap();
 
-			assert_eq!(key, CONTENT_KEY);
+			assert_eq!(plaintext, PLAINTEXT);
 		});
 	}
 
 	#[test]
-	fn refuses_a_key_wrapped_for_another_session() {
+	fn opens_only_its_own_entry() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let keys = Keys::generate(&crypto).await.unwrap();
 			let other = Keys::generate(&crypto).await.unwrap();
-			let (ephemeral, wrapped) =
-				wrap_for(&crypto, other.ecdh_public_key(), &CONTENT_KEY).await;
+			let mine = keys.recipient_key().unwrap();
+			let others = other.recipient_key().unwrap();
+			let bytes =
+				encrypt_for(&crypto, &[(&b"me"[..], &mine), (&b"other"[..], &others)])
+					.await;
 
-			let result = keys.unwrap_key(&crypto, &ephemeral, &wrapped).await;
+			let mine = keys.decrypt(&crypto, &bytes, b"me", AAD).await;
+			let theirs = keys.decrypt(&crypto, &bytes, b"other", AAD).await;
+
+			assert_eq!(mine.unwrap(), PLAINTEXT);
+			assert_eq!(code(theirs), "invalid_input");
+		});
+	}
+
+	#[test]
+	fn refuses_an_entry_made_for_another_session_under_its_kid() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let keys = Keys::generate(&crypto).await.unwrap();
+			let other = Keys::generate(&crypto).await.unwrap();
+			let others = other.recipient_key().unwrap();
+			let bytes = encrypt_for(&crypto, &[(&b"me"[..], &others)]).await;
+
+			let result = keys.decrypt(&crypto, &bytes, b"me", AAD).await;
 
 			assert_eq!(code(result), "invalid_input");
 		});
 	}
 
 	#[test]
-	fn refuses_the_wrong_ephemeral_public_key() {
+	fn refuses_a_kid_with_no_entry() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let keys = Keys::generate(&crypto).await.unwrap();
-			let (_, wrapped) =
-				wrap_for(&crypto, keys.ecdh_public_key(), &CONTENT_KEY).await;
-			let (other_ephemeral, _) =
-				wrap_for(&crypto, keys.ecdh_public_key(), &CONTENT_KEY).await;
+			let mine = keys.recipient_key().unwrap();
+			let bytes = encrypt_for(&crypto, &[(&b"me"[..], &mine)]).await;
 
-			let result = keys.unwrap_key(&crypto, &other_ephemeral, &wrapped).await;
+			let result = keys.decrypt(&crypto, &bytes, b"someone else", AAD).await;
 
 			assert_eq!(code(result), "invalid_input");
 		});
 	}
 
 	#[test]
-	fn refuses_an_ephemeral_public_key_that_is_not_a_key() {
+	fn refuses_other_external_aad() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let keys = Keys::generate(&crypto).await.unwrap();
-			let (_, wrapped) =
-				wrap_for(&crypto, keys.ecdh_public_key(), &CONTENT_KEY).await;
+			let mine = keys.recipient_key().unwrap();
+			let bytes = encrypt_for(&crypto, &[(&b"me"[..], &mine)]).await;
 
-			for ephemeral in
-				[vec![], vec![4; 65], [[4].as_slice(), &[0; 64]].concat()]
-			{
-				let result = keys.unwrap_key(&crypto, &ephemeral, &wrapped).await;
+			let result = keys.decrypt(&crypto, &bytes, b"me", b"other header").await;
+
+			assert_eq!(code(result), "invalid_input");
+		});
+	}
+
+	#[test]
+	fn refuses_another_typ() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let keys = Keys::generate(&crypto).await.unwrap();
+			let mine = keys.recipient_key().unwrap();
+			let bytes =
+				encrypt_with_typ(&crypto, Typ::PrivateKeyV1, &[(&b"me"[..], &mine)])
+					.await;
+
+			let result = keys.decrypt(&crypto, &bytes, b"me", AAD).await;
+
+			assert_eq!(code(result), "invalid_input");
+		});
+	}
+
+	#[test]
+	fn refuses_bytes_that_are_not_an_encrypted_object() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let keys = Keys::generate(&crypto).await.unwrap();
+
+			for bytes in [&b""[..], b"garbage"] {
+				let result = keys.decrypt(&crypto, bytes, b"me", AAD).await;
 				assert_eq!(code(result), "invalid_input");
 			}
 		});
 	}
 
+	/// An object from a newer client says an update is needed.
 	#[test]
-	fn refuses_every_changed_byte_of_the_wrapped_key() {
+	fn refuses_another_version_as_an_unsupported_version() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let keys = Keys::generate(&crypto).await.unwrap();
-			let (ephemeral, wrapped) =
-				wrap_for(&crypto, keys.ecdh_public_key(), &CONTENT_KEY).await;
+			let mine = keys.recipient_key().unwrap();
+			let bytes = encrypt_for(&crypto, &[(&b"me"[..], &mine)]).await;
+			let mut object = CoseEncrypt::from_slice(&bytes).unwrap();
+			let mut header = object.protected.header.clone();
+			header.rest = vec![(
+				Label::Int(TYP),
+				Value::Text(Typ::EncryptedV1.as_str().replace("v=1", "v=2")),
+			)];
+			object.protected = ProtectedHeader {
+				original_data: None,
+				header,
+			};
 
-			for index in 0..wrapped.len() {
-				let mut changed = wrapped.clone();
-				changed[index] ^= 1;
-				let result = keys.unwrap_key(&crypto, &ephemeral, &changed).await;
-				assert_eq!(code(result), "invalid_input", "byte {index}");
-			}
+			let result = keys
+				.decrypt(&crypto, &object.to_vec().unwrap(), b"me", AAD)
+				.await;
+
+			assert_eq!(code(result), "unsupported_version");
 		});
 	}
 
 	#[test]
-	fn refuses_a_wrapped_key_of_the_wrong_length() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let keys = Keys::generate(&crypto).await.unwrap();
-			let (ephemeral, wrapped) =
-				wrap_for(&crypto, keys.ecdh_public_key(), &CONTENT_KEY).await;
-
-			for length in [0, 32, 39] {
-				let result = keys
-					.unwrap_key(&crypto, &ephemeral, &wrapped[..length])
-					.await;
-				assert_eq!(code(result), "invalid_input", "{length} bytes");
-			}
-			let longer = [wrapped.as_slice(), &[0; 8]].concat();
-			let result = keys.unwrap_key(&crypto, &ephemeral, &longer).await;
-			assert_eq!(code(result), "invalid_input");
-		});
-	}
-
-	#[test]
-	fn the_permit_key_is_the_one_that_unwraps() {
-		// Writers wrap to the ECDH key in the permit, not to anything local.
+	fn the_permit_key_is_the_one_that_opens() {
+		// Writers encrypt to the ECDH key in the permit, not to anything local.
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
@@ -2038,26 +2276,22 @@ mod session_keys_unwrap_key {
 				.verify_self(&crypto, &chain, &chain.head_hash().unwrap())
 				.await
 				.unwrap();
-			let (ephemeral, wrapped) =
-				wrap_for(&crypto, data.ecdh_public_key(), &CONTENT_KEY).await;
+			let kid = permit_kid(&permit);
+			let bytes =
+				encrypt_for(&crypto, &[(&kid[..], data.recipient_key())]).await;
 
-			let key = keys
-				.unwrap_key(&crypto, &ephemeral, &wrapped)
-				.await
-				.unwrap();
+			let plaintext = keys.decrypt(&crypto, &bytes, &kid, AAD).await.unwrap();
 
-			assert_eq!(key, CONTENT_KEY);
+			assert_eq!(plaintext, PLAINTEXT);
 		});
 	}
 }
 
-mod wrap_key_for_account_recipients {
-	use crate::session_keys::recipients::wrap_key_for_account_recipients;
-
+mod encrypt_for_account_recipients {
 	use super::*;
 
 	#[test]
-	fn wraps_for_every_passkey_in_the_last_step() {
+	fn encrypts_for_every_passkey_in_the_last_step() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
@@ -2067,34 +2301,39 @@ mod wrap_key_for_account_recipients {
 			add(&crypto, &mut chain, &a, &b).await;
 			add(&crypto, &mut chain, &b, &c).await;
 
-			let wrapped = wrap_now(&crypto, &chain, &[]).await.unwrap();
+			let bytes = encrypt_now(&crypto, &chain, &[]).await.unwrap();
 
-			assert_eq!(passkey_ids(&wrapped), sorted(vec![a.id(), b.id(), c.id()]));
+			assert_eq!(kids(&bytes), sorted(vec![a.id(), b.id(), c.id()]));
 			for m in [&a, &b, &c] {
-				assert_eq!(unwrap_as_passkey(&crypto, &wrapped, m).await, CONTENT_KEY);
+				assert_eq!(open_as_passkey(&crypto, &bytes, m).await, PLAINTEXT);
 			}
 		});
 	}
 
 	#[test]
-	fn a_passkey_cannot_unwrap_another_passkeys_entry() {
+	fn a_passkey_cannot_open_another_passkeys_entry() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let b = member(&crypto, 2).await;
 			let mut chain = chain_started_by(&crypto, &a).await;
 			add(&crypto, &mut chain, &a, &b).await;
-
-			let wrapped = wrap_now(&crypto, &chain, &[]).await.unwrap();
+			let bytes = encrypt_now(&crypto, &chain, &[]).await.unwrap();
+			let mut entries = CoseEncrypt::from_slice(&bytes).unwrap();
+			// b's key under a's kid, so b's decrypt finds a's entry
+			for entry in &mut entries.recipients {
+				entry.unprotected.key_id = if entry.unprotected.key_id == a.id() {
+					b.id()
+				} else {
+					a.id()
+				};
+			}
 
 			let result = b
 				.unlocked
-				.unwrap_key(
-					&crypto,
-					ephemeral(&wrapped),
-					&passkey_entry(&wrapped, &a.id()),
-				)
+				.decrypt(&crypto, &entries.to_vec().unwrap(), AAD)
 				.await;
+
 			assert!(result.is_err());
 		});
 	}
@@ -2109,21 +2348,15 @@ mod wrap_key_for_account_recipients {
 			add(&crypto, &mut chain, &a, &b).await;
 			remove(&crypto, &mut chain, &a, &b).await;
 
-			let wrapped = wrap_now(&crypto, &chain, &[]).await.unwrap();
+			let bytes = encrypt_now(&crypto, &chain, &[]).await.unwrap();
 
-			assert_eq!(passkey_ids(&wrapped), vec![a.id()]);
-			for (_, entry) in passkey_entries(&wrapped) {
-				let result = b
-					.unlocked
-					.unwrap_key(&crypto, ephemeral(&wrapped), &entry)
-					.await;
-				assert!(result.is_err());
-			}
+			assert_eq!(kids(&bytes), vec![a.id()]);
+			assert!(b.unlocked.decrypt(&crypto, &bytes, AAD).await.is_err());
 		});
 	}
 
 	#[test]
-	fn wraps_for_every_valid_session() {
+	fn encrypts_for_every_valid_session() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
@@ -2138,20 +2371,22 @@ mod wrap_key_for_account_recipients {
 			];
 			let permits = permits_of(&sessions);
 
-			let wrapped = wrap_now(&crypto, &chain, &permits).await.unwrap();
+			let bytes = encrypt_now(&crypto, &chain, &permits).await.unwrap();
 
-			assert_eq!(session_hashes(&wrapped), sorted_hashes(&permits));
+			let mut expected = vec![a.id(), b.id()];
+			expected.extend(permits.iter().map(permit_kid));
+			assert_eq!(kids(&bytes), sorted(expected));
 			for (keys, permit) in &sessions {
 				assert_eq!(
-					unwrap_as_session(&crypto, &wrapped, keys, permit).await,
-					CONTENT_KEY
+					open_as_session(&crypto, &bytes, keys, permit).await,
+					PLAINTEXT
 				);
 			}
 		});
 	}
 
 	#[test]
-	fn a_session_cannot_unwrap_another_sessions_entry() {
+	fn a_session_cannot_open_another_sessions_entry() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
@@ -2159,32 +2394,44 @@ mod wrap_key_for_account_recipients {
 			let (keys, _) = session(&crypto, &chain, &a).await;
 			let (_, other_permit) = session(&crypto, &chain, &a).await;
 
-			let wrapped = wrap_now(&crypto, &chain, &[copy(&other_permit)])
+			let bytes = encrypt_now(&crypto, &chain, &[copy(&other_permit)])
 				.await
 				.unwrap();
 
 			let result = keys
-				.unwrap_key(
-					&crypto,
-					ephemeral(&wrapped),
-					&session_entry(&wrapped, &other_permit.hash()),
-				)
+				.decrypt(&crypto, &bytes, &permit_kid(&other_permit), AAD)
 				.await;
 			assert_eq!(code(result), "invalid_input");
 		});
 	}
 
 	#[test]
-	fn wraps_with_no_permits() {
+	fn a_session_left_out_cannot_open_it() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+
+			let bytes = encrypt_now(&crypto, &chain, &[]).await.unwrap();
+
+			let result = keys
+				.decrypt(&crypto, &bytes, &permit_kid(&permit), AAD)
+				.await;
+			assert_eq!(code(result), "invalid_input");
+		});
+	}
+
+	#[test]
+	fn encrypts_with_no_permits() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 
-			let wrapped = wrap_now(&crypto, &chain, &[]).await.unwrap();
+			let bytes = encrypt_now(&crypto, &chain, &[]).await.unwrap();
 
-			assert_eq!(passkey_ids(&wrapped), vec![a.id()]);
-			assert!(session_hashes(&wrapped).is_empty());
+			assert_eq!(kids(&bytes), vec![a.id()]);
 		});
 	}
 
@@ -2195,13 +2442,13 @@ mod wrap_key_for_account_recipients {
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let (_, permit) = session(&crypto, &chain, &a).await;
-			let hash = permit.hash();
+			let kid = permit_kid(&permit);
 
-			let wrapped = wrap_at(&crypto, EXPIRES_AT, &chain, &[permit])
+			let bytes = encrypt_at(&crypto, EXPIRES_AT, &chain, &[permit])
 				.await
 				.unwrap();
 
-			assert_eq!(session_hashes(&wrapped), vec![hash]);
+			assert_eq!(kids(&bytes), sorted(vec![a.id(), kid]));
 		});
 	}
 
@@ -2213,12 +2460,11 @@ mod wrap_key_for_account_recipients {
 			let chain = chain_started_by(&crypto, &a).await;
 			let (_, permit) = session(&crypto, &chain, &a).await;
 
-			let wrapped = wrap_at(&crypto, EXPIRES_AT + 1, &chain, &[permit])
+			let bytes = encrypt_at(&crypto, EXPIRES_AT + 1, &chain, &[permit])
 				.await
 				.unwrap();
 
-			assert!(session_hashes(&wrapped).is_empty());
-			assert_eq!(passkey_ids(&wrapped), vec![a.id()]);
+			assert_eq!(kids(&bytes), vec![a.id()]);
 		});
 	}
 
@@ -2231,14 +2477,14 @@ mod wrap_key_for_account_recipients {
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let (_, permit) = session(&crypto, &chain, &a).await;
-			let backend = crypto.ecdh_generate().await.unwrap();
+			let backend = crypto.ecdh_generate(Curve::CURRENT).await.unwrap();
 			let swapped = with_data(&permit, |data| {
-				data.ecdh_public_key = backend.public.clone();
+				data.recipient_key = recipient_key_of(backend.public);
 			});
 
-			let wrapped = wrap_now(&crypto, &chain, &[swapped]).await.unwrap();
+			let bytes = encrypt_now(&crypto, &chain, &[swapped]).await.unwrap();
 
-			assert!(session_hashes(&wrapped).is_empty());
+			assert_eq!(kids(&bytes), vec![a.id()]);
 		});
 	}
 
@@ -2253,11 +2499,11 @@ mod wrap_key_for_account_recipients {
 				data.expires_at = EXPIRES_AT + VALID_FOR;
 			});
 
-			let wrapped = wrap_at(&crypto, EXPIRES_AT + 1, &chain, &[extended])
+			let bytes = encrypt_at(&crypto, EXPIRES_AT + 1, &chain, &[extended])
 				.await
 				.unwrap();
 
-			assert!(session_hashes(&wrapped).is_empty());
+			assert_eq!(kids(&bytes), vec![a.id()]);
 		});
 	}
 
@@ -2269,9 +2515,9 @@ mod wrap_key_for_account_recipients {
 			let chain = chain_started_by(&crypto, &a).await;
 			let forged = forged_permit(&crypto, &a.id()).await;
 
-			let wrapped = wrap_now(&crypto, &chain, &[forged]).await.unwrap();
+			let bytes = encrypt_now(&crypto, &chain, &[forged]).await.unwrap();
 
-			assert!(session_hashes(&wrapped).is_empty());
+			assert_eq!(kids(&bytes), vec![a.id()]);
 		});
 	}
 
@@ -2285,9 +2531,9 @@ mod wrap_key_for_account_recipients {
 			let other_chain = chain_started_by(&crypto, &other_a).await;
 			let (_, permit) = session(&crypto, &other_chain, &other_a).await;
 
-			let wrapped = wrap_now(&crypto, &chain, &[permit]).await.unwrap();
+			let bytes = encrypt_now(&crypto, &chain, &[permit]).await.unwrap();
 
-			assert!(session_hashes(&wrapped).is_empty());
+			assert_eq!(kids(&bytes), vec![a.id()]);
 		});
 	}
 
@@ -2302,26 +2548,24 @@ mod wrap_key_for_account_recipients {
 			let (_, permit) = session(&crypto, &chain, &b).await;
 			remove(&crypto, &mut chain, &a, &b).await;
 
-			let wrapped = wrap_now(&crypto, &chain, &[permit]).await.unwrap();
+			let bytes = encrypt_now(&crypto, &chain, &[permit]).await.unwrap();
 
-			assert!(session_hashes(&wrapped).is_empty());
+			assert_eq!(kids(&bytes), vec![a.id()]);
 		});
 	}
 
 	#[test]
-	fn skips_a_permit_whose_data_cant_be_read() {
+	fn skips_a_permit_whose_claims_cant_be_read() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
-			let unreadable = from_raw(&RawPermit {
-				data: b"not permit data".to_vec(),
-				signature: vec![0; 64],
-			});
+			let (_, permit) = session(&crypto, &chain, &a).await;
+			let unreadable = with_payload(&permit, b"not claims".to_vec());
 
-			let wrapped = wrap_now(&crypto, &chain, &[unreadable]).await.unwrap();
+			let bytes = encrypt_now(&crypto, &chain, &[unreadable]).await.unwrap();
 
-			assert!(session_hashes(&wrapped).is_empty());
+			assert_eq!(kids(&bytes), vec![a.id()]);
 		});
 	}
 
@@ -2344,14 +2588,15 @@ mod wrap_key_for_account_recipients {
 			.await
 			.unwrap();
 			let forged = forged_permit(&crypto, &a.id()).await;
-			let expected = sorted_hashes(&[copy(&first), copy(&second)]);
+			let expected =
+				sorted(vec![a.id(), permit_kid(&first), permit_kid(&second)]);
 
-			let wrapped =
-				wrap_now(&crypto, &chain, &[forged, first, expired, second])
+			let bytes =
+				encrypt_now(&crypto, &chain, &[forged, first, expired, second])
 					.await
 					.unwrap();
 
-			assert_eq!(session_hashes(&wrapped), expected);
+			assert_eq!(kids(&bytes), expected);
 		});
 	}
 
@@ -2361,7 +2606,7 @@ mod wrap_key_for_account_recipients {
 			let crypto = crypto();
 			let (chain, _) = chain_with_a_rejected_step(&crypto).await;
 
-			let result = wrap_now(&crypto, &chain, &[]).await;
+			let result = encrypt_now(&crypto, &chain, &[]).await;
 
 			assert_eq!(code(result), "steps_rejected");
 		});
@@ -2384,271 +2629,338 @@ mod wrap_key_for_account_recipients {
 			.await
 			.unwrap();
 
-			let wrapped = wrap_now(&crypto, &reloaded, &[copy(&permit)])
+			let bytes = encrypt_now(&crypto, &reloaded, &[copy(&permit)])
 				.await
 				.unwrap();
 
-			assert_eq!(unwrap_as_passkey(&crypto, &wrapped, &a).await, CONTENT_KEY);
+			assert_eq!(kids(&bytes), sorted(vec![a.id(), permit_kid(&permit)]));
+			assert_eq!(open_as_passkey(&crypto, &bytes, &a).await, PLAINTEXT);
 			assert_eq!(
-				unwrap_as_session(&crypto, &wrapped, &keys, &permit).await,
-				CONTENT_KEY
+				open_as_session(&crypto, &bytes, &keys, &permit).await,
+				PLAINTEXT
 			);
 		});
 	}
 
 	#[test]
-	fn uses_a_fresh_throwaway_key_each_call() {
+	fn is_an_encrypted_object_with_the_encrypted_typ() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 
-			let first = wrap_now(&crypto, &chain, &[]).await.unwrap();
-			let second = wrap_now(&crypto, &chain, &[]).await.unwrap();
+			let bytes = encrypt_now(&crypto, &chain, &[]).await.unwrap();
 
-			assert_ne!(ephemeral(&first), ephemeral(&second));
-			assert_ne!(
-				passkey_entry(&first, &a.id()),
-				passkey_entry(&second, &a.id())
-			);
+			let expected = HeaderBuilder::new()
+				.algorithm(EncryptAlg::CURRENT.to_iana())
+				.value(TYP, Value::Text(Typ::EncryptedV1.as_str().into()))
+				.build();
+			let object = CoseEncrypt::from_slice(&bytes).unwrap();
+			assert_eq!(object.protected.header, expected);
 		});
 	}
 
 	#[test]
-	fn an_entry_only_unwraps_with_its_own_throwaway_key() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let a = member(&crypto, 1).await;
-			let chain = chain_started_by(&crypto, &a).await;
-
-			let first = wrap_now(&crypto, &chain, &[]).await.unwrap();
-			let second = wrap_now(&crypto, &chain, &[]).await.unwrap();
-
-			let result = a
-				.unlocked
-				.unwrap_key(
-					&crypto,
-					ephemeral(&second),
-					&passkey_entry(&first, &a.id()),
-				)
-				.await;
-			assert!(result.is_err());
-		});
-	}
-
-	#[test]
-	fn the_throwaway_key_is_not_a_recipients_key() {
+	fn is_bound_to_the_external_aad() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let (keys, permit) = session(&crypto, &chain, &a).await;
 
-			let wrapped = wrap_now(&crypto, &chain, &[permit]).await.unwrap();
+			let bytes = encrypt_now(&crypto, &chain, &[copy(&permit)])
+				.await
+				.unwrap();
 
-			assert_ne!(ephemeral(&wrapped), a.passkey.ecdh_public_key());
-			assert_ne!(ephemeral(&wrapped), keys.ecdh_public_key());
+			let result = keys
+				.decrypt(&crypto, &bytes, &permit_kid(&permit), b"other header")
+				.await;
+			assert_eq!(code(result), "invalid_input");
 		});
 	}
 
 	#[test]
-	fn never_contains_the_content_key() {
+	fn uses_fresh_throwaway_keys_each_call() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+
+			let first = encrypt_now(&crypto, &chain, &[]).await.unwrap();
+			let second = encrypt_now(&crypto, &chain, &[]).await.unwrap();
+
+			assert_ne!(ephemeral_keys(&first), ephemeral_keys(&second));
+		});
+	}
+
+	#[test]
+	fn the_throwaway_keys_are_not_a_recipients_key() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let (keys, permit) = session(&crypto, &chain, &a).await;
+
+			let bytes = encrypt_now(&crypto, &chain, &[permit]).await.unwrap();
+
+			let ephemerals = ephemeral_keys(&bytes);
+			assert_eq!(ephemerals.len(), 2);
+			assert!(!ephemerals.contains(a.passkey.recipient_key().public()));
+			assert!(!ephemerals.contains(&keys.ecdh_public_key()));
+		});
+	}
+
+	#[test]
+	fn never_contains_the_plaintext() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let (_, permit) = session(&crypto, &chain, &a).await;
 
-			let wrapped = wrap_now(&crypto, &chain, &[permit]).await.unwrap();
+			let bytes = encrypt_now(&crypto, &chain, &[permit]).await.unwrap();
 
-			assert!(!contains(ephemeral(&wrapped), &CONTENT_KEY[..8]));
-			for (_, entry) in passkey_entries(&wrapped) {
-				assert!(!contains(&entry, &CONTENT_KEY[..8]));
-			}
-			for (_, entry) in session_entries(&wrapped) {
-				assert!(!contains(&entry, &CONTENT_KEY[..8]));
-			}
-		});
-	}
-
-	#[test]
-	fn refuses_a_content_key_that_is_not_32_bytes() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let a = member(&crypto, 1).await;
-			let chain = chain_started_by(&crypto, &a).await;
-
-			// 16, 24 and 40 are valid AES-KW inputs, so this needs its own check.
-			for length in [0, 16, 24, 31, 33, 40] {
-				let result = wrap_key_for_account_recipients(
-					&crypto,
-					&clock(),
-					&chain,
-					&[],
-					&vec![5; length],
-				)
-				.await;
-				assert_eq!(code(result), "invalid_input", "{length} bytes");
-			}
+			assert!(!contains(&bytes, PLAINTEXT));
 		});
 	}
 }
 
-mod permit_version {
+mod permit_claims {
 	use super::*;
 
 	#[test]
-	fn a_new_permit_is_version_1() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let a = member(&crypto, 1).await;
-			let chain = chain_started_by(&crypto, &a).await;
-			let permit = permit_by(&crypto, &chain, &a).await;
-
-			let data: RawPermitData = unpack(&raw(&permit).data);
-
-			assert_eq!(data.version, Some(version(1)));
-		});
-	}
-
-	#[test]
-	fn the_version_is_in_the_signed_and_hashed_bytes() {
-		// The signature and the hash cover exactly `data`, so changing the
-		// version after signing breaks the permit.
-		pollster::block_on(async {
-			let crypto = crypto();
-			let a = member(&crypto, 1).await;
-			let chain = chain_started_by(&crypto, &a).await;
-			let permit = permit_by(&crypto, &chain, &a).await;
-			let raw = raw(&permit);
-			let data: RawPermitData = unpack(&raw.data);
-
-			assert_eq!(data.version, Some(version(1)));
-			assert!(
-				crypto
-					.verify(
-						a.passkey.chain_signing_public_key(),
-						&permit_signed_bytes(&raw.data),
-						&raw.signature
-					)
-					.await
-					.unwrap()
-			);
-			assert_eq!(permit.hash(), Hash::sha512(&raw.data));
-		});
-	}
-
-	#[test]
-	fn verify_self_rejects_a_correctly_signed_permit_with_an_unknown_version() {
+	fn accepts_the_claims_as_written_out_by_hand() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let keys = Keys::generate(&crypto).await.unwrap();
 
-			for unknown in [0, 2, 255] {
-				let permit =
-					versioned_permit(&crypto, &a, &keys, Some(version(unknown))).await;
+			let permit = permit_signed_by(&crypto, &a, &claims_for(&a, &keys)).await;
+
+			let data = permit
+				.verify_self(&crypto, &chain, &chain.head_hash().unwrap())
+				.await
+				.unwrap();
+			assert_eq!(data.credential_id(), &a.id());
+			assert_eq!(data.expires_at(), EXPIRES_AT);
+			assert!(permit.matches(&keys).unwrap());
+		});
+	}
+
+	/// The passkey really signed these, so only the claim checks stop them.
+	#[test]
+	fn refuses_claims_a_permit_never_has() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let keys = Keys::generate(&crypto).await.unwrap();
+			let cases: Vec<(&str, Box<dyn Fn(&mut ClaimsSet)>)> = vec![
+				("sub", Box::new(|c| c.subject = Some("x".into()))),
+				("aud", Box::new(|c| c.audience = Some("x".into()))),
+				(
+					"nbf",
+					Box::new(|c| c.not_before = Some(Timestamp::WholeSeconds(0))),
+				),
+				(
+					"iat",
+					Box::new(|c| c.issued_at = Some(Timestamp::WholeSeconds(0))),
+				),
+				("cti", Box::new(|c| c.cwt_id = Some(vec![1]))),
+				(
+					"unknown private claim",
+					Box::new(|c| {
+						c.rest.push((ClaimName::PrivateUse(-65538), Value::from(1)))
+					}),
+				),
+				(
+					"unknown text claim",
+					Box::new(|c| {
+						c.rest.push((ClaimName::Text("x".into()), Value::from(1)))
+					}),
+				),
+			];
+
+			for (name, change) in cases {
+				let mut claims = claims_for(&a, &keys);
+				change(&mut claims);
+				let permit = permit_signed_by(&crypto, &a, &claims).await;
 
 				let result = permit
 					.verify_self(&crypto, &chain, &chain.head_hash().unwrap())
 					.await;
 
-				assert_eq!(code(result), "unsupported_version", "version {unknown}");
+				assert_eq!(code(result), "invalid_permit", "{name}");
 			}
 		});
 	}
 
 	#[test]
-	fn verify_self_rejects_a_correctly_signed_permit_without_a_version() {
+	fn refuses_missing_claims() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let keys = Keys::generate(&crypto).await.unwrap();
-			let permit = versioned_permit(&crypto, &a, &keys, None).await;
+			let cases: Vec<(&str, Box<dyn Fn(&mut ClaimsSet)>)> = vec![
+				("iss", Box::new(|c| c.issuer = None)),
+				("exp", Box::new(|c| c.expiration_time = None)),
+				("cnf", Box::new(|c| c.rest.retain(|(n, _)| *n != cnf()))),
+				(
+					"ECDH key",
+					Box::new(|c| {
+						c.rest
+							.retain(|(n, _)| *n != ClaimName::PrivateUse(ECDH_KEY_CLAIM))
+					}),
+				),
+			];
 
-			let result = permit
-				.verify_self(&crypto, &chain, &chain.head_hash().unwrap())
-				.await;
+			for (name, change) in cases {
+				let mut claims = claims_for(&a, &keys);
+				change(&mut claims);
+				let permit = permit_signed_by(&crypto, &a, &claims).await;
 
-			assert_eq!(code(result), "unsupported_version");
-		});
-	}
-
-	#[test]
-	fn verify_self_rejects_a_version_that_is_not_a_number() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let a = member(&crypto, 1).await;
-			let chain = chain_started_by(&crypto, &a).await;
-			let keys = Keys::generate(&crypto).await.unwrap();
-			let permit =
-				versioned_permit(&crypto, &a, &keys, Some(Value::Text("1".into())))
+				let result = permit
+					.verify_self(&crypto, &chain, &chain.head_hash().unwrap())
 					.await;
 
-			let result = permit
-				.verify_self(&crypto, &chain, &chain.head_hash().unwrap())
-				.await;
-
-			assert_eq!(code(result), "invalid_permit");
+				assert_eq!(code(result), "invalid_permit", "{name}");
+			}
 		});
 	}
 
 	#[test]
-	fn verify_rejects_data_signed_under_a_permit_with_an_unknown_version() {
+	fn refuses_malformed_claims() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let keys = Keys::generate(&crypto).await.unwrap();
-			let permit = versioned_permit(&crypto, &a, &keys, Some(version(2))).await;
-			let step = chain.head_hash().unwrap();
-			let signature = crypto
-				.sign(
-					keys.signing_private_key(),
-					&data_bytes(&step, &permit.hash(), b"wallet"),
-				)
-				.await
-				.unwrap();
+			let cases: Vec<(&str, Box<dyn Fn(&mut ClaimsSet)>)> = vec![
+				(
+					"iss isn't base64url",
+					Box::new(|c| c.issuer = Some("not base64url!".into())),
+				),
+				(
+					"exp isn't whole seconds",
+					Box::new(|c| {
+						c.expiration_time = Some(Timestamp::FractionalSeconds(1.5))
+					}),
+				),
+				(
+					"exp is negative",
+					Box::new(|c| c.expiration_time = Some(Timestamp::WholeSeconds(-1))),
+				),
+				(
+					"cnf isn't a map",
+					Box::new(|c| set_claim(c, cnf(), |v| *v = Value::from(1))),
+				),
+				(
+					"cnf key isn't under 1",
+					Box::new(|c| {
+						set_claim(c, cnf(), |v| {
+							let Value::Map(entries) = v else {
+								unreachable!()
+							};
+							entries[0].0 = Value::from(2);
+						})
+					}),
+				),
+				(
+					"cnf holds two entries",
+					Box::new(|c| {
+						set_claim(c, cnf(), |v| {
+							let Value::Map(entries) = v else {
+								unreachable!()
+							};
+							let key = entries[0].1.clone();
+							entries.push((Value::from(2), key));
+						})
+					}),
+				),
+				(
+					"ECDH key isn't a COSE_Key",
+					Box::new(|c| {
+						set_claim(c, ClaimName::PrivateUse(ECDH_KEY_CLAIM), |v| {
+							*v = Value::Bytes(vec![4; 65])
+						})
+					}),
+				),
+				(
+					"signing key without an alg",
+					Box::new(|c| {
+						set_claim(c, cnf(), |v| {
+							let Value::Map(entries) = v else {
+								unreachable!()
+							};
+							entries[0].1 =
+								with_key_alg(entries[0].1.clone(), |k| k.alg = None);
+						})
+					}),
+				),
+				(
+					"ECDH key without an alg",
+					Box::new(|c| {
+						set_claim(c, ClaimName::PrivateUse(ECDH_KEY_CLAIM), |v| {
+							*v = with_key_alg(v.clone(), |k| k.alg = None)
+						})
+					}),
+				),
+				(
+					"ECDH key with an alg that isn't allowed",
+					Box::new(|c| {
+						set_claim(c, ClaimName::PrivateUse(ECDH_KEY_CLAIM), |v| {
+							*v = with_key_alg(v.clone(), |k| {
+								k.alg =
+									Some(Algorithm::Assigned(iana::Algorithm::ECDH_ES_HKDF_256))
+							})
+						})
+					}),
+				),
+				(
+					"cnf holds the ECDH key",
+					Box::new(|c| {
+						let ecdh = claim_value(c, ClaimName::PrivateUse(ECDH_KEY_CLAIM));
+						set_claim(c, cnf(), |v| {
+							*v = Value::Map(vec![(Value::from(1), ecdh)])
+						})
+					}),
+				),
+				(
+					"ECDH claim holds the signing key",
+					Box::new(|c| {
+						let signing = cnf_key(c);
+						set_claim(c, ClaimName::PrivateUse(ECDH_KEY_CLAIM), |v| {
+							*v = signing
+						})
+					}),
+				),
+				(
+					"signing alg on a key of another curve",
+					Box::new(|c| {
+						let ecdh = claim_value(c, ClaimName::PrivateUse(ECDH_KEY_CLAIM));
+						let wrong_curve = with_key_alg(ecdh, |k| {
+							k.alg = Some(Algorithm::Assigned(SignAlg::CURRENT.to_iana()))
+						});
+						set_claim(c, cnf(), |v| {
+							*v = Value::Map(vec![(Value::from(1), wrong_curve)])
+						})
+					}),
+				),
+			];
 
-			let result =
-				verify(&crypto, &chain, &permit, &step, b"wallet", &signature).await;
+			for (name, change) in cases {
+				let mut claims = claims_for(&a, &keys);
+				change(&mut claims);
+				let permit = permit_signed_by(&crypto, &a, &claims).await;
 
-			assert_eq!(code(result), "unsupported_version");
-		});
-	}
+				let result = permit
+					.verify_self(&crypto, &chain, &chain.head_hash().unwrap())
+					.await;
 
-	#[test]
-	fn sign_refuses_a_permit_with_an_unknown_version() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let a = member(&crypto, 1).await;
-			let chain = chain_started_by(&crypto, &a).await;
-			let keys = Keys::generate(&crypto).await.unwrap();
-			let permit = versioned_permit(&crypto, &a, &keys, Some(version(2))).await;
-
-			let result =
-				sign(&crypto, &clock(), &chain, &keys, &permit, b"wallet").await;
-
-			assert_eq!(code(result), "unsupported_version");
-		});
-	}
-
-	#[test]
-	fn wrapping_skips_a_permit_with_an_unknown_version() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let a = member(&crypto, 1).await;
-			let chain = chain_started_by(&crypto, &a).await;
-			let keys = Keys::generate(&crypto).await.unwrap();
-			let newer = versioned_permit(&crypto, &a, &keys, Some(version(2))).await;
-			let (_, current) = session(&crypto, &chain, &a).await;
-			let expected = vec![current.hash()];
-
-			let wrapped = wrap_now(&crypto, &chain, &[newer, current]).await.unwrap();
-
-			assert_eq!(session_hashes(&wrapped), expected);
+				assert_eq!(code(result), "invalid_permit", "{name}");
+			}
 		});
 	}
 }
@@ -2760,15 +3072,10 @@ async fn chain_with_a_rejected_step(crypto: &TestCrypto) -> (Chain, Member) {
 	steps.push(adding_b);
 	steps.push(adding_c);
 
-	let loaded = load_chain(
-		crypto,
-		steps,
-		&a.id(),
-		a.passkey.chain_signing_public_key(),
-		None,
-	)
-	.await
-	.unwrap();
+	let loaded =
+		load_chain(crypto, steps, &a.id(), a.passkey.chain_signing_key(), None)
+			.await
+			.unwrap();
 	assert_eq!(loaded.rejected_steps(), 1);
 	(loaded, a)
 }
@@ -2824,28 +3131,73 @@ async fn sign_now(
 		.unwrap()
 }
 
-/// What a data signature covers, written out by hand so the tests pin the
-/// format: the label, the data, the step, then the permit, each hash as its
-/// CBOR `[alg, hash]` bytes.
-fn data_bytes(step: &Hash, permit_hash: &Hash, data: &[u8]) -> Vec<u8> {
-	[
-		&b"wallet-data-v1"[..],
-		data,
-		&step.to_bytes().unwrap()[..],
-		&permit_hash.to_bytes().unwrap()[..],
+/// A data signature envelope made by hand, so tests can name any step and
+/// permit.
+async fn envelope_by(
+	crypto: &TestCrypto,
+	private_key: &[u8],
+	step: &Hash,
+	permit_hash: &Hash,
+	data: &[u8],
+) -> Vec<u8> {
+	create_hash_envelope(
+		crypto,
+		SignAlg::CURRENT,
+		Typ::DataV1,
+		hash_headers(step, permit_hash),
+		&Hash::new(data),
+		private_key,
+	)
+	.await
+	.unwrap()
+}
+
+fn hash_headers(step: &Hash, permit_hash: &Hash) -> Vec<(i64, Value)> {
+	vec![
+		(STEP_HASH_HEADER, hash_value(step)),
+		(PERMIT_HASH_HEADER, hash_value(permit_hash)),
 	]
-	.concat()
+}
+
+/// A hash as a header value: the CBOR `[alg, digest]` array.
+fn hash_value(hash: &Hash) -> Value {
+	Value::serialized(hash).unwrap()
+}
+
+/// `envelope` with one protected header value replaced, keeping the old
+/// signature.
+fn with_protected_value(envelope: &[u8], label: i64, value: Value) -> Vec<u8> {
+	let mut sign1 = sign1_of(envelope);
+	let mut header = sign1.protected.header.clone();
+	let (_, slot) = header
+		.rest
+		.iter_mut()
+		.find(|(l, _)| *l == Label::Int(label))
+		.expect("no such header");
+	*slot = value;
+	sign1.protected = ProtectedHeader {
+		original_data: None,
+		header,
+	};
+	sign1.to_vec().unwrap()
+}
+
+fn with_envelope_signature(envelope: &[u8], signature: Vec<u8>) -> Vec<u8> {
+	let mut sign1 = sign1_of(envelope);
+	sign1.signature = signature;
+	sign1.to_vec().unwrap()
 }
 
 /// Same wire format as `Keys`, with public fields for tampering.
 #[derive(Serialize, Deserialize)]
 struct RawKeys {
-	#[serde(with = "serde_bytes")]
-	signing_public_key: Vec<u8>,
+	sign_alg: SignAlg,
+	curve: Curve,
+	recipient_alg: KeyAgreementAlg,
+	signing_public_key: PublicKey,
 	#[serde(with = "serde_bytes")]
 	signing_private_key: Vec<u8>,
-	#[serde(with = "serde_bytes")]
-	ecdh_public_key: Vec<u8>,
+	ecdh_public_key: PublicKey,
 	#[serde(with = "serde_bytes")]
 	ecdh_private_key: Vec<u8>,
 }
@@ -2861,36 +3213,102 @@ async fn load_raw_keys(
 	Keys::from_bytes(crypto, &pack(raw)).await
 }
 
-/// Same wire format as `SessionPermit`, with public fields for tampering.
-#[derive(Serialize, Deserialize)]
-struct RawPermit {
-	#[serde(with = "serde_bytes")]
-	data: Vec<u8>,
-	#[serde(with = "serde_bytes")]
-	signature: Vec<u8>,
-}
-
-/// Same wire format as `SessionPermitData`, with public fields for tampering.
-/// The version can be anything, or missing.
-#[derive(Serialize, Deserialize)]
+/// What a permit says, with public fields for tampering.
 struct RawPermitData {
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	version: Option<Value>,
-	#[serde(with = "serde_bytes")]
 	credential_id: Vec<u8>,
-	#[serde(with = "serde_bytes")]
-	signing_public_key: Vec<u8>,
-	#[serde(with = "serde_bytes")]
-	ecdh_public_key: Vec<u8>,
+	signing_key: SigningKey,
+	recipient_key: RecipientKey,
 	expires_at: u64,
 }
 
-fn raw(permit: &Permit) -> RawPermit {
-	unpack(&permit.to_bytes().unwrap())
+fn raw_data(permit: &Permit) -> RawPermitData {
+	let data = permit.data().unwrap();
+	RawPermitData {
+		credential_id: data.credential_id().clone(),
+		signing_key: data.signing_key().clone(),
+		recipient_key: data.recipient_key().clone(),
+		expires_at: data.expires_at(),
+	}
 }
 
-fn from_raw(raw: &RawPermit) -> Permit {
-	Permit::from_bytes(&pack(raw)).unwrap()
+/// A permit's claims, written out by hand so the tests pin the format.
+fn claims(data: &RawPermitData) -> ClaimsSet {
+	ClaimsSetBuilder::new()
+		.issuer(URL_SAFE_NO_PAD.encode(&data.credential_id))
+		.expiration_time(Timestamp::WholeSeconds(data.expires_at as i64))
+		.claim(
+			iana::CwtClaimName::Cnf,
+			Value::Map(vec![(Value::from(1), cose_key_value(&data.signing_key))]),
+		)
+		.private_claim(ECDH_KEY_CLAIM, cose_key_value(&data.recipient_key))
+		.build()
+}
+
+/// The claims `signer` would write for `keys`.
+fn claims_for(signer: &Member, keys: &Keys) -> ClaimsSet {
+	claims(&RawPermitData {
+		credential_id: signer.id(),
+		signing_key: keys.signing_key().unwrap(),
+		recipient_key: keys.recipient_key().unwrap(),
+		expires_at: EXPIRES_AT,
+	})
+}
+
+fn cnf() -> ClaimName {
+	ClaimName::Assigned(iana::CwtClaimName::Cnf)
+}
+
+fn claim_value(claims: &ClaimsSet, name: ClaimName) -> Value {
+	claims
+		.rest
+		.iter()
+		.find(|(n, _)| *n == name)
+		.map(|(_, v)| v.clone())
+		.expect("no such claim")
+}
+
+/// The `COSE_Key` inside `cnf`.
+fn cnf_key(claims: &ClaimsSet) -> Value {
+	let Value::Map(entries) = claim_value(claims, cnf()) else {
+		panic!("cnf isn't a map");
+	};
+	entries[0].1.clone()
+}
+
+fn set_claim(
+	claims: &mut ClaimsSet,
+	name: ClaimName,
+	change: impl FnOnce(&mut Value),
+) {
+	let (_, value) = claims
+		.rest
+		.iter_mut()
+		.find(|(n, _)| *n == name)
+		.expect("no such claim");
+	change(value);
+}
+
+/// `key` as a `COSE_Key` value, with its `alg` changed by `change`.
+fn with_key_alg(key: Value, change: impl FnOnce(&mut CoseKey)) -> Value {
+	let mut key = CoseKey::from_cbor_value(key).unwrap();
+	change(&mut key);
+	key.to_cbor_value().unwrap()
+}
+
+fn cose_key_value<K: Key>(key: &K) -> Value {
+	to_cose_key(key).unwrap().to_cbor_value().unwrap()
+}
+
+fn recipient_key_of(public: Vec<u8>) -> RecipientKey {
+	RecipientKey::new(
+		PublicKey::Ec2(Curve::CURRENT, public),
+		KeyAgreementAlg::CURRENT,
+	)
+	.unwrap()
+}
+
+fn sign1_of(bytes: &[u8]) -> CoseSign1 {
+	CoseSign1::from_slice(bytes).unwrap()
 }
 
 /// `permit` with its data changed by `change`, keeping the old signature.
@@ -2898,11 +3316,89 @@ fn with_data(
 	permit: &Permit,
 	change: impl FnOnce(&mut RawPermitData),
 ) -> Permit {
-	let mut raw = raw(permit);
-	let mut data: RawPermitData = unpack(&raw.data);
+	let mut data = raw_data(permit);
 	change(&mut data);
-	raw.data = pack(&data);
-	from_raw(&raw)
+	with_payload(permit, claims(&data).to_vec().unwrap())
+}
+
+/// `permit` with another payload, keeping the old signature.
+fn with_payload(permit: &Permit, payload: Vec<u8>) -> Permit {
+	let mut sign1 = sign1_of(&permit.to_bytes());
+	sign1.payload = Some(payload);
+	Permit::from_bytes(&sign1.to_vec().unwrap()).unwrap()
+}
+
+fn with_signature(permit: &Permit, signature: Vec<u8>) -> Permit {
+	let mut sign1 = sign1_of(&permit.to_bytes());
+	sign1.signature = signature;
+	Permit::from_bytes(&sign1.to_vec().unwrap()).unwrap()
+}
+
+/// A forgery that's still the right shape.
+fn with_zeroed_signature(permit: &Permit) -> Permit {
+	let length = sign1_of(&permit.to_bytes()).signature.len();
+	with_signature(permit, vec![0; length])
+}
+
+/// A permit with `claims`, signed by any key.
+async fn signed_permit(
+	crypto: &TestCrypto,
+	private_key: &[u8],
+	claims: &ClaimsSet,
+) -> Permit {
+	let bytes = create_sign1(
+		crypto,
+		SignAlg::CURRENT,
+		Typ::PermitV1,
+		vec![],
+		claims.clone().to_vec().unwrap(),
+		private_key,
+	)
+	.await
+	.unwrap();
+	Permit::from_bytes(&bytes).unwrap()
+}
+
+/// A permit with `claims`, really signed by `signer`'s passkey, so only the
+/// claim checks can stop it.
+async fn permit_signed_by(
+	crypto: &TestCrypto,
+	signer: &Member,
+	claims: &ClaimsSet,
+) -> Permit {
+	let bytes = signer
+		.unlocked
+		.signer()
+		.sign_permit(crypto, claims.clone().to_vec().unwrap())
+		.await
+		.unwrap();
+	Permit::from_bytes(&bytes).unwrap()
+}
+
+/// A `COSE_Sign1` with whatever headers it's given and empty claims, signed
+/// by a throwaway key, so tests can make permits `create` never would.
+async fn raw_sign1(
+	crypto: &TestCrypto,
+	protected: Header,
+	unprotected: Header,
+) -> Vec<u8> {
+	let key = crypto.sign_generate(SignAlg::CURRENT).await.unwrap();
+	let mut sign1 = CoseSign1Builder::new()
+		.protected(protected)
+		.unprotected(unprotected)
+		.payload(ClaimsSet::default().to_vec().unwrap())
+		.build();
+	sign1.signature = crypto
+		.sign(SignAlg::CURRENT, &key.private, &sign1.tbs_data(&[]))
+		.await
+		.unwrap();
+	sign1.to_vec().unwrap()
+}
+
+fn cbor(value: &Value) -> Vec<u8> {
+	let mut bytes = Vec::new();
+	ciborium::into_writer(value, &mut bytes).unwrap();
+	bytes
 }
 
 fn pack<T: Serialize>(value: &T) -> Vec<u8> {
@@ -2942,153 +3438,128 @@ fn code<T>(result: Result<T, Error>) -> &'static str {
 	}
 }
 
-/// Wraps `key` for `recipient` the way wallet-frontend does: with a fresh
-/// throwaway key pair. Returns its public half and the wrapped key.
-async fn wrap_for(
+/// Encrypts `PLAINTEXT` for `recipients`, as (kid, key) pairs.
+async fn encrypt_for(
 	crypto: &TestCrypto,
-	recipient: &[u8],
-	key: &[u8],
-) -> (Vec<u8>, Vec<u8>) {
-	let ephemeral = crypto.ecdh_generate().await.unwrap();
-	let wrapped = wrap_key(crypto, recipient, &ephemeral.private, key)
-		.await
-		.unwrap();
-	(ephemeral.public, wrapped)
+	recipients: &[(&[u8], &RecipientKey)],
+) -> Vec<u8> {
+	encrypt_with_typ(crypto, Typ::EncryptedV1, recipients).await
 }
 
-/// Wraps `CONTENT_KEY` for the account at the test clock's time.
-async fn wrap_now(
+async fn encrypt_with_typ(
+	crypto: &TestCrypto,
+	typ: Typ,
+	recipients: &[(&[u8], &RecipientKey)],
+) -> Vec<u8> {
+	let recipients: Vec<Recipient> = recipients
+		.iter()
+		.map(|&(kid, key)| Recipient { kid, key })
+		.collect();
+	encrypt(
+		crypto,
+		EncryptAlg::CURRENT,
+		typ,
+		&recipients,
+		PLAINTEXT,
+		AAD,
+	)
+	.await
+	.unwrap()
+}
+
+/// Encrypts `PLAINTEXT` for the account at the test clock's time.
+async fn encrypt_now(
 	crypto: &TestCrypto,
 	chain: &Chain,
 	permits: &[Permit],
-) -> Result<WrappedKeys, Error> {
-	wrap_key_for_account_recipients(
-		crypto,
-		&clock(),
-		chain,
-		permits,
-		&CONTENT_KEY,
-	)
-	.await
+) -> Result<Vec<u8>, Error> {
+	encrypt_at(crypto, NOW, chain, permits).await
 }
 
-/// Wraps `CONTENT_KEY` for the account at `now`.
-async fn wrap_at(
+/// Encrypts `PLAINTEXT` for the account at `now`.
+async fn encrypt_at(
 	crypto: &TestCrypto,
 	now: u64,
 	chain: &Chain,
 	permits: &[Permit],
-) -> Result<WrappedKeys, Error> {
-	wrap_key_for_account_recipients(
+) -> Result<Vec<u8>, Error> {
+	encrypt_for_account_recipients(
 		crypto,
 		&TestClock(now),
 		chain,
 		permits,
-		&CONTENT_KEY,
+		PLAINTEXT,
+		AAD,
 	)
 	.await
 }
 
-// The only helpers that read `WrappedKeys`' fields, so a rename only
-// touches these.
-
-fn ephemeral(wrapped: &WrappedKeys) -> &Vec<u8> {
-	&wrapped.ephemeral_public_key
-}
-
-/// (credential ID, wrapped key) for each passkey entry.
-fn passkey_entries(wrapped: &WrappedKeys) -> Vec<(Vec<u8>, Vec<u8>)> {
-	wrapped
-		.wrapped_passkeys
-		.iter()
-		.map(|e| (e.credential_id.clone(), e.wrapped_key.clone()))
-		.collect()
-}
-
-/// (permit hash, wrapped key) for each session entry.
-fn session_entries(wrapped: &WrappedKeys) -> Vec<(Hash, Vec<u8>)> {
-	wrapped
-		.wrapped_permits
-		.iter()
-		.map(|e| (e.permit_hash, e.wrapped_key.clone()))
-		.collect()
-}
-
-fn passkey_ids(wrapped: &WrappedKeys) -> Vec<Vec<u8>> {
+/// The kid of every recipient entry, sorted.
+fn kids(bytes: &[u8]) -> Vec<Vec<u8>> {
+	let object = CoseEncrypt::from_slice(bytes).unwrap();
 	sorted(
-		passkey_entries(wrapped)
-			.into_iter()
-			.map(|(id, _)| id)
+		object
+			.recipients
+			.iter()
+			.map(|r| r.unprotected.key_id.clone())
 			.collect(),
 	)
 }
 
-fn session_hashes(wrapped: &WrappedKeys) -> Vec<Hash> {
-	let mut hashes: Vec<_> = session_entries(wrapped)
-		.into_iter()
-		.map(|(h, _)| h)
-		.collect();
-	hashes.sort();
-	hashes
+/// A session's entry is tagged with its permit hash, as CBOR bytes.
+fn permit_kid(permit: &Permit) -> Vec<u8> {
+	permit.hash().unwrap().to_bytes().unwrap()
 }
 
-fn passkey_entry(wrapped: &WrappedKeys, id: &[u8]) -> Vec<u8> {
-	passkey_entries(wrapped)
-		.into_iter()
-		.find(|(entry_id, _)| entry_id == id)
-		.map(|(_, key)| key)
-		.expect("no entry for this passkey")
+/// The throwaway public key in every recipient entry.
+fn ephemeral_keys(bytes: &[u8]) -> Vec<PublicKey> {
+	let label = Label::Int(iana::HeaderAlgorithmParameter::EphemeralKey as i64);
+	let object = CoseEncrypt::from_slice(bytes).unwrap();
+	object
+		.recipients
+		.iter()
+		.map(|r| {
+			let (_, value) = r
+				.unprotected
+				.rest
+				.iter()
+				.find(|(l, _)| *l == label)
+				.unwrap();
+			ec2_from_cose_key(&CoseKey::from_cbor_value(value.clone()).unwrap())
+				.unwrap()
+		})
+		.collect()
 }
 
-fn session_entry(wrapped: &WrappedKeys, hash: &Hash) -> Vec<u8> {
-	session_entries(wrapped)
-		.into_iter()
-		.find(|(entry_hash, _)| entry_hash == hash)
-		.map(|(_, key)| key)
-		.expect("no entry for this permit")
-}
-
-async fn unwrap_as_passkey(
+async fn open_as_passkey(
 	crypto: &TestCrypto,
-	wrapped: &WrappedKeys,
+	bytes: &[u8],
 	member: &Member,
 ) -> Vec<u8> {
-	member
-		.unlocked
-		.unwrap_key(
-			crypto,
-			ephemeral(wrapped),
-			&passkey_entry(wrapped, &member.id()),
-		)
-		.await
-		.unwrap()
+	member.unlocked.decrypt(crypto, bytes, AAD).await.unwrap()
 }
 
-async fn unwrap_as_session(
+async fn open_as_session(
 	crypto: &TestCrypto,
-	wrapped: &WrappedKeys,
+	bytes: &[u8],
 	keys: &Keys,
 	permit: &Permit,
 ) -> Vec<u8> {
 	keys
-		.unwrap_key(
-			crypto,
-			ephemeral(wrapped),
-			&session_entry(wrapped, &permit.hash()),
-		)
+		.decrypt(crypto, bytes, &permit_kid(permit), AAD)
 		.await
 		.unwrap()
+}
+
+fn curve_of(key: &PublicKey) -> Curve {
+	match key {
+		PublicKey::Ec2(curve, _) => *curve,
+	}
 }
 
 fn sorted(mut ids: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
 	ids.sort();
 	ids
-}
-
-fn sorted_hashes(permits: &[Permit]) -> Vec<Hash> {
-	let mut hashes: Vec<_> = permits.iter().map(|p| p.hash()).collect();
-	hashes.sort();
-	hashes
 }
 
 fn permits_of(sessions: &[(Keys, Permit)]) -> Vec<Permit> {
@@ -3097,52 +3568,19 @@ fn permits_of(sessions: &[(Keys, Permit)]) -> Vec<Permit> {
 
 /// `Permit` isn't `Clone`; a byte round trip gives an identical one.
 fn copy(permit: &Permit) -> Permit {
-	Permit::from_bytes(&permit.to_bytes().unwrap()).unwrap()
+	Permit::from_bytes(&permit.to_bytes()).unwrap()
 }
 
-/// A well-formed permit naming `credential_id`, signed with the right label
-/// but by a key that isn't that passkey's.
+/// A well-formed permit naming `credential_id`, signed by a key that isn't
+/// that passkey's.
 async fn forged_permit(crypto: &TestCrypto, credential_id: &[u8]) -> Permit {
 	let session = Keys::generate(crypto).await.unwrap();
-	let stranger = crypto.sign_generate().await.unwrap();
-	let data = pack(&RawPermitData {
-		version: Some(version(1)),
+	let stranger = crypto.sign_generate(SignAlg::CURRENT).await.unwrap();
+	let claims = claims(&RawPermitData {
 		credential_id: credential_id.to_vec(),
-		signing_public_key: session.signing_public_key().clone(),
-		ecdh_public_key: session.ecdh_public_key().clone(),
+		signing_key: session.signing_key().unwrap(),
+		recipient_key: session.recipient_key().unwrap(),
 		expires_at: EXPIRES_AT,
 	});
-	let signature = crypto
-		.sign(&stranger.private, &permit_signed_bytes(&data))
-		.await
-		.unwrap();
-	from_raw(&RawPermit { data, signature })
-}
-
-fn version(n: u64) -> Value {
-	Value::Integer(n.into())
-}
-
-/// A permit for `keys` that would check out if it weren't for its version:
-/// properly signed by `signer`'s passkey, with the permit label.
-async fn versioned_permit(
-	crypto: &TestCrypto,
-	signer: &Member,
-	keys: &Keys,
-	version: Option<Value>,
-) -> Permit {
-	let data = pack(&RawPermitData {
-		version,
-		credential_id: signer.id(),
-		signing_public_key: keys.signing_public_key().clone(),
-		ecdh_public_key: keys.ecdh_public_key().clone(),
-		expires_at: EXPIRES_AT,
-	});
-	let signature = signer
-		.unlocked
-		.signer()
-		.sign_permit(crypto, &data)
-		.await
-		.unwrap();
-	from_raw(&RawPermit { data, signature })
+	signed_permit(crypto, &stranger.private, &claims).await
 }

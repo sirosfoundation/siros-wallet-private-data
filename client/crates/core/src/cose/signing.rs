@@ -6,7 +6,7 @@ use coset::{
 use crate::{
 	algorithms::{Alg, SignAlg},
 	cose::{
-		keys::{Key, PublicKey, SigningKey},
+		keys::{Key, SigningKey},
 		resources::{CoseError, PAYLOAD_HASH_ALG, Result, Typ},
 		utils::{check_sign_alg, check_typ, header_value, protected},
 	},

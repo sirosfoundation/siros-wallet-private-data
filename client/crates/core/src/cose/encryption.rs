@@ -6,19 +6,23 @@ use coset::{
 };
 
 use crate::{
-	algorithms::{Alg, EncryptAlg, KeyAgreementAlg}, cose::{
-		keys::{PublicKey, ec2_from_cose_key, ec2_to_cose_key}, resources::{CoseError, Result, Typ}, utils::{
+	algorithms::{Alg, EncryptAlg, KeyAgreementAlg},
+	cose::{
+		keys::{Key, PublicKey, RecipientKey, ec2_from_cose_key, ec2_to_cose_key},
+		resources::{CoseError, Result, Typ},
+		utils::{
 			check_encrypt_alg, check_key_agreement_alg, check_typ, header_value,
 			protected,
 		},
-	}, deps::crypto::Crypto,
+	},
+	deps::crypto::Crypto,
 };
 
 /// One recipient of a `COSE_Encrypt`. `kid` is the credential ID or the
 /// permit hash.
 pub struct Recipient<'a> {
 	pub kid: &'a [u8],
-	pub public_key: &'a PublicKey,
+	pub key: &'a RecipientKey,
 }
 
 pub async fn encrypt0<C: Crypto>(
@@ -111,7 +115,6 @@ pub async fn decrypt0<C: Crypto>(
 pub async fn encrypt<C: Crypto>(
 	crypto: &C,
 	alg: EncryptAlg,
-	key_alg: KeyAgreementAlg,
 	typ: Typ,
 	recipients: &[Recipient<'_>],
 	plaintext: &[u8],
@@ -148,7 +151,7 @@ pub async fn encrypt<C: Crypto>(
 		.ciphertext(ciphertext.to_vec());
 
 	for recipient in recipients {
-		let recip = recipient_entry(crypto, key_alg, recipient, &cek).await?;
+		let recip = recipient_entry(crypto, recipient, &cek).await?;
 
 		builder = builder.add_recipient(recip);
 	}
@@ -264,13 +267,16 @@ pub(super) async fn kek<C: Crypto>(
 
 async fn recipient_entry<C: Crypto>(
 	crypto: &C,
-	key_alg: KeyAgreementAlg,
 	recipient: &Recipient<'_>,
 	cek: &[u8],
 ) -> Result<CoseRecipient> {
-	let PublicKey::Ec2(curve, public) = recipient.public_key;
+	let key_alg = recipient.key.alg();
+	let (curve, public) = match recipient.key.public() {
+		PublicKey::Ec2(c, p) => (c, p),
+		_ => return Err(CoseError::Invalid("unsupported key")),
+	};
 
-	let ephemeral = crypto.ecdh_generate(curve.clone()).await?;
+	let ephemeral = crypto.ecdh_generate(*curve).await?;
 	let secret = crypto
 		.ecdh(curve.clone(), &ephemeral.private, public)
 		.await?;

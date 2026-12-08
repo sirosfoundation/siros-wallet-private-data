@@ -1,8 +1,11 @@
 use crate::{
-	algorithms::{Curve, SignAlg},
+	algorithms::{Alg, Curve, KeyAgreementAlg, SignAlg},
 	cose::{
 		self,
-		keys::{PublicKey, generate_ecdh_key, generate_signing_key},
+		keys::{
+			Key, PublicKey, RecipientKey, SigningKey, generate_recipient_key,
+			generate_signing_key,
+		},
 	},
 	deps::crypto::Crypto,
 	session_keys::resources::{Error, Result},
@@ -14,6 +17,8 @@ pub struct Keys {
 	sign_alg: SignAlg,
 
 	curve: Curve,
+
+	recipient_alg: KeyAgreementAlg,
 
 	signing_public_key: PublicKey,
 
@@ -31,16 +36,18 @@ impl Keys {
 	pub async fn generate<C: Crypto>(crypto: &C) -> Result<Self> {
 		let alg = SignAlg::CURRENT;
 		let curve = Curve::CURRENT;
+		let recipient_alg = KeyAgreementAlg::CURRENT;
 
 		let signing = generate_signing_key(crypto, alg).await?;
-		let ecdh = generate_ecdh_key(crypto, curve).await?;
+		let ecdh = generate_recipient_key(crypto, recipient_alg, curve).await?;
 
 		Ok(Self {
 			sign_alg: alg,
 			curve: curve,
-			signing_public_key: signing.public,
+			recipient_alg,
+			signing_public_key: signing.public.public().clone(),
 			signing_private_key: signing.private,
-			ecdh_public_key: ecdh.public,
+			ecdh_public_key: ecdh.public.public().clone(),
 			ecdh_private_key: ecdh.private,
 		})
 	}
@@ -67,6 +74,23 @@ impl Keys {
 
 	pub fn sign_alg(&self) -> SignAlg {
 		self.sign_alg
+	}
+
+	/// The session's public signing key, with its alg, as permits carry it.
+	pub fn signing_key(&self) -> Result<SigningKey> {
+		Ok(SigningKey::new(
+			self.signing_public_key.clone(),
+			self.sign_alg,
+		)?)
+	}
+
+	/// The session's public key that objects are encrypted to, with its alg,
+	/// as permits carry it.
+	pub fn recipient_key(&self) -> Result<RecipientKey> {
+		Ok(RecipientKey::new(
+			self.ecdh_public_key.clone(),
+			self.recipient_alg,
+		)?)
 	}
 
 	pub fn signing_public_key(&self) -> PublicKey {
@@ -108,6 +132,21 @@ impl Keys {
 
 	/// Ensure that public and private keys match by checking them against each other.
 	async fn validate<C: Crypto>(&self, crypto: &C) -> Result<()> {
+		// the stored algs and curve must fit the stored keys, or the keys
+		// would only fail later, when used
+		self
+			.signing_key()
+			.map_err(|_| Error::InvalidKeys("sign alg doesn't fit the key"))?;
+
+		self
+			.recipient_key()
+			.map_err(|_| Error::InvalidKeys("recipient alg doesn't fit the key"))?;
+
+		let PublicKey::Ec2(ecdh_curve, _) = &self.ecdh_public_key;
+		if *ecdh_curve != self.curve {
+			return Err(Error::InvalidKeys("ECDH key isn't on the stored curve"));
+		}
+
 		let signing_input = self.to_bytes()?;
 		let signature = crypto
 			.sign(self.sign_alg, &self.signing_private_key, &signing_input)

@@ -2,12 +2,13 @@ use std::collections::HashSet;
 
 use super::passkey::Passkey;
 use super::step::{PackedStep, ParsedStep, StepBody, build_step};
+use crate::cose::keys::SigningKey;
+use crate::cose::resources::CoseError;
+use crate::cose::signing::verify_sign_signature;
 use crate::deps::crypto::Crypto;
 use crate::hash::Hash;
 use crate::trusted_passkey_chain::ChainSigner;
-use crate::trusted_passkey_chain::passkey::step_signed_bytes;
 use crate::trusted_passkey_chain::resources::{Error, Result};
-use crate::trusted_passkey_chain::step::STEP_VERSION_1;
 use crate::trusted_passkey_chain::unlocked::Unlocked;
 
 #[derive(Default)]
@@ -88,7 +89,7 @@ impl Chain {
 
 	/// Lookup a step by hash
 	pub fn step_by_hash(&self, hash: &Hash) -> Option<&ParsedStep> {
-		self.steps.iter().find(|s| hash.matches(&s.packed.body))
+		self.steps.iter().find(|s| s.is_named_by(hash))
 	}
 
 	/// Get a passkey from a step by hash
@@ -135,15 +136,13 @@ pub async fn create_chain<C: Crypto>(
 	signer: ChainSigner,
 ) -> Result<(Chain, PackedStep)> {
 	let step_body = StepBody {
-		version: STEP_VERSION_1,
 		prev: None,
 		passkeys: vec![passkey],
 	};
 
 	let step = build_step(crypto, &step_body, &[signer]).await?;
 
-	let packed_step = PackedStep::from_bytes(&step.to_bytes()?)?;
-	let parsed_step = ParsedStep::parse(packed_step)?;
+	let parsed_step = ParsedStep::parse(step.clone())?;
 
 	let chain = Chain {
 		steps: vec![parsed_step],
@@ -187,12 +186,12 @@ pub async fn load_chain<C: Crypto>(
 	crypto: &C,
 	steps: Vec<PackedStep>,
 	current_id: &[u8],
-	current_public_key: &[u8],
+	current_key: &SigningKey,
 	remembered: Option<Hash>,
 ) -> Result<Chain> {
 	// 1. where did current passkey join?
 	let join_step =
-		find_join_step(crypto, &steps, current_id, current_public_key).await?;
+		find_join_step(crypto, &steps, current_id, current_key).await?;
 	// 2. start chain from that step
 	let past_steps = steps[..join_step].to_vec();
 	let current_step = steps[join_step].clone();
@@ -210,7 +209,7 @@ pub async fn load_chain<C: Crypto>(
 		let step_with_remembered = chain
 			.steps
 			.iter()
-			.find(|step| remembered.matches(&step.packed.body));
+			.find(|step| step.is_named_by(&remembered));
 
 		if step_with_remembered.is_none() {
 			return Err(Error::RollbackDetected);
@@ -270,7 +269,6 @@ pub async fn create_next_step_adding_passkey<C: Crypto>(
 	passkeys.push(passkey.clone());
 
 	let step_body = StepBody {
-		version: STEP_VERSION_1,
 		prev: Some(last_hash),
 		passkeys,
 	};
@@ -312,7 +310,6 @@ pub async fn create_next_step_removing_passkey<C: Crypto>(
 	}
 
 	let step_body = StepBody {
-		version: STEP_VERSION_1,
 		prev: Some(last_hash),
 		passkeys,
 	};
@@ -337,8 +334,6 @@ async fn check_new_step<C: Crypto>(
 	if let Some(new_passkey) = &new_passkey {
 		check_new_passkey_signed(crypto, next, new_passkey).await?;
 	}
-
-	check_correct_version(next)?;
 
 	check_signed_by_last_step(crypto, prev, next, &new_passkey).await?;
 
@@ -367,11 +362,7 @@ fn check_link(prev: &ParsedStep, next: &ParsedStep) -> Result<()> {
 	}
 
 	// reject a mismatched prev hash, hashing with the algorithm `prev` names
-	if !next
-		.body
-		.prev
-		.is_some_and(|hash| hash.matches(&prev.packed.body))
-	{
+	if !next.body.prev.is_some_and(|hash| prev.is_named_by(&hash)) {
 		return Err(Error::InvalidStep("invalid prev hash"));
 	}
 	Ok(())
@@ -418,41 +409,27 @@ async fn check_new_passkey_signed<C: Crypto>(
 	new_passkey: &Passkey,
 ) -> Result<()> {
 	// reject if the new passkey didn't sign
-	let new_key_signing_key = &new_passkey.chain_signing_public_key;
+	let new_key_signing_key = &new_passkey.chain_signing_key;
 	let new_key_signature = next
-		.packed
+		.sign
 		.signatures
 		.iter()
-		.find(|s| s.credential_id == new_passkey.credential_id);
-
-	if new_key_signing_key.is_empty() {
-		return Err(Error::InvalidStep("new key missing"));
-	}
+		.find(|s| s.protected.header.key_id == new_passkey.credential_id);
 
 	match new_key_signature {
 		Some(signature) => {
-			let verified = crypto
-				.verify(
-					&new_key_signing_key,
-					&step_signed_bytes(&next.packed.body),
-					&signature.sig,
-				)
-				.await?;
-
-			if verified == false {
-				return Err(Error::InvalidStep("new passkey did not sign"));
-			}
+			verify_sign_signature(crypto, &next.sign, signature, new_key_signing_key)
+				.await
+				.map_err(|e| match e {
+					CoseError::BadSignature => {
+						Error::InvalidStep("new passkey did not sign")
+					}
+					other => other.into(),
+				})?;
 		}
 		None => return Err(Error::InvalidStep("new key not signed")),
 	}
 
-	Ok(())
-}
-
-fn check_correct_version(next: &ParsedStep) -> Result<()> {
-	if next.body.version != STEP_VERSION_1 {
-		return Err(Error::UnsupportedVersion(next.body.version));
-	}
 	Ok(())
 }
 
@@ -465,32 +442,28 @@ async fn check_signed_by_last_step<C: Crypto>(
 	// reject if only signed by unknown passkeys
 	let known_passkeys = prev.body.passkeys.clone();
 	let mut signed_by_last_step = 0;
-	for signature in &next.packed.signatures {
+	for signature in &next.sign.signatures {
 		if let Some(new_passkey) = new_passkey {
-			if new_passkey.credential_id == signature.credential_id {
+			if new_passkey.credential_id == signature.protected.header.key_id {
 				continue;
 			}
 		}
 
 		let Some(passkey) = known_passkeys
 			.iter()
-			.find(|p| p.credential_id == signature.credential_id)
+			.find(|p| p.credential_id == signature.protected.header.key_id)
 		else {
 			return Err(Error::InvalidStep("unknown signer"));
 		};
 
-		let current_public_key = &passkey.chain_signing_public_key;
+		let signing_key = &passkey.chain_signing_key;
 
-		let verified = crypto
-			.verify(
-				&current_public_key,
-				&step_signed_bytes(&next.packed.body),
-				&signature.sig,
-			)
-			.await?;
-		if !verified {
-			return Err(Error::InvalidStep("signed by wrong key"));
-		}
+		verify_sign_signature(crypto, &next.sign, signature, signing_key)
+			.await
+			.map_err(|e| match e {
+				CoseError::BadSignature => Error::InvalidStep("signed by wrong key"),
+				other => other.into(),
+			})?;
 
 		signed_by_last_step += 1;
 	}
@@ -506,11 +479,19 @@ async fn find_join_step<C: Crypto>(
 	crypto: &C,
 	steps: &[PackedStep],
 	id: &[u8],
-	public_key: &[u8],
+	current_key: &SigningKey,
 ) -> Result<usize> {
+	// a step from a newer version can't be read, so it could be the one
+	let mut newer_version = None;
+
 	for (index, step) in steps.iter().enumerate() {
-		let Ok(parsed) = ParsedStep::parse(step.clone()) else {
-			continue;
+		let parsed = match ParsedStep::parse(step.clone()) {
+			Ok(parsed) => parsed,
+			Err(Error::UnsupportedVersion(version)) => {
+				newer_version.get_or_insert(version);
+				continue;
+			}
+			Err(_) => continue,
 		};
 
 		let step_passkey =
@@ -518,18 +499,22 @@ async fn find_join_step<C: Crypto>(
 
 		match step_passkey {
 			Some(_) => {
-				let signature = step.signatures.iter().find(|s| s.credential_id == id);
+				let signature = parsed
+					.sign
+					.signatures
+					.iter()
+					.find(|s| s.protected.header.key_id == id);
 
 				match signature {
 					Some(sig) => {
-						let verified = crypto
-							.verify(public_key, &step_signed_bytes(&step.body), &sig.sig)
-							.await?;
-						if !verified {
-							return Err(Error::InvalidStep("invalid signature"));
-						}
-
-						check_correct_version(&parsed)?;
+						verify_sign_signature(crypto, &parsed.sign, sig, current_key)
+							.await
+							.map_err(|e| match e {
+								CoseError::BadSignature => {
+									Error::InvalidStep("invalid signature")
+								}
+								other => other.into(),
+							})?;
 
 						return Ok(index);
 					}
@@ -538,6 +523,10 @@ async fn find_join_step<C: Crypto>(
 			}
 			None => continue,
 		}
+	}
+
+	if let Some(version) = newer_version {
+		return Err(Error::UnsupportedVersion(version));
 	}
 
 	Err(Error::InvalidStep("join step not found"))
@@ -606,5 +595,7 @@ fn find_remembered_step(
 	steps: &[PackedStep],
 	remembered: &Hash,
 ) -> Option<usize> {
-	steps.iter().position(|step| remembered.matches(&step.body))
+	steps.iter().position(|step| {
+		ParsedStep::parse(step.clone()).is_ok_and(|p| p.is_named_by(remembered))
+	})
 }

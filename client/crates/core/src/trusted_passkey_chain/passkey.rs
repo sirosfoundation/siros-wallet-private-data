@@ -1,12 +1,16 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-	algorithms::{Curve, EncryptAlg, SignAlg},
+	algorithms::{Alg, Curve, EncryptAlg, KeyAgreementAlg, SignAlg},
 	cose::{
 		self,
 		encryption::decrypt0,
-		keys::{PublicKey, generate_ecdh_key, generate_signing_key},
+		keys::{
+			Key, PublicKey, RecipientKey, SigningKey, generate_recipient_key,
+			generate_signing_key,
+		},
 		resources::Typ,
+		signing::Signer,
 	},
 	deps::crypto::Crypto,
 	trusted_passkey_chain::{
@@ -17,7 +21,6 @@ use crate::{
 	},
 };
 
-pub(crate) const SIGN_STEP_LABEL: &[u8] = b"wallet-step-v1";
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Passkey {
 	#[serde(with = "serde_bytes")]
@@ -29,14 +32,12 @@ pub struct Passkey {
 	#[serde(with = "serde_bytes")]
 	pub(super) hkdf_input: Vec<u8>,
 
-	pub(super) chain_signing_alg: SignAlg,
-
-	pub(super) chain_signing_public_key: PublicKey,
+	pub(super) chain_signing_key: SigningKey,
 
 	#[serde(with = "serde_bytes")]
 	pub(super) chain_signing_private_key_encrypted: Vec<u8>,
 
-	pub(super) ecdh_public_key: PublicKey,
+	pub(super) recipient_key: RecipientKey,
 
 	#[serde(with = "serde_bytes")]
 	pub(super) ecdh_private_key_encrypted: Vec<u8>,
@@ -55,7 +56,9 @@ impl Passkey {
 		let chain_signing_alg = SignAlg::CURRENT;
 		let chain_signing = generate_signing_key(crypto, chain_signing_alg).await?;
 
-		let ecdh = generate_ecdh_key(crypto, Curve::CURRENT).await?;
+		let ecdh =
+			generate_recipient_key(crypto, KeyAgreementAlg::CURRENT, Curve::CURRENT)
+				.await?;
 
 		// fresh salt for HKDF, stored so we can derive the same key later
 		let hkdf_input = crypto.random(32).await?;
@@ -87,10 +90,9 @@ impl Passkey {
 			credential_id: credential_id.clone(),
 			prf_input,
 			hkdf_input,
-			chain_signing_alg,
-			chain_signing_public_key: chain_signing.public,
+			chain_signing_key: chain_signing.public,
 			chain_signing_private_key_encrypted,
-			ecdh_public_key: ecdh.public,
+			recipient_key: ecdh.public,
 			ecdh_private_key_encrypted,
 		};
 
@@ -129,18 +131,15 @@ impl Passkey {
 		.map_err(|_| Error::UnlockFailed("can't decrypt the chain signing key"))?;
 
 		// make sure private chain signing key matches public signing key
+		let chain_signing_alg = self.chain_signing_key.alg();
 		let chain_input = derive_aad(&self.credential_id, b"chain-sign-test");
 		let chain_signature = crypto
-			.sign(
-				self.chain_signing_alg,
-				&private_chain_signing_key,
-				&chain_input,
-			)
+			.sign(chain_signing_alg, &private_chain_signing_key, &chain_input)
 			.await?;
 		let chain_sign_result = crypto
 			.verify(
-				self.chain_signing_alg,
-				&self.chain_signing_public_key.bytes(),
+				chain_signing_alg,
+				self.chain_signing_key.public().bytes(),
 				&chain_input,
 				&chain_signature,
 			)
@@ -162,7 +161,7 @@ impl Passkey {
 		.map_err(|_| Error::UnlockFailed("can't decrypt the ECDH key"))?;
 
 		// make sure private ECDH key matches public ECDH key with a key exchange
-		let PublicKey::Ec2(curve, _) = &self.ecdh_public_key;
+		let PublicKey::Ec2(curve, _) = self.recipient_key.public();
 
 		let throwaway_keypair = crypto.ecdh_generate(*curve).await?;
 		let a = crypto
@@ -172,7 +171,7 @@ impl Passkey {
 			.ecdh(
 				*curve,
 				&throwaway_keypair.private,
-				&self.ecdh_public_key.bytes(),
+				self.recipient_key.public().bytes(),
 			)
 			.await?;
 		if a != b {
@@ -181,7 +180,7 @@ impl Passkey {
 
 		let signer = ChainSigner::new(
 			self.credential_id.clone(),
-			self.chain_signing_alg,
+			chain_signing_alg,
 			private_chain_signing_key,
 		);
 
@@ -196,12 +195,13 @@ impl Passkey {
 		&self.prf_input
 	}
 
-	pub fn chain_signing_public_key(&self) -> &PublicKey {
-		&self.chain_signing_public_key
+	pub fn chain_signing_key(&self) -> &SigningKey {
+		&self.chain_signing_key
 	}
 
-	pub fn ecdh_public_key(&self) -> &PublicKey {
-		&self.ecdh_public_key
+	/// The key objects are encrypted to for this passkey.
+	pub fn recipient_key(&self) -> &RecipientKey {
+		&self.recipient_key
 	}
 }
 
@@ -250,12 +250,13 @@ impl ChainSigner {
 		&self.id
 	}
 
-	pub async fn sign_step<C: Crypto>(
-		&self,
-		crypto: &C,
-		data: &[u8],
-	) -> Result<Vec<u8>> {
-		self.sign(crypto, &step_signed_bytes(data)).await
+	/// Borrows this signer as a `COSE_Sign` signer, with its own alg.
+	pub(super) fn signer(&self) -> Signer<'_> {
+		Signer {
+			alg: self.alg,
+			kid: &self.id,
+			private_key: &self.key,
+		}
 	}
 
 	pub async fn sign_permit<C: Crypto>(
@@ -275,15 +276,6 @@ impl ChainSigner {
 
 		Ok(result)
 	}
-
-	async fn sign<C: Crypto>(&self, crypto: &C, data: &[u8]) -> Result<Vec<u8>> {
-		Ok(crypto.sign(self.alg, &self.key, data).await?)
-	}
-}
-
-/// The bytes a step signature covers: the step label, then the body.
-pub(crate) fn step_signed_bytes(body: &[u8]) -> Vec<u8> {
-	[SIGN_STEP_LABEL, body].concat()
 }
 
 fn derive_aad(cred: &Vec<u8>, tag: &[u8]) -> Vec<u8> {

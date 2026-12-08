@@ -1,4 +1,8 @@
 use ciborium::value::Value;
+use coset::{
+	CborSerializable, CoseSign, CoseSignBuilder, CoseSignatureBuilder, Header,
+	HeaderBuilder,
+};
 use serde::Serialize;
 
 use super::chain::*;
@@ -6,9 +10,18 @@ use super::passkey::*;
 use super::resources::Error;
 use super::step::*;
 use super::unlocked::Unlocked;
-use crate::deps::crypto::{Crypto, RawKeyPair};
+use crate::algorithms::{Alg, Curve, EncryptAlg, KeyAgreementAlg, SignAlg};
+use crate::cose::encryption::{Recipient, decrypt0, encrypt};
+use crate::cose::keys::{
+	Key, KeyPair, PublicKey, RecipientKey, SigningKey, generate_recipient_key,
+	generate_signing_key,
+};
+use crate::cose::resources::Typ;
+use crate::cose::signing::{
+	parse_sign, parse_sign1, verify_sign_signature, verify_sign1,
+};
+use crate::deps::crypto::Crypto;
 use crate::deps::test_crypto::TestCrypto;
-use crate::encryption::wrap_key;
 use crate::hash::Hash;
 use crate::resources::CoreError;
 
@@ -49,7 +62,7 @@ mod create_chain {
 	fn returns_the_step_it_stored() {
 		pollster::block_on(async {
 			let (chain, packed, _) = one_passkey_chain(&crypto()).await;
-			assert_eq!(chain.steps[0].packed.body, packed.body);
+			assert_eq!(chain.steps[0].packed.bytes, packed.bytes);
 		});
 	}
 
@@ -69,12 +82,93 @@ mod create_chain {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let (chain, _, keys) = one_passkey_chain(&crypto).await;
-			let step = &chain.steps[0];
-			let mut tampered = step.packed.body.clone();
-			tampered[0] ^= 1;
-			let sig = &step.packed.signatures[0].sig;
-			let labelled = [SIGN_STEP_LABEL, &tampered].concat();
-			assert!(!crypto.verify(&keys.public, &labelled, sig).await.unwrap());
+			let mut sign = chain.steps[0].sign.clone();
+			sign.payload.as_mut().unwrap()[0] ^= 1;
+
+			let result = verify_sign_signature(
+				&crypto,
+				&sign,
+				&sign.signatures[0],
+				&keys.public,
+			)
+			.await;
+
+			assert!(result.is_err());
+		});
+	}
+
+	#[test]
+	fn is_an_untagged_cose_sign_with_exactly_the_step_typ() {
+		pollster::block_on(async {
+			let (_, packed, _) = one_passkey_chain(&crypto()).await;
+
+			let Value::Array(parts) = cbor_value(&packed.bytes) else {
+				panic!("expected an untagged array");
+			};
+			assert_eq!(parts.len(), 4);
+			let sign = CoseSign::from_slice(&packed.bytes).unwrap();
+			assert_eq!(sign.protected.header, step_protected());
+			assert!(sign.unprotected.is_empty());
+		});
+	}
+
+	/// Each signature names its signer and alg, both signed.
+	#[test]
+	fn each_signature_protects_exactly_its_alg_and_kid() {
+		pollster::block_on(async {
+			let (chain, _, keys) = one_passkey_chain(&crypto()).await;
+
+			let signature = &chain.steps[0].sign.signatures[0];
+
+			let expected = HeaderBuilder::new()
+				.algorithm(keys.public.alg().to_iana())
+				.key_id(vec![1; 16])
+				.build();
+			assert_eq!(signature.protected.header, expected);
+			assert!(signature.unprotected.is_empty());
+		});
+	}
+
+	#[test]
+	fn the_body_is_exactly_prev_and_passkeys() {
+		pollster::block_on(async {
+			let (chain, packed, _) = one_passkey_chain(&crypto()).await;
+
+			let sign = CoseSign::from_slice(&packed.bytes).unwrap();
+			let body = cbor_value(sign.payload.as_deref().unwrap());
+
+			let Value::Map(fields) = body else {
+				panic!("the body isn't a map");
+			};
+			let names: Vec<_> = fields.iter().map(|(k, _)| k.clone()).collect();
+			assert_eq!(
+				names,
+				vec![Value::Text("prev".into()), Value::Text("passkeys".into())]
+			);
+			assert_eq!(chain.steps[0].body.prev, None);
+		});
+	}
+
+	/// Passkey keys go into the step as `COSE_Key`s, with the alg each is for.
+	#[test]
+	fn lists_the_passkeys_keys_as_cose_keys_with_their_alg() {
+		pollster::block_on(async {
+			let (_, packed, _) = one_passkey_chain(&crypto()).await;
+
+			let sign = CoseSign::from_slice(&packed.bytes).unwrap();
+			let body = cbor_value(sign.payload.as_deref().unwrap());
+			let passkeys = field(&body, "passkeys");
+			let Value::Array(entries) = passkeys else {
+				panic!("passkeys isn't an array");
+			};
+
+			for (name, alg) in [
+				("chain_signing_key", SignAlg::CURRENT.to_iana() as i64),
+				("recipient_key", KeyAgreementAlg::CURRENT.to_iana() as i64),
+			] {
+				let key = field(&entries[0], name);
+				assert_eq!(field_int(key, 3), Some(alg), "{name}");
+			}
 		});
 	}
 }
@@ -208,37 +302,133 @@ mod parsed_step_parse {
 		let parsed = ParsedStep::parse(packed_sample()).unwrap();
 		assert_eq!(parsed.body.prev, Some(sample_prev()));
 		assert_eq!(credential_ids(&parsed), vec![vec![1; 16], vec![2; 16]]);
-		assert_eq!(parsed.body.passkeys[1].ecdh_public_key, vec![2; 65]);
+		assert_eq!(parsed.body.passkeys[1], passkey(2));
 	}
 
+	/// The hash covers the protected header (so the typ) and the body, built
+	/// by hand here so the tests pin it.
 	#[test]
-	fn hashes_the_packed_body() {
+	fn hashes_the_protected_header_and_the_body() {
 		let packed = packed_sample();
-		let expected = Hash::sha512(&packed.body);
+		let sign = CoseSign::from_slice(&packed.bytes).unwrap();
+		let expected = Hash::sha512(&pack(&Value::Array(vec![
+			Value::Bytes(sign.protected.original_data.unwrap()),
+			Value::Bytes(sign.payload.unwrap()),
+		])));
 
 		let parsed = ParsedStep::parse(packed).unwrap();
 
 		assert_eq!(parsed.hash, expected);
 	}
 
+	/// Signatures can be changed without the key, so they're left out.
 	#[test]
-	fn keeps_the_packed_step() {
+	fn the_hash_doesnt_cover_the_signatures() {
+		let honest = packed_sample();
+		let mut sign = CoseSign::from_slice(&honest.bytes).unwrap();
+		sign.signatures[0].signature[0] ^= 1;
+		sign.signatures.pop();
+		let changed = PackedStep {
+			bytes: sign.to_vec().unwrap(),
+		};
+
+		let honest = ParsedStep::parse(honest).unwrap();
+		let changed = ParsedStep::parse(changed).unwrap();
+
+		assert_eq!(changed.hash, honest.hash);
+		assert!(changed.is_named_by(&honest.hash));
+	}
+
+	#[test]
+	fn is_named_by_its_hash_with_either_algorithm() {
 		let packed = packed_sample();
-		let body = packed.body.clone();
+		let input = hash_input(&packed);
 
 		let parsed = ParsedStep::parse(packed).unwrap();
 
-		assert_eq!(parsed.packed.body, body);
+		assert!(parsed.is_named_by(&Hash::sha512(&input)));
+		assert!(parsed.is_named_by(&Hash::sha384(&input)));
+		assert!(!parsed.is_named_by(&Hash::sha512(b"elsewhere")));
+		assert!(!parsed.is_named_by(&Hash::sha512(&parsed.packed.bytes)));
+	}
+
+	#[test]
+	fn keeps_the_packed_step() {
+		let packed = packed_sample();
+		let bytes = packed.bytes.clone();
+
+		let parsed = ParsedStep::parse(packed).unwrap();
+
+		assert_eq!(parsed.packed.bytes, bytes);
 		assert_eq!(signer_ids(&parsed), vec![vec![1; 16], vec![2; 16]]);
 	}
 
 	#[test]
 	fn rejects_garbage() {
-		let garbage = PackedStep {
-			body: b"nope".to_vec(),
-			signatures: vec![],
+		for bytes in [b"nope".to_vec(), vec![], pack(&Value::Map(vec![]))] {
+			let garbage = PackedStep { bytes };
+			assert_eq!(code(ParsedStep::parse(garbage)), "invalid_step");
+		}
+	}
+
+	#[test]
+	fn rejects_a_body_that_isnt_a_step_body() {
+		let step = fake_signed(b"not a step body".to_vec(), &[1]);
+
+		assert_eq!(code(ParsedStep::parse(step)), "invalid_step");
+	}
+
+	/// Steps come from the backend, so a body with anything extra is refused.
+	#[test]
+	fn rejects_a_body_with_unknown_fields() {
+		let body = pack(&StepBodyWith {
+			version: 1,
+			prev: Some(sample_prev()),
+			passkeys: vec![passkey(1)],
+		});
+		let step = fake_signed(body, &[1]);
+
+		assert_eq!(code(ParsedStep::parse(step)), "invalid_step");
+	}
+
+	#[test]
+	fn rejects_a_step_without_a_payload() {
+		let mut sign = CoseSign::from_slice(&packed_sample().bytes).unwrap();
+		sign.payload = None;
+		let step = PackedStep {
+			bytes: sign.to_vec().unwrap(),
 		};
-		assert_eq!(code(ParsedStep::parse(garbage)), "invalid_step");
+
+		assert_eq!(code(ParsedStep::parse(step)), "invalid_step");
+	}
+
+	#[test]
+	fn rejects_a_passkey_key_without_its_alg() {
+		let mut body = cbor_value(&pack(&step_body()));
+		let Value::Map(fields) = &mut body else {
+			unreachable!()
+		};
+		let (_, Value::Array(entries)) = fields
+			.iter_mut()
+			.find(|(k, _)| *k == Value::Text("passkeys".into()))
+			.unwrap()
+		else {
+			unreachable!()
+		};
+		let Value::Map(entry) = &mut entries[0] else {
+			unreachable!()
+		};
+		let (_, Value::Map(key)) = entry
+			.iter_mut()
+			.find(|(k, _)| *k == Value::Text("chain_signing_key".into()))
+			.unwrap()
+		else {
+			unreachable!()
+		};
+		key.retain(|(label, _)| *label != Value::from(3));
+		let step = fake_signed(pack(&body), &[1]);
+
+		assert_eq!(code(ParsedStep::parse(step)), "invalid_step");
 	}
 }
 
@@ -246,23 +436,61 @@ mod packed_step_from_bytes {
 	use super::*;
 
 	#[test]
-	fn reads_the_body() {
+	fn keeps_the_bytes() {
 		let sample = packed_sample();
-		let packed = PackedStep::from_bytes(&pack(&sample)).unwrap();
-		assert_eq!(packed.body, sample.body);
-	}
-
-	#[test]
-	fn reads_the_signatures() {
-		let packed = PackedStep::from_bytes(&pack(&packed_sample())).unwrap();
-		assert_eq!(packed.signatures.len(), 2);
-		assert_eq!(packed.signatures[1].credential_id, vec![2; 16]);
-		assert_eq!(packed.signatures[1].sig, vec![2; 64]);
+		let packed = PackedStep::from_bytes(&sample.bytes).unwrap();
+		assert_eq!(packed.bytes, sample.bytes);
 	}
 
 	#[test]
 	fn rejects_garbage() {
 		assert_eq!(code(PackedStep::from_bytes(b"nope")), "invalid_step");
+	}
+
+	#[test]
+	fn rejects_another_kind_of_cose_object() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let c = member(&crypto, 3).await;
+			let permit = c.chain_signer().sign_permit(&crypto, vec![]).await.unwrap();
+
+			assert_eq!(code(PackedStep::from_bytes(&permit)), "invalid_step");
+		});
+	}
+
+	#[test]
+	fn rejects_a_cose_sign_with_another_typ() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let typ = Typ::StepV1.as_str();
+			for (name, typ, expected) in [
+				(
+					"v=2",
+					Value::Text(typ.replace("v=1", "v=2")),
+					"unsupported_version",
+				),
+				(
+					"no version",
+					Value::Text(typ.replace("; v=1", "")),
+					"invalid_step",
+				),
+				(
+					"permit typ",
+					Value::Text(Typ::PermitV1.as_str().into()),
+					"invalid_step",
+				),
+				("not text", Value::from(1), "invalid_step"),
+			] {
+				let step = step_with_typ(&crypto, Some(typ), None, &[&a], &[&a]).await;
+
+				assert_eq!(
+					code(PackedStep::from_bytes(&step.bytes)),
+					expected,
+					"{name}"
+				);
+			}
+		});
 	}
 }
 
@@ -270,17 +498,24 @@ mod packed_step_to_bytes {
 	use super::*;
 
 	#[test]
-	fn writes_plain_cbor() {
+	fn is_the_cose_sign_bytes() {
 		let sample = packed_sample();
-		assert_eq!(sample.to_bytes().unwrap(), pack(&sample));
+		assert_eq!(sample.to_bytes().unwrap(), sample.bytes);
 	}
 
 	#[test]
 	fn round_trips_through_from_bytes() {
 		let sample = packed_sample();
 		let packed = PackedStep::from_bytes(&sample.to_bytes().unwrap()).unwrap();
-		assert_eq!(packed.body, sample.body);
-		assert_eq!(packed.signatures.len(), sample.signatures.len());
+		assert_eq!(packed.bytes, sample.bytes);
+	}
+
+	/// The wrappers store steps through serde, so that has to be the bytes
+	/// too.
+	#[test]
+	fn serializes_as_a_cbor_byte_string() {
+		let sample = packed_sample();
+		assert_eq!(cbor_value(&pack(&sample)), Value::Bytes(sample.bytes));
 	}
 }
 
@@ -341,9 +576,13 @@ mod chain_append {
 			let b = member(&crypto, 2).await;
 			let s1 = raw_step(&crypto, None, &[&a], &[&a]).await;
 			let mut chain = chain_from(vec![s1.clone()]);
-			let s2 =
-				raw_step(&crypto, Some(Hash::sha384(&s1.body)), &[&a, &b], &[&a, &b])
-					.await;
+			let s2 = raw_step(
+				&crypto,
+				Some(Hash::sha384(&hash_input(&s1))),
+				&[&a, &b],
+				&[&a, &b],
+			)
+			.await;
 
 			chain.append(&crypto, s2).await.unwrap();
 
@@ -380,7 +619,6 @@ mod chain_append {
 				Value::Bytes(vec![0; 32]),
 			]);
 			let body = pack(&RawPrevStepBody {
-				version: 1,
 				prev: sha256,
 				passkeys: vec![a.entry(), b.entry()],
 			});
@@ -455,13 +693,93 @@ mod chain_append {
 			let stranger = member(&crypto, 9).await;
 			let prev = last_hash(&chain);
 			let honest = raw_step(&crypto, prev, &[&a, &b], &[&a, &b]).await;
+			let mut sign = CoseSign::from_slice(&honest.bytes).unwrap();
+			sign.payload = Some(pack(&StepBody {
+				prev,
+				passkeys: vec![a.entry(), b.entry(), stranger.entry()],
+			}));
 			let step = PackedStep {
-				body: pack(&StepBody {
-					version: 1,
-					prev,
-					passkeys: vec![a.entry(), b.entry(), stranger.entry()],
-				}),
-				signatures: honest.signatures,
+				bytes: sign.to_vec().unwrap(),
+			};
+
+			assert_eq!(code(chain.append(&crypto, step).await), "invalid_step");
+		});
+	}
+
+	/// The typ is in the signed protected header, so it can't be changed
+	/// either.
+	#[test]
+	fn rejects_a_step_with_a_tampered_protected_header() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (mut chain, a) = chain_started_by(&crypto, 1).await;
+			let b = member(&crypto, 2).await;
+			let prev = last_hash(&chain);
+			let honest = raw_step(&crypto, prev, &[&a, &b], &[&a, &b]).await;
+			let mut sign = CoseSign::from_slice(&honest.bytes).unwrap();
+			let mut header = step_protected();
+			header
+				.rest
+				.push((coset::Label::Int(-65537), Value::from(1)));
+			sign.protected = coset::ProtectedHeader {
+				original_data: None,
+				header,
+			};
+			let step = PackedStep {
+				bytes: sign.to_vec().unwrap(),
+			};
+
+			assert_eq!(code(chain.append(&crypto, step).await), "invalid_step");
+		});
+	}
+
+	/// The kid is signed, so A's signature can't be passed off as B's.
+	#[test]
+	fn rejects_a_signature_moved_to_another_signer() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let b = member(&crypto, 2).await;
+			let c = member(&crypto, 3).await;
+			let s1 = raw_step(&crypto, None, &[&a], &[&a]).await;
+			let s2 = raw_step(&crypto, Some(hash(&s1)), &[&a, &b], &[&a, &b]).await;
+			let mut chain = chain_from(vec![s1, s2]);
+			let honest =
+				raw_step(&crypto, last_hash(&chain), &[&a, &b, &c], &[&a, &c]).await;
+			let mut sign = CoseSign::from_slice(&honest.bytes).unwrap();
+			let mut header = sign.signatures[0].protected.header.clone();
+			header.key_id = b.id();
+			sign.signatures[0].protected = coset::ProtectedHeader {
+				original_data: None,
+				header,
+			};
+			let step = PackedStep {
+				bytes: sign.to_vec().unwrap(),
+			};
+
+			assert_eq!(code(chain.append(&crypto, step).await), "invalid_step");
+		});
+	}
+
+	#[test]
+	fn rejects_a_kid_only_in_the_unprotected_header() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (mut chain, a) = chain_started_by(&crypto, 1).await;
+			let b = member(&crypto, 2).await;
+			let honest =
+				raw_step(&crypto, last_hash(&chain), &[&a, &b], &[&a, &b]).await;
+			let mut sign = CoseSign::from_slice(&honest.bytes).unwrap();
+			for signature in &mut sign.signatures {
+				let mut header = signature.protected.header.clone();
+				signature.unprotected.key_id = std::mem::take(&mut header.key_id);
+				signature.protected = coset::ProtectedHeader {
+					original_data: None,
+					header,
+				};
+			}
+			let step = PackedStep {
+				bytes: sign.to_vec().unwrap(),
 			};
 
 			assert_eq!(code(chain.append(&crypto, step).await), "invalid_step");
@@ -474,9 +792,12 @@ mod chain_append {
 			let crypto = crypto();
 			let (mut chain, a) = chain_started_by(&crypto, 1).await;
 			let stranger = member(&crypto, 9).await;
-			let posing_as_a = ChainSigner::new(a.id(), stranger.keys.private.clone());
+			let posing_as_a = ChainSigner::new(
+				a.id(),
+				SignAlg::CURRENT,
+				stranger.keys.private.clone(),
+			);
 			let body = StepBody {
-				version: 1,
 				prev: last_hash(&chain),
 				passkeys: vec![a.entry(), stranger.entry()],
 			};
@@ -739,7 +1060,7 @@ mod load_chain {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let (steps, a, _, c) = proposal_example(&crypto).await;
-			let remembered = Some(Hash::sha384(&steps[2].body));
+			let remembered = Some(Hash::sha384(&hash_input(&steps[2])));
 
 			let chain =
 				load_chain(&crypto, steps, &c.id(), &c.keys.public, remembered)
@@ -808,7 +1129,7 @@ mod reload_chain {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let (steps, a, _, c) = proposal_example(&crypto).await;
-			let step_2 = Hash::sha384(&steps[1].body);
+			let step_2 = Hash::sha384(&hash_input(&steps[1]));
 
 			let chain = reload_chain(&crypto, steps, &c.id(), step_2).await.unwrap();
 
@@ -921,7 +1242,7 @@ mod mixed_hash_algorithms {
 			assert_eq!(loaded.rejected_steps(), 0);
 			assert_eq!(
 				loaded.steps[5].body.prev,
-				Some(Hash::new(&loaded.steps[4].packed.body))
+				Some(Hash::new(&hash_input(&loaded.steps[4].packed)))
 			);
 		});
 	}
@@ -934,7 +1255,8 @@ mod mixed_hash_algorithms {
 			let a = &members[0];
 
 			for step in &steps {
-				for remembered in [Hash::sha384(&step.body), Hash::sha512(&step.body)] {
+				let input = hash_input(step);
+				for remembered in [Hash::sha384(&input), Hash::sha512(&input)] {
 					let chain = reload_chain(&crypto, steps.clone(), &a.id(), remembered)
 						.await
 						.unwrap();
@@ -957,7 +1279,7 @@ mod mixed_hash_algorithms {
 			// links to step 2 with SHA-384, skipping the head (step 3)
 			let skipping = raw_step(
 				&crypto,
-				Some(Hash::sha384(&steps[1].body)),
+				Some(Hash::sha384(&hash_input(&steps[1]))),
 				&[&members[0], &members[1], &members[2], &stranger],
 				&[&members[0], &stranger],
 			)
@@ -1182,16 +1504,16 @@ mod chain_packed_steps {
 	fn returns_every_step_in_order() {
 		pollster::block_on(async {
 			let (steps, _, _, _) = proposal_example(&crypto()).await;
-			let bodies: Vec<Vec<u8>> = steps.iter().map(|s| s.body.clone()).collect();
+			let bytes: Vec<Vec<u8>> = steps.iter().map(|s| s.bytes.clone()).collect();
 			let chain = chain_from(steps);
 
 			let packed: Vec<Vec<u8>> = chain
 				.packed_steps()
 				.iter()
-				.map(|s| s.body.clone())
+				.map(|s| s.bytes.clone())
 				.collect();
 
-			assert_eq!(packed, bodies);
+			assert_eq!(packed, bytes);
 		});
 	}
 
@@ -1220,25 +1542,21 @@ mod chain_packed_steps {
 	}
 }
 
-mod chain_signer_sign_step {
+mod chain_signer_signer {
 	use super::*;
 
 	#[test]
-	fn signs_the_step_with_the_step_label_in_front() {
+	fn lends_its_id_alg_and_key() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let c = member(&crypto, 3).await;
+			let chain_signer = c.chain_signer();
 
-			let sig = c.chain_signer().sign_step(&crypto, b"step").await.unwrap();
+			let signer = chain_signer.signer();
 
-			let labelled = [SIGN_STEP_LABEL, b"step"].concat();
-			assert!(
-				crypto
-					.verify(&c.keys.public, &labelled, &sig)
-					.await
-					.unwrap()
-			);
-			assert!(!crypto.verify(&c.keys.public, b"step", &sig).await.unwrap());
+			assert_eq!(signer.kid, c.id().as_slice());
+			assert_eq!(signer.alg, c.keys.public.alg());
+			assert_eq!(signer.private_key, c.keys.private.as_slice());
 		});
 	}
 }
@@ -1247,41 +1565,37 @@ mod chain_signer_sign_permit {
 	use super::*;
 
 	#[test]
-	fn signs_the_permit_with_the_permit_label_in_front() {
+	fn signs_the_claims_as_a_cose_sign1_with_the_permit_typ() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let c = member(&crypto, 3).await;
 
-			let sig = c
+			let bytes = c
 				.chain_signer()
-				.sign_permit(&crypto, b"permit")
+				.sign_permit(&crypto, b"claims".to_vec())
 				.await
 				.unwrap();
 
-			let labelled = [SIGN_PERMIT_LABEL, b"permit"].concat();
-			assert!(
-				crypto
-					.verify(&c.keys.public, &labelled, &sig)
-					.await
-					.unwrap()
-			);
+			let sign1 = parse_sign1(&bytes, Typ::PermitV1).unwrap();
+			assert_eq!(sign1.payload.as_deref(), Some(&b"claims"[..]));
+			verify_sign1(&crypto, &sign1, &c.keys.public).await.unwrap();
 		});
 	}
 
 	#[test]
-	fn a_permit_signature_is_not_a_step_signature() {
+	fn a_permit_is_not_a_step() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let c = member(&crypto, 3).await;
 
-			let sig = c
+			let bytes = c
 				.chain_signer()
-				.sign_permit(&crypto, b"bytes")
+				.sign_permit(&crypto, b"bytes".to_vec())
 				.await
 				.unwrap();
 
-			let as_step = [SIGN_STEP_LABEL, b"bytes"].concat();
-			assert!(!crypto.verify(&c.keys.public, &as_step, &sig).await.unwrap());
+			assert!(parse_sign1(&bytes, Typ::StepV1).is_err());
+			assert!(parse_sign(&bytes, Typ::StepV1).is_err());
 		});
 	}
 }
@@ -1304,16 +1618,14 @@ mod passkey_new {
 			let crypto = crypto();
 			let (passkey, signer, _) = new_passkey(&crypto).await;
 
-			let sig = signer.sign_step(&crypto, b"data").await.unwrap();
+			let bytes = signer.sign_permit(&crypto, b"data".to_vec()).await.unwrap();
 
 			assert_eq!(signer.id, CREDENTIAL_ID.to_vec());
-			let labelled = [SIGN_STEP_LABEL, b"data"].concat();
-			assert!(
-				crypto
-					.verify(&passkey.chain_signing_public_key, &labelled, &sig)
-					.await
-					.unwrap()
-			);
+			assert_eq!(signer.alg, passkey.chain_signing_key.alg());
+			let sign1 = parse_sign1(&bytes, Typ::PermitV1).unwrap();
+			verify_sign1(&crypto, &sign1, &passkey.chain_signing_key)
+				.await
+				.unwrap();
 		});
 	}
 
@@ -1322,15 +1634,82 @@ mod passkey_new {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let (passkey, _, ecdh_private) = new_passkey(&crypto).await;
-			let other = crypto.ecdh_generate().await.unwrap();
+			let PublicKey::Ec2(curve, public) = passkey.recipient_key.public();
+			let other = crypto.ecdh_generate(*curve).await.unwrap();
 
-			let mine = crypto.ecdh(&ecdh_private, &other.public).await.unwrap();
-			let theirs = crypto
-				.ecdh(&other.private, &passkey.ecdh_public_key)
+			let mine = crypto
+				.ecdh(*curve, &ecdh_private, &other.public)
+				.await
+				.unwrap();
+			let theirs = crypto.ecdh(*curve, &other.private, public).await.unwrap();
+
+			assert_eq!(mine, theirs);
+		});
+	}
+
+	/// Readers use what's stored, so a passkey made before an algorithm
+	/// change keeps working.
+	#[test]
+	fn makes_keys_with_the_current_algs() {
+		pollster::block_on(async {
+			let (passkey, _, _) = new_passkey(&crypto()).await;
+
+			assert_eq!(passkey.chain_signing_key.alg(), SignAlg::CURRENT);
+			assert_eq!(passkey.recipient_key.alg(), KeyAgreementAlg::CURRENT);
+			assert!(matches!(
+				passkey.recipient_key.public(),
+				PublicKey::Ec2(curve, _) if *curve == Curve::CURRENT
+			));
+		});
+	}
+
+	/// Each one only opens with the key from the PRF output, the private
+	/// key typ, and this passkey's credential ID and role.
+	#[test]
+	fn encrypts_each_private_key_as_a_cose_encrypt0() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (passkey, signer, ecdh_private) = new_passkey(&crypto).await;
+			let wrapping_key = crypto
+				.hkdf(&PRF_OUTPUT, &passkey.hkdf_input, HKDF_INFO)
 				.await
 				.unwrap();
 
-			assert_eq!(mine, theirs);
+			for (name, bytes, role, expected) in [
+				(
+					"chain signing",
+					&passkey.chain_signing_private_key_encrypted,
+					&b"chain-sign"[..],
+					&signer.key,
+				),
+				(
+					"ecdh",
+					&passkey.ecdh_private_key_encrypted,
+					&b"ecdh"[..],
+					&ecdh_private,
+				),
+			] {
+				let aad = [CREDENTIAL_ID.as_slice(), role].concat();
+				let opened =
+					decrypt0(&crypto, bytes, Typ::PrivateKeyV1, &wrapping_key, &aad)
+						.await
+						.unwrap();
+				assert_eq!(&opened, expected, "{name}");
+
+				let other_role = [CREDENTIAL_ID.as_slice(), b"other"].concat();
+				let wrong = decrypt0(
+					&crypto,
+					bytes,
+					Typ::PrivateKeyV1,
+					&wrapping_key,
+					&other_role,
+				)
+				.await;
+				assert!(wrong.is_err(), "{name}");
+				let wrong_typ =
+					decrypt0(&crypto, bytes, Typ::EncryptedV1, &wrapping_key, &aad).await;
+				assert!(wrong_typ.is_err(), "{name}");
+			}
 		});
 	}
 
@@ -1396,6 +1775,7 @@ mod passkey_unlock {
 
 			assert_eq!(unlocked.signer.id, signer.id);
 			assert_eq!(unlocked.signer.key, signer.key);
+			assert_eq!(unlocked.signer.alg, passkey.chain_signing_key.alg());
 			assert_eq!(unlocked.ecdh_private_key, ecdh_private);
 		});
 	}
@@ -1483,9 +1863,11 @@ mod passkey_unlock {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let (passkey, _, _) = new_passkey(&crypto).await;
-			let other = crypto.sign_generate().await.unwrap();
+			let other = generate_signing_key(&crypto, SignAlg::CURRENT)
+				.await
+				.unwrap();
 			let swapped = Passkey {
-				chain_signing_public_key: other.public,
+				chain_signing_key: other.public,
 				..passkey
 			};
 
@@ -1499,9 +1881,47 @@ mod passkey_unlock {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let (passkey, _, _) = new_passkey(&crypto).await;
-			let other = crypto.ecdh_generate().await.unwrap();
+			let other = generate_recipient_key(
+				&crypto,
+				KeyAgreementAlg::CURRENT,
+				Curve::CURRENT,
+			)
+			.await
+			.unwrap();
 			let swapped = Passkey {
-				ecdh_public_key: other.public,
+				recipient_key: other.public,
+				..passkey
+			};
+
+			let result = swapped.unlock(&crypto, &PRF_OUTPUT).await;
+			assert_eq!(code(result), "unlock_failed");
+		});
+	}
+
+	/// The private key typ is checked, so another kind of encrypted object
+	/// can't stand in for a private key.
+	#[test]
+	fn fails_if_a_private_key_isnt_a_private_key_object() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (passkey, signer, _) = new_passkey(&crypto).await;
+			let wrapping_key = crypto
+				.hkdf(&PRF_OUTPUT, &passkey.hkdf_input, HKDF_INFO)
+				.await
+				.unwrap();
+			let aad = [CREDENTIAL_ID.as_slice(), b"chain-sign"].concat();
+			let other_typ = crate::cose::encryption::encrypt0(
+				&crypto,
+				EncryptAlg::CURRENT,
+				Typ::EncryptedV1,
+				&wrapping_key,
+				&signer.key,
+				&aad,
+			)
+			.await
+			.unwrap();
+			let swapped = Passkey {
+				chain_signing_private_key_encrypted: other_typ,
 				..passkey
 			};
 
@@ -1579,47 +1999,39 @@ mod unlock_passkey {
 	}
 }
 
-mod unlocked_unwrap_key {
+mod unlocked_decrypt {
 	use super::*;
 
 	#[test]
-	fn unwraps_a_key_wrapped_for_the_passkey() {
+	fn opens_what_was_encrypted_for_the_passkey() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let (passkey, unlocked) = new_unlocked(&crypto).await;
-			let (ephemeral, wrapped) =
-				wrap_for(&crypto, &passkey.ecdh_public_key, &CONTENT_KEY).await;
+			let bytes = encrypt_for(&crypto, &[(&CREDENTIAL_ID[..], &passkey)]).await;
 
-			let key = unlocked
-				.unwrap_key(&crypto, &ephemeral, &wrapped)
-				.await
-				.unwrap();
+			let plaintext = unlocked.decrypt(&crypto, &bytes, AAD).await.unwrap();
 
-			assert_eq!(key, CONTENT_KEY);
+			assert_eq!(plaintext, PLAINTEXT);
 		});
 	}
 
 	#[test]
-	fn unwraps_after_a_passkey_login() {
+	fn opens_after_a_passkey_login() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let (passkey, _) = new_unlocked(&crypto).await;
-			let (ephemeral, wrapped) =
-				wrap_for(&crypto, &passkey.ecdh_public_key, &CONTENT_KEY).await;
+			let bytes = encrypt_for(&crypto, &[(&CREDENTIAL_ID[..], &passkey)]).await;
 
 			let unlocked = passkey.unlock(&crypto, &PRF_OUTPUT).await.unwrap();
-			let key = unlocked
-				.unwrap_key(&crypto, &ephemeral, &wrapped)
-				.await
-				.unwrap();
+			let plaintext = unlocked.decrypt(&crypto, &bytes, AAD).await.unwrap();
 
-			assert_eq!(key, CONTENT_KEY);
+			assert_eq!(plaintext, PLAINTEXT);
 		});
 	}
 
 	#[test]
-	fn unwraps_with_the_key_listed_in_the_chain() {
-		// Writers find the recipient's public key in the chain's last step.
+	fn opens_with_the_key_listed_in_the_chain() {
+		// Writers find the recipient's key in the chain's last step.
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = real_member(&crypto, 1).await;
@@ -1630,189 +2042,202 @@ mod unlocked_unwrap_key {
 				unlock_passkey(&crypto, &[s1, s2], &b.id(), &PRF_OUTPUT)
 					.await
 					.unwrap();
-			let (ephemeral, wrapped) =
-				wrap_for(&crypto, &b.entry.ecdh_public_key, &CONTENT_KEY).await;
+			let id = b.id();
+			let bytes = encrypt_for(&crypto, &[(&id[..], &b.entry)]).await;
 
-			let key = unlocked
-				.unwrap_key(&crypto, &ephemeral, &wrapped)
-				.await
-				.unwrap();
+			let plaintext = unlocked.decrypt(&crypto, &bytes, AAD).await.unwrap();
 
-			assert_eq!(key, CONTENT_KEY);
+			assert_eq!(plaintext, PLAINTEXT);
+		});
+	}
+
+	/// Its kid is the credential ID, so it looks for its own entry.
+	#[test]
+	fn opens_only_its_own_entry() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (passkey, unlocked) = new_unlocked(&crypto).await;
+			let (other, _) = new_unlocked(&crypto).await;
+			let elsewhere = [9u8; 16];
+			let bytes = encrypt_for(&crypto, &[(&elsewhere[..], &other)]).await;
+
+			let result = unlocked.decrypt(&crypto, &bytes, AAD).await;
+
+			assert_eq!(code(result), "invalid_input");
+			let mine = encrypt_for(
+				&crypto,
+				&[(&elsewhere[..], &other), (&CREDENTIAL_ID[..], &passkey)],
+			)
+			.await;
+			assert_eq!(
+				unlocked.decrypt(&crypto, &mine, AAD).await.unwrap(),
+				PLAINTEXT
+			);
 		});
 	}
 
 	#[test]
-	fn refuses_a_key_wrapped_for_another_passkey() {
+	fn refuses_an_entry_made_for_another_passkey_under_its_id() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let (_, unlocked) = new_unlocked(&crypto).await;
 			let (other, _) = new_unlocked(&crypto).await;
-			let (ephemeral, wrapped) =
-				wrap_for(&crypto, &other.ecdh_public_key, &CONTENT_KEY).await;
+			let bytes = encrypt_for(&crypto, &[(&CREDENTIAL_ID[..], &other)]).await;
 
-			let result = unlocked.unwrap_key(&crypto, &ephemeral, &wrapped).await;
-
-			assert_eq!(code(result), "invalid_input");
-		});
-	}
-
-	#[test]
-	fn refuses_the_wrong_ephemeral_public_key() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let (passkey, unlocked) = new_unlocked(&crypto).await;
-			let (_, wrapped) =
-				wrap_for(&crypto, &passkey.ecdh_public_key, &CONTENT_KEY).await;
-			let (other_ephemeral, _) =
-				wrap_for(&crypto, &passkey.ecdh_public_key, &CONTENT_KEY).await;
-
-			let result = unlocked
-				.unwrap_key(&crypto, &other_ephemeral, &wrapped)
-				.await;
+			let result = unlocked.decrypt(&crypto, &bytes, AAD).await;
 
 			assert_eq!(code(result), "invalid_input");
 		});
 	}
 
 	#[test]
-	fn refuses_an_ephemeral_public_key_that_is_not_a_key() {
+	fn refuses_other_external_aad() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let (passkey, unlocked) = new_unlocked(&crypto).await;
-			let (_, wrapped) =
-				wrap_for(&crypto, &passkey.ecdh_public_key, &CONTENT_KEY).await;
+			let bytes = encrypt_for(&crypto, &[(&CREDENTIAL_ID[..], &passkey)]).await;
 
-			for ephemeral in
-				[vec![], vec![4; 65], [[4].as_slice(), &[0; 64]].concat()]
-			{
-				let result = unlocked.unwrap_key(&crypto, &ephemeral, &wrapped).await;
+			let result = unlocked.decrypt(&crypto, &bytes, b"other header").await;
+
+			assert_eq!(code(result), "invalid_input");
+		});
+	}
+
+	#[test]
+	fn refuses_another_typ() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (passkey, unlocked) = new_unlocked(&crypto).await;
+			let recipients = [Recipient {
+				kid: &CREDENTIAL_ID[..],
+				key: &passkey.recipient_key,
+			}];
+			let bytes = encrypt(
+				&crypto,
+				EncryptAlg::CURRENT,
+				Typ::PrivateKeyV1,
+				&recipients,
+				PLAINTEXT,
+				AAD,
+			)
+			.await
+			.unwrap();
+
+			let result = unlocked.decrypt(&crypto, &bytes, AAD).await;
+
+			assert_eq!(code(result), "invalid_input");
+		});
+	}
+
+	#[test]
+	fn refuses_bytes_that_are_not_an_encrypted_object() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (_, unlocked) = new_unlocked(&crypto).await;
+
+			for bytes in [&b""[..], b"garbage"] {
+				let result = unlocked.decrypt(&crypto, bytes, AAD).await;
 				assert_eq!(code(result), "invalid_input");
 			}
 		});
 	}
-
-	#[test]
-	fn refuses_every_changed_byte_of_the_wrapped_key() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let (passkey, unlocked) = new_unlocked(&crypto).await;
-			let (ephemeral, wrapped) =
-				wrap_for(&crypto, &passkey.ecdh_public_key, &CONTENT_KEY).await;
-
-			for index in 0..wrapped.len() {
-				let mut changed = wrapped.clone();
-				changed[index] ^= 1;
-				let result = unlocked.unwrap_key(&crypto, &ephemeral, &changed).await;
-				assert_eq!(code(result), "invalid_input", "byte {index}");
-			}
-		});
-	}
-
-	#[test]
-	fn refuses_a_wrapped_key_of_the_wrong_length() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let (passkey, unlocked) = new_unlocked(&crypto).await;
-			let (ephemeral, wrapped) =
-				wrap_for(&crypto, &passkey.ecdh_public_key, &CONTENT_KEY).await;
-
-			for length in [0, 32, 39] {
-				let result = unlocked
-					.unwrap_key(&crypto, &ephemeral, &wrapped[..length])
-					.await;
-				assert_eq!(code(result), "invalid_input", "{length} bytes");
-			}
-			let longer = [wrapped.as_slice(), &[0; 8]].concat();
-			let result = unlocked.unwrap_key(&crypto, &ephemeral, &longer).await;
-			assert_eq!(code(result), "invalid_input");
-		});
-	}
 }
 
-mod step_version {
+mod step_typ {
 	use super::*;
 
 	#[test]
-	fn a_new_chains_first_step_is_version_1() {
+	fn every_new_step_has_exactly_the_v1_step_typ() {
 		pollster::block_on(async {
-			let (_, packed, _) = one_passkey_chain(&crypto()).await;
+			let crypto = crypto();
+			let (_, first, _) = one_passkey_chain(&crypto).await;
+			let (_, adding, _, _) = adding_step(&crypto).await;
+			let (_, removing, _) = removing_step(&crypto).await;
 
-			assert_eq!(version_in(&packed), Some(version(1)));
+			for (name, step) in [
+				("first", &first),
+				("adding", &adding.packed),
+				("removing", &removing.packed),
+			] {
+				let sign = CoseSign::from_slice(&step.bytes).unwrap();
+				assert_eq!(sign.protected.header, step_protected(), "{name}");
+			}
 		});
 	}
 
+	/// The typ is in the protected header, which every signature and the step
+	/// hash cover, so it can't be changed without breaking both.
 	#[test]
-	fn a_step_adding_a_passkey_is_version_1() {
-		pollster::block_on(async {
-			let (_, step, _, _) = adding_step(&crypto()).await;
-
-			assert_eq!(version_in(&step.packed), Some(version(1)));
-		});
-	}
-
-	#[test]
-	fn a_step_removing_a_passkey_is_version_1() {
-		pollster::block_on(async {
-			let (_, step, _) = removing_step(&crypto()).await;
-
-			assert_eq!(version_in(&step.packed), Some(version(1)));
-		});
-	}
-
-	#[test]
-	fn the_version_is_in_the_signed_and_hashed_bytes() {
-		// Signatures and the hash cover exactly `body`, so a version found in
-		// those bytes can't be changed without breaking both.
+	fn the_typ_is_in_the_signed_and_hashed_bytes() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let (_, step, first_keys, _) = adding_step(&crypto).await;
 
-			assert_eq!(version_in(&step.packed), Some(version(1)));
-			assert!(verifies(&crypto, &first_keys, &step, 0).await);
+			assert!(contains(
+				&hash_input(&step.packed),
+				Typ::StepV1.as_str().as_bytes()
+			));
 			assert_eq!(step.hash, hash(&step.packed));
+			assert!(verifies(&crypto, &first_keys, &step, 0).await);
 		});
 	}
 
 	#[test]
-	fn append_rejects_a_correctly_signed_step_with_an_unknown_version() {
+	fn append_rejects_a_correctly_signed_step_with_another_typ() {
 		pollster::block_on(async {
 			let crypto = crypto();
-			for unknown in [0, 2, 255] {
+			let typ = Typ::StepV1.as_str();
+			for (name, typ, expected) in [
+				(
+					"v=0",
+					Some(Value::Text(typ.replace("v=1", "v=0"))),
+					"unsupported_version",
+				),
+				(
+					"v=2",
+					Some(Value::Text(typ.replace("v=1", "v=2"))),
+					"unsupported_version",
+				),
+				(
+					"no version",
+					Some(Value::Text(typ.replace("; v=1", ""))),
+					"invalid_step",
+				),
+				(
+					"permit typ",
+					Some(Value::Text(Typ::PermitV1.as_str().into())),
+					"invalid_step",
+				),
+				("not text", Some(Value::from(1)), "invalid_step"),
+				("missing", None, "invalid_step"),
+			] {
 				let (mut chain, a) = chain_started_by(&crypto, 1).await;
+				let b = member(&crypto, 2).await;
 				let step =
-					versioned_step(&crypto, &chain, &a, Some(version(unknown))).await;
+					step_with_typ(&crypto, typ, last_hash(&chain), &[&a, &b], &[&a, &b])
+						.await;
 
 				let result = chain.append(&crypto, step).await;
 
-				assert_eq!(code(result), "unsupported_version", "version {unknown}");
-				assert_eq!(chain.steps.len(), 1);
+				assert_eq!(code(result), expected, "{name}");
+				assert_eq!(chain.steps.len(), 1, "{name}");
 			}
 		});
 	}
 
+	/// The version moved to the typ, so an old-style body is refused too.
 	#[test]
-	fn append_rejects_a_correctly_signed_step_without_a_version() {
+	fn append_rejects_a_correctly_signed_body_with_a_version_field() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let (mut chain, a) = chain_started_by(&crypto, 1).await;
-			let step = versioned_step(&crypto, &chain, &a, None).await;
-
-			let result = chain.append(&crypto, step).await;
-
-			assert_eq!(code(result), "unsupported_version");
-			assert_eq!(chain.steps.len(), 1);
-		});
-	}
-
-	#[test]
-	fn append_rejects_a_version_that_is_not_a_number() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let (mut chain, a) = chain_started_by(&crypto, 1).await;
-			let step =
-				versioned_step(&crypto, &chain, &a, Some(Value::Text("1".into())))
-					.await;
+			let b = member(&crypto, 2).await;
+			let body = pack(&StepBodyWith {
+				version: 1,
+				prev: last_hash(&chain),
+				passkeys: vec![a.entry(), b.entry()],
+			});
+			let step = signed_body(&crypto, body, &[&a, &b]).await;
 
 			let result = chain.append(&crypto, step).await;
 
@@ -1828,9 +2253,14 @@ mod step_version {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let (mut steps, a, _, c) = proposal_example(&crypto).await;
-			let newer =
-				versioned_raw_step(&crypto, Some(hash(&steps[3])), &[&a, &c], &[&c], 2)
-					.await;
+			let newer = step_with_typ(
+				&crypto,
+				Some(newer_typ()),
+				Some(hash(&steps[3])),
+				&[&a, &c],
+				&[&c],
+			)
+			.await;
 			steps.push(newer);
 
 			let chain = load_chain(&crypto, steps, &c.id(), &c.keys.public, None)
@@ -1846,16 +2276,33 @@ mod step_version {
 	#[test]
 	fn load_fails_if_the_step_my_passkey_joined_in_has_an_unknown_version() {
 		// The join step is the anchor every later step is checked against, so
-		// there's nothing to fall back to.
+		// there's nothing to fall back to. A newer step can't be read, so it
+		// may be the one, and the error says an update is needed.
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
-			let first = versioned_raw_step(&crypto, None, &[&a], &[&a], 2).await;
+			let first =
+				step_with_typ(&crypto, Some(newer_typ()), None, &[&a], &[&a]).await;
 
 			let result =
 				load_chain(&crypto, vec![first], &a.id(), &a.keys.public, None).await;
 
 			assert_eq!(code(result), "unsupported_version");
+		});
+	}
+
+	#[test]
+	fn load_without_my_join_step_is_still_invalid() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let stranger = member(&crypto, 9).await;
+			let s1 = raw_step(&crypto, None, &[&stranger], &[&stranger]).await;
+
+			let result =
+				load_chain(&crypto, vec![s1], &a.id(), &a.keys.public, None).await;
+
+			assert_eq!(code(result), "invalid_step");
 		});
 	}
 
@@ -1866,7 +2313,14 @@ mod step_version {
 			let (mut steps, a, _, c) = proposal_example(&crypto).await;
 			let step_4 = hash(&steps[3]);
 			steps.push(
-				versioned_raw_step(&crypto, Some(step_4), &[&a, &c], &[&c], 2).await,
+				step_with_typ(
+					&crypto,
+					Some(newer_typ()),
+					Some(step_4),
+					&[&a, &c],
+					&[&c],
+				)
+				.await,
 			);
 
 			let chain = reload_chain(&crypto, steps, &c.id(), step_4).await.unwrap();
@@ -1974,8 +2428,7 @@ mod unverified_passkeys {
 			let a = member(&crypto, 1).await;
 			let s1 = raw_step(&crypto, None, &[&a], &[&a]).await;
 			let garbage = PackedStep {
-				body: b"not a step body".to_vec(),
-				signatures: vec![],
+				bytes: b"not a step".to_vec(),
 			};
 
 			let found = super::unverified_passkeys(&[s1, garbage]);
@@ -1987,8 +2440,7 @@ mod unverified_passkeys {
 	#[test]
 	fn is_empty_when_no_step_can_be_read() {
 		let garbage = PackedStep {
-			body: b"not a step body".to_vec(),
-			signatures: vec![],
+			bytes: b"not a step".to_vec(),
 		};
 
 		assert!(super::unverified_passkeys(&[garbage]).is_empty());
@@ -2023,16 +2475,36 @@ mod unverified_passkeys {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = member(&crypto, 1).await;
-			let unsigned = PackedStep {
-				body: pack(&StepBody {
-					version: 1,
+			let unsigned = fake_signed(
+				pack(&StepBody {
 					prev: None,
 					passkeys: vec![a.entry()],
 				}),
-				signatures: vec![],
-			};
+				&[],
+			);
 
 			let found = super::unverified_passkeys(&[unsigned]);
+
+			assert_eq!(ids(&found), vec![a.id()]);
+		});
+	}
+
+	/// Only steps are read, so a permit or a step of another version adds
+	/// nothing.
+	#[test]
+	fn skips_what_isnt_a_v1_step() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let b = member(&crypto, 2).await;
+			let s1 = raw_step(&crypto, None, &[&a], &[&a]).await;
+			let newer =
+				step_with_typ(&crypto, Some(newer_typ()), None, &[&b], &[&b]).await;
+			let permit = PackedStep {
+				bytes: a.chain_signer().sign_permit(&crypto, vec![]).await.unwrap(),
+			};
+
+			let found = super::unverified_passkeys(&[s1, newer, permit]);
 
 			assert_eq!(ids(&found), vec![a.id()]);
 		});
@@ -2046,7 +2518,13 @@ mod unverified_passkeys {
 const CREDENTIAL_ID: [u8; 16] = [1; 16];
 const PRF_INPUT: [u8; 32] = [4; 32];
 const PRF_OUTPUT: [u8; 32] = [5; 32];
-const CONTENT_KEY: [u8; 32] = [8; 32];
+const PLAINTEXT: &[u8] = b"the wallet";
+const AAD: &[u8] = b"object header";
+/// Written out here rather than imported, so the tests pin the format.
+const TYP: i64 = 16;
+
+/// A passkey's chain signing key pair.
+type SigningPair = KeyPair<SigningKey>;
 
 fn crypto() -> TestCrypto {
 	TestCrypto::new(&[0; 32])
@@ -2058,58 +2536,137 @@ fn pack<T: Serialize>(value: &T) -> Vec<u8> {
 	bytes
 }
 
+fn cbor_value(bytes: &[u8]) -> Value {
+	ciborium::from_reader(bytes).unwrap()
+}
+
+fn field<'a>(map: &'a Value, name: &str) -> &'a Value {
+	let Value::Map(entries) = map else {
+		panic!("expected a CBOR map");
+	};
+	entries
+		.iter()
+		.find(|(key, _)| matches!(key, Value::Text(text) if text == name))
+		.map(|(_, value)| value)
+		.unwrap_or_else(|| panic!("missing field {name}"))
+}
+
+/// The integer under `label` in a CBOR map with integer labels.
+fn field_int(map: &Value, label: i64) -> Option<i64> {
+	let Value::Map(entries) = map else {
+		panic!("expected a CBOR map");
+	};
+	entries
+		.iter()
+		.find(|(key, _)| *key == Value::from(label))
+		.and_then(|(_, value)| value.as_integer())
+		.and_then(|i| i64::try_from(i).ok())
+}
+
 fn step_body() -> StepBody {
 	StepBody {
-		version: 1,
 		prev: Some(sample_prev()),
 		passkeys: vec![passkey(1), passkey(2)],
 	}
 }
 
-/// `step_body()` packed, with fake signatures from passkeys 1 and 2.
+/// `step_body()` as a step, with fake signatures from passkeys 1 and 2.
 fn packed_sample() -> PackedStep {
+	fake_signed(pack(&step_body()), &[1, 2])
+}
+
+/// A `COSE_Sign` with the step typ, `payload`, and a fake signature for each
+/// of `ids`: the right shape, but signing nothing.
+fn fake_signed(payload: Vec<u8>, ids: &[u8]) -> PackedStep {
+	let mut sign = CoseSignBuilder::new()
+		.protected(step_protected())
+		.payload(payload)
+		.build();
+	for id in ids {
+		sign.signatures.push(
+			CoseSignatureBuilder::new()
+				.protected(
+					HeaderBuilder::new()
+						.algorithm(SignAlg::CURRENT.to_iana())
+						.key_id(vec![*id; 16])
+						.build(),
+				)
+				.signature(vec![*id; 64])
+				.build(),
+		);
+	}
 	PackedStep {
-		body: pack(&step_body()),
-		signatures: vec![signature(1), signature(2)],
+		bytes: sign.to_vec().unwrap(),
 	}
 }
 
+/// The protected header a step is made with: exactly the typ.
+fn step_protected() -> Header {
+	HeaderBuilder::new()
+		.value(TYP, Value::Text(Typ::StepV1.as_str().into()))
+		.build()
+}
+
+/// The typ a later version of steps might use.
+fn newer_typ() -> Value {
+	Value::Text(Typ::StepV1.as_str().replace("v=1", "v=2"))
+}
+
 /// Every byte field is filled with `id`, so passkeys are easy to tell apart.
+/// The keys are the right shape for their curve, but not real points.
 fn passkey(id: u8) -> Passkey {
 	Passkey {
 		credential_id: vec![id; 16],
 		prf_input: vec![id; 32],
 		hkdf_input: vec![id; 32],
-		chain_signing_public_key: vec![id; 65],
+		chain_signing_key: signing_key(point(SignAlg::CURRENT.curve(), id)),
 		chain_signing_private_key_encrypted: vec![id; 60],
-		ecdh_public_key: vec![id; 65],
+		recipient_key: recipient_key(point(Curve::CURRENT, id)),
 		ecdh_private_key_encrypted: vec![id; 60],
 	}
 }
 
-fn signature(id: u8) -> Signature {
-	Signature {
-		credential_id: vec![id; 16],
-		sig: vec![id; 64],
-	}
+fn point(curve: Curve, fill: u8) -> Vec<u8> {
+	[vec![0x04], vec![fill; 2 * curve.coordinate_size()]].concat()
 }
 
-/// Like `passkey(id)`, but with a real signing key pair.
-async fn passkey_with_keys(crypto: &TestCrypto, id: u8) -> (Passkey, RawKeyPair) {
-	let keys = crypto.sign_generate().await.unwrap();
+fn signing_key(public: Vec<u8>) -> SigningKey {
+	SigningKey::new(
+		PublicKey::Ec2(SignAlg::CURRENT.curve(), public),
+		SignAlg::CURRENT,
+	)
+	.unwrap()
+}
+
+fn recipient_key(public: Vec<u8>) -> RecipientKey {
+	RecipientKey::new(
+		PublicKey::Ec2(Curve::CURRENT, public),
+		KeyAgreementAlg::CURRENT,
+	)
+	.unwrap()
+}
+
+/// Like `passkey(id)`, but with a real chain signing key pair.
+async fn passkey_with_keys(
+	crypto: &TestCrypto,
+	id: u8,
+) -> (Passkey, SigningPair) {
+	let keys = generate_signing_key(crypto, SignAlg::CURRENT)
+		.await
+		.unwrap();
 	let mut entry = passkey(id);
-	entry.chain_signing_public_key = keys.public.clone();
+	entry.chain_signing_key = keys.public.clone();
 	(entry, keys)
 }
 
-fn signer(id: u8, keys: &RawKeyPair) -> ChainSigner {
-	ChainSigner::new(vec![id; 16], keys.private.clone())
+fn signer(id: u8, keys: &SigningPair) -> ChainSigner {
+	ChainSigner::new(vec![id; 16], keys.public.alg(), keys.private.clone())
 }
 
 /// A new chain with passkey 1, the step it returned, and passkey 1's keys.
 async fn one_passkey_chain(
 	crypto: &TestCrypto,
-) -> (Chain, PackedStep, RawKeyPair) {
+) -> (Chain, PackedStep, SigningPair) {
 	let (first, keys) = passkey_with_keys(crypto, 1).await;
 	let (chain, packed) =
 		create_chain(crypto, first, signer(1, &keys)).await.unwrap();
@@ -2119,7 +2676,7 @@ async fn one_passkey_chain(
 /// A one-passkey chain and the parsed step adding passkey 2 to it.
 async fn adding_step(
 	crypto: &TestCrypto,
-) -> (Chain, ParsedStep, RawKeyPair, RawKeyPair) {
+) -> (Chain, ParsedStep, SigningPair, SigningPair) {
 	let (chain, _, first_keys) = one_passkey_chain(crypto).await;
 	let (second, second_keys) = passkey_with_keys(crypto, 2).await;
 	let packed = create_next_step_adding_passkey(
@@ -2140,14 +2697,16 @@ async fn adding_step(
 }
 
 /// A chain with passkeys 1 and 2, and passkey 1's keys.
-async fn two_passkey_chain(crypto: &TestCrypto) -> (Chain, RawKeyPair) {
+async fn two_passkey_chain(crypto: &TestCrypto) -> (Chain, SigningPair) {
 	let (mut chain, step, first_keys, _) = adding_step(crypto).await;
 	chain.append(crypto, step.packed).await.unwrap();
 	(chain, first_keys)
 }
 
 /// A two-passkey chain and the parsed step where passkey 1 removes passkey 2.
-async fn removing_step(crypto: &TestCrypto) -> (Chain, ParsedStep, RawKeyPair) {
+async fn removing_step(
+	crypto: &TestCrypto,
+) -> (Chain, ParsedStep, SigningPair) {
 	let (chain, first_keys) = two_passkey_chain(crypto).await;
 	let packed = create_next_step_removing_passkey(
 		crypto,
@@ -2169,31 +2728,36 @@ fn credential_ids(step: &ParsedStep) -> Vec<Vec<u8>> {
 		.collect()
 }
 
+/// The kid of each signature, in order.
 fn signer_ids(step: &ParsedStep) -> Vec<Vec<u8>> {
 	step
-		.packed
+		.sign
 		.signatures
 		.iter()
-		.map(|s| s.credential_id.clone())
+		.map(|s| s.protected.header.key_id.clone())
 		.collect()
 }
 
 async fn verifies(
 	crypto: &TestCrypto,
-	keys: &RawKeyPair,
+	keys: &SigningPair,
 	step: &ParsedStep,
 	signature: usize,
 ) -> bool {
-	let sig = &step.packed.signatures[signature].sig;
-	let labelled = [SIGN_STEP_LABEL, &step.packed.body].concat();
-	crypto.verify(&keys.public, &labelled, sig).await.unwrap()
+	verify_sign_signature(
+		crypto,
+		&step.sign,
+		&step.sign.signatures[signature],
+		&keys.public,
+	)
+	.await
+	.is_ok()
 }
 
-/// A passkey with real signing keys, for building chains by hand.
-/// `keys` is the chain signing key pair, `data_keys` the data signing one.
+/// A passkey with a real chain signing key pair, for building chains by hand.
 struct Member {
 	entry: Passkey,
-	keys: RawKeyPair,
+	keys: SigningPair,
 }
 
 impl Member {
@@ -2206,7 +2770,11 @@ impl Member {
 	}
 
 	fn chain_signer(&self) -> ChainSigner {
-		ChainSigner::new(self.id(), self.keys.private.clone())
+		ChainSigner::new(
+			self.id(),
+			self.keys.public.alg(),
+			self.keys.private.clone(),
+		)
 	}
 
 	/// This member's keys and entry, listed under another credential ID.
@@ -2226,10 +2794,11 @@ async fn member(crypto: &TestCrypto, id: u8) -> Member {
 	Member { entry, keys }
 }
 
-fn copy_keys(keys: &RawKeyPair) -> RawKeyPair {
-	RawKeyPair {
-		private: keys.private.clone(),
+/// `KeyPair` isn't `Clone`.
+fn copy_keys(keys: &SigningPair) -> SigningPair {
+	KeyPair {
 		public: keys.public.clone(),
+		private: keys.private.clone(),
 	}
 }
 
@@ -2249,7 +2818,6 @@ async fn raw_step(
 	signed_by: &[&Member],
 ) -> PackedStep {
 	let body = StepBody {
-		version: 1,
 		prev,
 		passkeys: listed.iter().map(|m| m.entry()).collect(),
 	};
@@ -2286,7 +2854,7 @@ async fn mixed_chain(
 		members.push(member(crypto, i as u8 + 2).await);
 		let listed: Vec<&Member> = members.iter().collect();
 		let new = members.last().unwrap();
-		let prev = link(&steps.last().unwrap().body);
+		let prev = link(&hash_input(steps.last().unwrap()));
 		steps
 			.push(raw_step(crypto, Some(prev), &listed, &[&members[0], new]).await);
 	}
@@ -2315,7 +2883,17 @@ fn chain_from(steps: Vec<PackedStep>) -> Chain {
 }
 
 fn hash(step: &PackedStep) -> Hash {
-	Hash::sha512(&step.body)
+	Hash::sha512(&hash_input(step))
+}
+
+/// What a step's hash covers, built by hand so the tests pin it: the CBOR
+/// array of the protected header bytes and the body.
+fn hash_input(step: &PackedStep) -> Vec<u8> {
+	let sign = CoseSign::from_slice(&step.bytes).unwrap();
+	pack(&Value::Array(vec![
+		Value::Bytes(sign.protected.original_data.unwrap()),
+		Value::Bytes(sign.payload.unwrap()),
+	]))
 }
 
 fn last_hash(chain: &Chain) -> Option<Hash> {
@@ -2361,18 +2939,28 @@ async fn new_unlocked(crypto: &TestCrypto) -> (Passkey, Unlocked) {
 	.unwrap()
 }
 
-/// Wraps `key` for `recipient` the way wallet-frontend does: with a fresh
-/// throwaway key pair. Returns its public half and the wrapped key.
-async fn wrap_for(
+/// Encrypts `PLAINTEXT` for each passkey under its kid, the way writers do.
+async fn encrypt_for(
 	crypto: &TestCrypto,
-	recipient: &[u8],
-	key: &[u8],
-) -> (Vec<u8>, Vec<u8>) {
-	let ephemeral = crypto.ecdh_generate().await.unwrap();
-	let wrapped = wrap_key(crypto, recipient, &ephemeral.private, key)
-		.await
-		.unwrap();
-	(ephemeral.public, wrapped)
+	recipients: &[(&[u8], &Passkey)],
+) -> Vec<u8> {
+	let recipients: Vec<Recipient> = recipients
+		.iter()
+		.map(|&(kid, passkey)| Recipient {
+			kid,
+			key: &passkey.recipient_key,
+		})
+		.collect();
+	encrypt(
+		crypto,
+		EncryptAlg::CURRENT,
+		Typ::EncryptedV1,
+		&recipients,
+		PLAINTEXT,
+		AAD,
+	)
+	.await
+	.unwrap()
 }
 
 /// The proposal's example loaded as C, with `forged` steps from a stranger at the end.
@@ -2416,34 +3004,17 @@ async fn real_member(crypto: &TestCrypto, id: u8) -> Member {
 		Passkey::new(crypto, vec![id; 16], PRF_INPUT.to_vec(), &PRF_OUTPUT)
 			.await
 			.unwrap();
-	let keys = RawKeyPair {
+	let keys = KeyPair {
 		private: unlocked.signer.key.clone(),
-		public: entry.chain_signing_public_key.clone(),
+		public: entry.chain_signing_key.clone(),
 	};
 	Member { entry, keys }
 }
 
-fn version(n: u64) -> Value {
-	Value::Integer(n.into())
-}
-
-/// The `version` field as written in the step's body bytes, if there is one.
-fn version_in(step: &PackedStep) -> Option<Value> {
-	let body: Value = ciborium::from_reader(step.body.as_slice()).unwrap();
-	let Value::Map(fields) = body else {
-		panic!("step body isn't a CBOR map");
-	};
-	fields
-		.into_iter()
-		.find(|(key, _)| matches!(key, Value::Text(name) if name == "version"))
-		.map(|(_, value)| value)
-}
-
-/// Like `StepBody`, but the version can be anything, or missing.
+/// Like `StepBody`, with an extra field.
 #[derive(Serialize)]
-struct RawStepBody {
-	#[serde(skip_serializing_if = "Option::is_none")]
-	version: Option<Value>,
+struct StepBodyWith {
+	version: u8,
 	prev: Option<Hash>,
 	passkeys: Vec<Passkey>,
 }
@@ -2451,57 +3022,69 @@ struct RawStepBody {
 /// Like `StepBody`, but `prev` can be any CBOR value.
 #[derive(Serialize)]
 struct RawPrevStepBody {
-	version: u8,
 	prev: Value,
 	passkeys: Vec<Passkey>,
 }
 
-/// A step that would be accepted on `chain` if it weren't for its version: it
-/// links to the last step, and `by` and a new passkey both sign it.
-async fn versioned_step(
-	crypto: &TestCrypto,
-	chain: &Chain,
-	by: &Member,
-	version: Option<Value>,
-) -> PackedStep {
-	let new = member(crypto, 2).await;
-	let body = pack(&RawStepBody {
-		version,
-		prev: last_hash(chain),
-		passkeys: vec![by.entry(), new.entry()],
-	});
-	signed_body(crypto, body, &[by, &new]).await
-}
-
-/// `raw_step` with another version number.
-async fn versioned_raw_step(
-	crypto: &TestCrypto,
-	prev: Option<Hash>,
-	listed: &[&Member],
-	signed_by: &[&Member],
-	n: u64,
-) -> PackedStep {
-	let body = pack(&RawStepBody {
-		version: Some(version(n)),
-		prev,
-		passkeys: listed.iter().map(|m| m.entry()).collect(),
-	});
-	signed_body(crypto, body, signed_by).await
-}
-
+/// A step with the right typ and any body, properly signed by `signed_by`.
 async fn signed_body(
 	crypto: &TestCrypto,
 	body: Vec<u8>,
 	signed_by: &[&Member],
 ) -> PackedStep {
-	let mut signatures = Vec::new();
-	for m in signed_by {
-		signatures.push(Signature {
-			credential_id: m.id(),
-			sig: m.chain_signer().sign_step(crypto, &body).await.unwrap(),
-		});
+	signed_with_protected(crypto, step_protected(), body, signed_by).await
+}
+
+/// Like `raw_step`, but with `typ` as the typ (or none), properly signed by
+/// `signed_by`, so only the typ check can stop it.
+async fn step_with_typ(
+	crypto: &TestCrypto,
+	typ: Option<Value>,
+	prev: Option<Hash>,
+	listed: &[&Member],
+	signed_by: &[&Member],
+) -> PackedStep {
+	let mut protected = HeaderBuilder::new();
+	if let Some(typ) = typ {
+		protected = protected.value(TYP, typ);
 	}
-	PackedStep { body, signatures }
+	let body = pack(&StepBody {
+		prev,
+		passkeys: listed.iter().map(|m| m.entry()).collect(),
+	});
+	signed_with_protected(crypto, protected.build(), body, signed_by).await
+}
+
+/// A `COSE_Sign` with whatever protected header it's given, each signature
+/// made the way `build_step` makes them.
+async fn signed_with_protected(
+	crypto: &TestCrypto,
+	protected: Header,
+	body: Vec<u8>,
+	signed_by: &[&Member],
+) -> PackedStep {
+	let mut sign = CoseSignBuilder::new()
+		.protected(protected)
+		.payload(body)
+		.build();
+	for m in signed_by {
+		let alg = m.keys.public.alg();
+		let mut signature = CoseSignatureBuilder::new()
+			.protected(
+				HeaderBuilder::new()
+					.algorithm(alg.to_iana())
+					.key_id(m.id())
+					.build(),
+			)
+			.build();
+		let tbs = sign.tbs_data(&[], &signature);
+		signature.signature =
+			crypto.sign(alg, &m.keys.private, &tbs).await.unwrap();
+		sign.signatures.push(signature);
+	}
+	PackedStep {
+		bytes: sign.to_vec().unwrap(),
+	}
 }
 
 /// Why a loaded chain stopped accepting steps, as an error code.
