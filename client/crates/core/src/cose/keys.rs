@@ -1,16 +1,16 @@
 use coset::{
-	CoseKey, CoseKeyBuilder, KeyType, Label, cbor::value::Value, iana,
+	Algorithm, CoseKey, CoseKeyBuilder, KeyType, Label, cbor::value::Value, iana,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
-	algorithms::{Curve, SignAlg},
+	algorithms::{Alg, Curve, KeyAgreementAlg, SignAlg},
 	cose::resources::{CoseError, Result},
 	deps::crypto::Crypto,
 };
 
-pub struct KeyPair {
-	pub public: PublicKey,
+pub struct KeyPair<P> {
+	pub public: P,
 	pub private: Vec<u8>,
 }
 
@@ -18,26 +18,94 @@ pub struct KeyPair {
 pub async fn generate_signing_key<C: Crypto>(
 	crypto: &C,
 	alg: SignAlg,
-) -> Result<KeyPair> {
+) -> Result<KeyPair<SigningKey>> {
 	let raw_key_pair = crypto.sign_generate(alg).await?;
 
 	Ok(KeyPair {
-		public: PublicKey::Ec2(alg.curve(), raw_key_pair.public),
+		public: SigningKey::new(
+			PublicKey::Ec2(alg.curve(), raw_key_pair.public),
+			alg,
+		)?,
 		private: raw_key_pair.private,
 	})
 }
 
-/// Generate an ECDH key pair for the given curve
-pub async fn generate_ecdh_key<C: Crypto>(
+/// Generate a recipient key pair for the given curve
+pub async fn generate_recipient_key<C: Crypto>(
 	crypto: &C,
+	alg: KeyAgreementAlg,
 	curve: Curve,
-) -> Result<KeyPair> {
+) -> Result<KeyPair<RecipientKey>> {
 	let raw = crypto.ecdh_generate(curve).await?;
 
 	Ok(KeyPair {
-		public: PublicKey::Ec2(curve, raw.public),
+		public: RecipientKey::new(PublicKey::Ec2(curve, raw.public), alg)?,
 		private: raw.private,
 	})
+}
+
+pub trait Key: Sized {
+	type Alg: Alg;
+
+	fn new(public: PublicKey, alg: Self::Alg) -> Result<Self>;
+	fn public(&self) -> &PublicKey;
+	fn alg(&self) -> Self::Alg;
+}
+
+/// A recipient's public key for locking CEK
+pub struct RecipientKey {
+	public: PublicKey,
+	alg: KeyAgreementAlg,
+}
+
+impl Key for RecipientKey {
+	type Alg = KeyAgreementAlg;
+
+	fn new(public: PublicKey, alg: KeyAgreementAlg) -> Result<Self> {
+		// make sure alg matches key shape
+		match (&public, alg) {
+			(PublicKey::Ec2(_, _), KeyAgreementAlg::EcdhEsA256Kw) => {}
+			_ => return Err(CoseError::Invalid("alg mismatch")),
+		}
+
+		Ok(Self { public, alg })
+	}
+
+	fn public(&self) -> &PublicKey {
+		&self.public
+	}
+
+	fn alg(&self) -> KeyAgreementAlg {
+		self.alg
+	}
+}
+
+// A signing key with its algorithm
+pub struct SigningKey {
+	public: PublicKey,
+	alg: SignAlg,
+}
+
+impl Key for SigningKey {
+	type Alg = SignAlg;
+
+	fn new(public: PublicKey, alg: SignAlg) -> Result<Self> {
+		// make sure alg matchs key shape and curve
+		match public {
+			PublicKey::Ec2(c, _) if c == alg.curve() => {}
+			_ => return Err(CoseError::Invalid("alg mismatch")),
+		}
+
+		Ok(Self { public, alg })
+	}
+
+	fn public(&self) -> &PublicKey {
+		&self.public
+	}
+
+	fn alg(&self) -> SignAlg {
+		self.alg
+	}
 }
 
 /// One variant per key type, so a non-EC key (e.g. ML-KEM) can be added
@@ -56,8 +124,8 @@ impl PublicKey {
 	}
 }
 
-pub fn to_cose_key(public_key: &PublicKey) -> Result<CoseKey> {
-	match public_key {
+pub fn to_cose_key<K: Key>(key: &K) -> Result<CoseKey> {
+	match key.public() {
 		PublicKey::Ec2(curve, bytes) => {
 			let size = curve.coordinate_size();
 			let Some((&0x04, xy)) = bytes.split_first() else {
@@ -75,6 +143,7 @@ pub fn to_cose_key(public_key: &PublicKey) -> Result<CoseKey> {
 					x.to_vec(),
 					y.to_vec(),
 				)
+				.algorithm(key.alg().to_iana())
 				.build(),
 			)
 		}
@@ -83,11 +152,21 @@ pub fn to_cose_key(public_key: &PublicKey) -> Result<CoseKey> {
 
 /// Keys come from untrusted objects, so anything but the exact shape of a
 /// supported public key is refused.
-pub fn from_cose_key(key: &CoseKey) -> Result<PublicKey> {
-	match key.kty {
+pub fn from_cose_key<K: Key>(key: &CoseKey) -> Result<K> {
+	let alg = K::Alg::ALLOWED
+		.iter()
+		.copied()
+		.find(|alg| key.alg == Some(Algorithm::Assigned(alg.to_iana())))
+		.ok_or(CoseError::UnsupportedAlgorithm)?;
+
+	let public = match key.kty {
 		KeyType::Assigned(iana::KeyType::EC2) => ec2_from_cose_key(key),
 		_ => Err(CoseError::UnsupportedKey),
-	}
+	}?;
+
+	let key = K::new(public, alg)?;
+
+	Ok(key)
 }
 
 fn ec2_from_cose_key(key: &CoseKey) -> Result<PublicKey> {

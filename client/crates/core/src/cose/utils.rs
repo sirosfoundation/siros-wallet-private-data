@@ -3,7 +3,7 @@ use coset::{
 };
 
 use crate::{
-	algorithms::{EncryptAlg, KeyAgreementAlg, SignAlg},
+	algorithms::{Alg, EncryptAlg, KeyAgreementAlg, SignAlg},
 	cose::resources::{CoseError, Result, TYP, Typ},
 };
 
@@ -35,14 +35,16 @@ pub(super) fn check_typ(header: &Header, typ: Typ) -> Result<()> {
 
 pub(super) fn check_sign_alg(header: &Header) -> Result<SignAlg> {
 	SignAlg::ALLOWED
-		.into_iter()
+		.iter()
+		.copied()
 		.find(|alg| header.alg == Some(Algorithm::Assigned(alg.to_iana())))
 		.ok_or(CoseError::UnsupportedAlgorithm)
 }
 
 pub(super) fn check_encrypt_alg(header: &Header) -> Result<EncryptAlg> {
 	EncryptAlg::ALLOWED
-		.into_iter()
+		.iter()
+		.copied()
 		.find(|alg| header.alg == Some(Algorithm::Assigned(alg.to_iana())))
 		.ok_or(CoseError::UnsupportedAlgorithm)
 }
@@ -51,7 +53,8 @@ pub(super) fn check_key_agreement_alg(
 	header: &Header,
 ) -> Result<KeyAgreementAlg> {
 	KeyAgreementAlg::ALLOWED
-		.into_iter()
+		.iter()
+		.copied()
 		.find(|alg| header.alg == Some(Algorithm::Assigned(alg.to_iana())))
 		.ok_or(CoseError::UnsupportedAlgorithm)
 }

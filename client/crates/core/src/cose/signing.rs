@@ -4,9 +4,9 @@ use coset::{
 };
 
 use crate::{
-	algorithms::SignAlg,
+	algorithms::{Alg, SignAlg},
 	cose::{
-		keys::PublicKey,
+		keys::{Key, PublicKey, SigningKey},
 		resources::{CoseError, PAYLOAD_HASH_ALG, Result, Typ},
 		utils::{check_sign_alg, check_typ, header_value, protected},
 	},
@@ -16,13 +16,13 @@ use crate::{
 
 /// One signer of a `COSE_Sign`. `kid` is the credential ID.
 pub struct Signer<'a> {
+	pub alg: SignAlg,
 	pub kid: &'a [u8],
 	pub private_key: &'a [u8],
 }
 
 pub async fn create_sign<C: Crypto>(
 	crypto: &C,
-	alg: SignAlg,
 	typ: Typ,
 	extra_headers: Vec<(i64, Value)>,
 	payload: Vec<u8>,
@@ -38,13 +38,16 @@ pub async fn create_sign<C: Crypto>(
 		let mut signature = CoseSignatureBuilder::new()
 			.protected(
 				HeaderBuilder::new()
-					.algorithm(alg.to_iana())
+					.algorithm(signer.alg.to_iana())
 					.key_id(signer.kid.to_vec())
 					.build(),
 			)
 			.build();
+
 		let tbs = sign.tbs_data(&[], &signature);
-		signature.signature = crypto.sign(alg, signer.private_key, &tbs).await?;
+
+		signature.signature =
+			crypto.sign(signer.alg, signer.private_key, &tbs).await?;
 		sign.signatures.push(signature);
 	}
 
@@ -71,12 +74,16 @@ pub async fn verify_sign_signature<C: Crypto>(
 	crypto: &C,
 	sign: &CoseSign,
 	signature: &CoseSignature,
-	public_key: &PublicKey,
+	signing_key: &SigningKey,
 ) -> Result<()> {
-	let alg = check_sign_alg(&signature.protected.header)?;
+	let header_alg = check_sign_alg(&signature.protected.header)?;
 	let tbs = sign.tbs_data(&[], signature);
 
-	verify(crypto, alg, public_key, &tbs, &signature.signature).await
+	if header_alg != signing_key.alg() {
+		return Err(CoseError::BadSignature);
+	}
+
+	verify(crypto, signing_key, &tbs, &signature.signature).await
 }
 
 pub async fn create_sign1<C: Crypto>(
@@ -114,12 +121,16 @@ pub fn parse_sign1(bytes: &[u8], typ: Typ) -> Result<CoseSign1> {
 pub async fn verify_sign1<C: Crypto>(
 	crypto: &C,
 	sign1: &CoseSign1,
-	public_key: &PublicKey,
+	signing_key: &SigningKey,
 ) -> Result<()> {
-	let alg = check_sign_alg(&sign1.protected.header)?;
+	let header_alg = check_sign_alg(&sign1.protected.header)?;
 	let tbs = sign1.tbs_data(&[]);
 
-	verify(crypto, alg, public_key, &tbs, &sign1.signature).await
+	if header_alg != signing_key.alg() {
+		return Err(CoseError::BadSignature);
+	}
+
+	verify(crypto, signing_key, &tbs, &sign1.signature).await
 }
 
 /// Signs only the data's hash, so the cost doesn't grow with the data.
@@ -162,13 +173,17 @@ pub fn check_hash_envelope(sign1: &CoseSign1, data_hash: &Hash) -> Result<()> {
 
 async fn verify<C: Crypto>(
 	crypto: &C,
-	alg: SignAlg,
-	public_key: &PublicKey,
+	signing_key: &SigningKey,
 	tbs: &[u8],
 	signature: &[u8],
 ) -> Result<()> {
 	if !crypto
-		.verify(alg, public_key.bytes(), tbs, signature)
+		.verify(
+			signing_key.alg(),
+			signing_key.public().bytes(),
+			tbs,
+			signature,
+		)
 		.await?
 	{
 		return Err(CoseError::BadSignature);
