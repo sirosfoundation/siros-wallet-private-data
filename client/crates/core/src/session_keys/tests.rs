@@ -61,7 +61,7 @@ mod session_keys_generate {
 				crypto
 					.verify(
 						keys.sign_alg(),
-						keys.signing_public_key().bytes(),
+						signing_public(&keys).bytes(),
 						b"data",
 						&sig
 					)
@@ -76,7 +76,7 @@ mod session_keys_generate {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let keys = Keys::generate(&crypto).await.unwrap();
-			let curve = curve_of(&keys.ecdh_public_key());
+			let curve = curve_of(&recipient_public(&keys));
 			let other = crypto.ecdh_generate(curve).await.unwrap();
 
 			let mine = crypto
@@ -84,7 +84,7 @@ mod session_keys_generate {
 				.await
 				.unwrap();
 			let theirs = crypto
-				.ecdh(curve, &other.private, keys.ecdh_public_key().bytes())
+				.ecdh(curve, &other.private, recipient_public(&keys).bytes())
 				.await
 				.unwrap();
 
@@ -109,7 +109,7 @@ mod session_keys_generate {
 		pollster::block_on(async {
 			let keys = Keys::generate(&crypto()).await.unwrap();
 
-			assert_ne!(keys.signing_public_key(), keys.ecdh_public_key());
+			assert_ne!(signing_public(&keys), recipient_public(&keys));
 			assert_ne!(keys.signing_private_key(), keys.ecdh_private_key());
 		});
 	}
@@ -128,9 +128,9 @@ mod session_keys_to_bytes {
 				.await
 				.unwrap();
 
-			assert_eq!(loaded.signing_public_key(), keys.signing_public_key());
+			assert_eq!(signing_public(&loaded), signing_public(&keys));
 			assert_eq!(loaded.signing_private_key(), keys.signing_private_key());
-			assert_eq!(loaded.ecdh_public_key(), keys.ecdh_public_key());
+			assert_eq!(recipient_public(&loaded), recipient_public(&keys));
 			assert_eq!(loaded.ecdh_private_key(), keys.ecdh_private_key());
 		});
 	}
@@ -143,7 +143,7 @@ mod session_keys_to_bytes {
 			let loaded = Keys::from_bytes(&crypto, &keys.to_bytes().unwrap())
 				.await
 				.unwrap();
-			let curve = curve_of(&keys.ecdh_public_key());
+			let curve = curve_of(&recipient_public(&keys));
 			let other = crypto.ecdh_generate(curve).await.unwrap();
 
 			let sig = crypto
@@ -155,7 +155,7 @@ mod session_keys_to_bytes {
 				.await
 				.unwrap();
 			let theirs = crypto
-				.ecdh(curve, &other.private, keys.ecdh_public_key().bytes())
+				.ecdh(curve, &other.private, recipient_public(&keys).bytes())
 				.await
 				.unwrap();
 
@@ -163,7 +163,7 @@ mod session_keys_to_bytes {
 				crypto
 					.verify(
 						keys.sign_alg(),
-						keys.signing_public_key().bytes(),
+						signing_public(&keys).bytes(),
 						b"data",
 						&sig
 					)
@@ -205,7 +205,7 @@ mod session_keys_to_bytes {
 				KeyAgreementAlg::CURRENT
 			);
 			assert!(matches!(
-				keys.ecdh_public_key(),
+				recipient_public(&keys),
 				PublicKey::Ec2(curve, _) if curve == Curve::CURRENT
 			));
 		});
@@ -2706,7 +2706,7 @@ mod encrypt_for_account_recipients {
 			let ephemerals = ephemeral_keys(&bytes);
 			assert_eq!(ephemerals.len(), 2);
 			assert!(!ephemerals.contains(a.passkey.recipient_key().public()));
-			assert!(!ephemerals.contains(&keys.ecdh_public_key()));
+			assert!(!ephemerals.contains(&recipient_public(&keys)));
 		});
 	}
 
@@ -3583,4 +3583,12 @@ async fn forged_permit(crypto: &TestCrypto, credential_id: &[u8]) -> Permit {
 		expires_at: EXPIRES_AT,
 	});
 	signed_permit(crypto, &stranger.private, &claims).await
+}
+
+fn signing_public(keys: &Keys) -> PublicKey {
+	keys.signing_key().unwrap().public().clone()
+}
+
+fn recipient_public(keys: &Keys) -> PublicKey {
+	keys.recipient_key().unwrap().public().clone()
 }

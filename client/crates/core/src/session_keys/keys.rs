@@ -93,17 +93,9 @@ impl Keys {
 		)?)
 	}
 
-	pub fn signing_public_key(&self) -> PublicKey {
-		self.signing_public_key.clone()
-	}
-
 	/// The session's private signing key. Secret: kept only for this session.
 	pub fn signing_private_key(&self) -> &Vec<u8> {
 		&self.signing_private_key
-	}
-
-	pub fn ecdh_public_key(&self) -> PublicKey {
-		self.ecdh_public_key.clone()
 	}
 
 	/// The session's private ECDH key. Secret: kept only for this session.

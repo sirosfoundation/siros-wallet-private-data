@@ -85,9 +85,17 @@ impl SessionKeys {
 	}
 
 	/// The session's signing key.
-	#[wasm_bindgen(js_name = signingPublicKey)]
-	pub fn signing_public_key(&self) -> Vec<u8> {
-		self.inner.signing_public_key().bytes().to_vec()
+	#[wasm_bindgen(js_name = signingKey)]
+	pub fn signing_key(&self) -> Result<Vec<u8>, JsValue> {
+		Ok(
+			self
+				.inner
+				.signing_key()
+				.map_err(js_error)?
+				.public()
+				.bytes()
+				.to_vec(),
+		)
 	}
 
 	/// The session's recipient key.
