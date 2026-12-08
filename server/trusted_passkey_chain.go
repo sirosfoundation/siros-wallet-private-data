@@ -3,13 +3,9 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
-	"math/big"
 
 	cbor "github.com/fxamacker/cbor/v2"
 	"github.com/veraison/go-cose"
@@ -66,7 +62,7 @@ func (c *TrustedPasskeyChain) Append(
 	err := cbor.Unmarshal(step, &coseSign)
 	if err != nil {
 		c.logger.Debug("step unmarshal failed", "err", err)
-		return ErrStepUnreadable
+		return ErrStepUnmarshal
 	}
 
 	// check typ
@@ -76,25 +72,25 @@ func (c *TrustedPasskeyChain) Append(
 			return ErrStepUnsupportedVersion
 		}
 
-		return ErrStepUnreadable
+		return ErrStepUnmarshal
 	}
 
 	// check signature headers (need alg)
 	for _, sig := range coseSign.Signatures {
 		alg, err := sig.Headers.Protected.Algorithm()
 		if err != nil {
-			return ErrStepUnreadable
+			return ErrStepUnmarshal
 		}
 
 		_, ok := signAlgs[alg]
 		if !ok {
-			return ErrStepUnreadable
+			return ErrStepUnmarshal
 		}
 	}
 
 	// make sure we have payload
 	if coseSign.Payload == nil {
-		return ErrStepUnreadable
+		return ErrStepUnmarshal
 	}
 
 	c.logger.Debug("step unmarshaled")
@@ -338,48 +334,6 @@ func ParseStepPasskeys(body ParsedStepBody) ([]StepPasskey, error) {
 		})
 	}
 	return keys, nil
-}
-
-// TODO: remove once session_permits.go no longer uses it
-type Passkey struct {
-	CredentialId          []byte `cbor:"credential_id" json:"credential_id"`
-	ChainSigningPublicKey []byte `cbor:"chain_signing_public_key" json:"chain_signing_public_key"`
-}
-
-// checks an r‖s signature over label || data, made with the passkey's
-// chain signing key.
-// The label must match the one the client signed with.
-func (p *Passkey) VerifyChainSignature(label, data, sig []byte) error {
-	if len(sig) != 64 {
-		return errBadSignature
-	}
-
-	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), p.ChainSigningPublicKey)
-	if err != nil {
-		return errBadSignature
-	}
-
-	hash := sha256.Sum256(append(append([]byte{}, label...), data...))
-
-	r := new(big.Int).SetBytes(sig[:32])
-	s := new(big.Int).SetBytes(sig[32:])
-
-	if !ecdsa.Verify(pub, hash[:], r, s) {
-		return errBadSignature
-	}
-	return nil
-}
-
-// TODO: remove, the old step format
-type PackedStep struct {
-	Body       []byte      `cbor:"body" json:"body"`
-	Signatures []Signature `cbor:"signatures" json:"signatures"`
-}
-
-// TODO: remove, the old step format
-type Signature struct {
-	CredentialId []byte `cbor:"credential_id" json:"credential_id"`
-	Sig          []byte `cbor:"sig" json:"sig"`
 }
 
 // what a step's hash covers (protected header, body)

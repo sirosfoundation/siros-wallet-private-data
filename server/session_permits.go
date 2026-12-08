@@ -14,11 +14,6 @@ import (
 
 const PermitSizeLimit = 1024
 const PermitMaxLifeTime = 30 * time.Hour // A bit over 24h, just in case
-const PermitVersion1 = 1
-
-// PermitSignLabel is put in front of a session permit's data before signing.
-// Must match SIGN_PERMIT_LABEL in the Rust client.
-var PermitSignLabel = []byte("wallet-session-permit-v1")
 
 type SessionPermitStorage interface {
 	// Get all permits for an account, including expired ones
@@ -238,10 +233,10 @@ type permitCnf struct {
 func checkPermitSignature(sign1 *cose.Sign1Message) error {
 	alg, err := sign1.Headers.Protected.Algorithm()
 	if err != nil {
-		return ErrPermitUnreadable
+		return ErrPermitUnmarshal
 	}
 	if _, ok := signAlgs[alg]; !ok {
-		return ErrPermitUnreadable
+		return ErrPermitUnmarshal
 	}
 	return nil
 }
@@ -259,7 +254,7 @@ func parsePermit(data []byte) (*cose.Sign1Message, permitClaims, error) {
 			return nil, permitClaims{}, ErrPermitUnsupportedVersion
 		}
 
-		return nil, permitClaims{}, ErrPermitUnreadable
+		return nil, permitClaims{}, ErrPermitUnmarshal
 	}
 
 	// check signature header (need alg)
@@ -270,7 +265,7 @@ func parsePermit(data []byte) (*cose.Sign1Message, permitClaims, error) {
 
 	// make sure we have payload
 	if sign1.Payload == nil {
-		return nil, permitClaims{}, ErrPermitUnreadable
+		return nil, permitClaims{}, ErrPermitUnmarshal
 	}
 
 	// strict claim checks

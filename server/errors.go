@@ -25,7 +25,6 @@ var (
 	ErrStepUnsupportedVersion  = errors.New("unsupported step version")
 	ErrStepNoPasskeys          = errors.New("step has no passkeys")
 	ErrStepDuplicatePasskey    = errors.New("step has duplicate passkey")
-	ErrStepUnreadable          = errors.New("step unreadable")
 	ErrStepPasskeyChanged      = errors.New("step passkey changed")
 	ErrStepTooManyNewPasskeys  = errors.New("too many new passkeys")
 	ErrStepUnknownSigner       = errors.New("step has unknown signer")
@@ -44,7 +43,6 @@ var (
 	ErrPermitBadSignature       = errors.New("permit has an invalid signature")
 	ErrPermitBadKey             = errors.New("permit has a bad key")
 	ErrPermitUnsupportedVersion = errors.New("unsupported permit version")
-	ErrPermitUnreadable         = errors.New("permit unreadable")
 )
 
 // Hash client errors
@@ -68,11 +66,6 @@ var (
 	ErrCouldntDeletePermit = errors.New("couldn't delete permit")
 )
 
-// errBadSignature is returned by Passkey.VerifyChainSignature. Callers map it
-// to their own error (ErrStepBadSignature, ErrPermitBadSignature), so clients
-// get a code.
-var errBadSignature = errors.New("bad signature")
-
 // What a client gets back for each error: a status and a fixed code to match on.
 // Anything not listed is a 500 "internal_error", without details.
 var errorResponses = []struct {
@@ -91,7 +84,6 @@ var errorResponses = []struct {
 	{ErrStepMissingPrev, http.StatusBadRequest, "step_missing_prev"},
 	{ErrStepNotSignedByPrev, http.StatusBadRequest, "step_not_signed_by_prev"},
 	{ErrStepBadSignature, http.StatusBadRequest, "step_bad_signature"},
-	{ErrStepUnreadable, http.StatusBadRequest, "step_unreadable"},
 	{ErrStepNoPasskeys, http.StatusBadRequest, "step_no_passkeys"},
 	{ErrStepDuplicatePasskey, http.StatusBadRequest, "step_duplicate_passkey"},
 	{ErrStepPasskeyChanged, http.StatusBadRequest, "step_passkey_changed"},
@@ -109,7 +101,6 @@ var errorResponses = []struct {
 	{ErrPermitBadSignature, http.StatusBadRequest, "permit_bad_signature"},
 	{ErrPermitBadKey, http.StatusBadRequest, "permit_bad_key"},
 	{ErrPermitUnsupportedVersion, http.StatusBadRequest, "permit_unsupported_version"},
-	{ErrPermitUnreadable, http.StatusBadRequest, "permit_unreadable"},
 	{ErrHashInvalid, http.StatusBadRequest, "hash_invalid"},
 	{ErrHashUnsupportedAlgorithm, http.StatusBadRequest, "hash_unsupported_algorithm"},
 	{ErrHashUnsupportedAlgorithm, http.StatusBadRequest, "hash_unsupported_alg"},
