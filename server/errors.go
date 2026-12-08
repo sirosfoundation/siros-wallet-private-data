@@ -23,6 +23,7 @@ var (
 	ErrStepBadSignature       = errors.New("step has an invalid signature")
 	ErrStepAlreadyAppended    = errors.New("step is already in the chain")
 	ErrStepUnsupportedVersion = errors.New("unsupported step version")
+	ErrStepUnreadable         = errors.New("step unreadable")
 )
 
 // Session permit client errors
@@ -83,6 +84,7 @@ var errorResponses = []struct {
 	{ErrStepMissingPrev, http.StatusBadRequest, "step_missing_prev"},
 	{ErrStepNotSignedByPrev, http.StatusBadRequest, "step_not_signed_by_prev"},
 	{ErrStepBadSignature, http.StatusBadRequest, "step_bad_signature"},
+	{ErrStepUnreadable, http.StatusBadRequest, "step_unreadable"},
 	{ErrPermitTooLarge, http.StatusRequestEntityTooLarge, "permit_too_large"},
 	{ErrPermitUnmarshal, http.StatusBadRequest, "permit_unreadable"},
 	{ErrPermitDataUnmarshal, http.StatusBadRequest, "permit_data_unreadable"},

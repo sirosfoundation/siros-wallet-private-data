@@ -12,6 +12,7 @@ import (
 	"math/big"
 
 	cbor "github.com/fxamacker/cbor/v2"
+	"github.com/veraison/go-cose"
 )
 
 const ChainStepSizeLimit = 64 << 10
@@ -66,27 +67,55 @@ func (c *TrustedPasskeyChain) Append(
 		return ErrStepTooLarge
 	}
 
-	// Should be able to unmarshal it as PackedStep
-	var packedStep PackedStep
-	err := cbor.Unmarshal(step, &packedStep)
+	// Should be able to unmarshal
+	var coseSign cose.SignMessage
+	err := cbor.Unmarshal(step, &coseSign)
 	if err != nil {
 		c.logger.Debug("step unmarshal failed", "err", err)
-		return ErrStepUnmarshal
+		return ErrStepUnreadable
+	}
+
+	// check typ
+	err = checkTyp(coseSign.Headers.Protected, TypStepV1)
+	if err != nil {
+		if errors.Is(err, errUnsupportedVersion) {
+			return ErrStepUnsupportedVersion
+		}
+
+		return ErrStepUnreadable
+	}
+
+	// check signature headers (need alg)
+	for _, sig := range coseSign.Signatures {
+		alg, err := sig.Headers.Protected.Algorithm()
+		if err != nil {
+			return ErrStepUnreadable
+		}
+
+		_, ok := signAlgs[alg]
+		if !ok {
+			return ErrStepUnreadable
+		}
+	}
+
+	// make sure we have payload
+	if coseSign.Payload == nil {
+		return ErrStepUnreadable
 	}
 
 	c.logger.Debug("step unmarshaled")
 
 	// Needs at least one signature
-	if len(packedStep.Signatures) < 1 {
+	if len(coseSign.Signatures) < 1 {
 		c.logger.Debug("not enough sigs")
 		return ErrStepNotEnoughSigs
 	}
 
-	c.logger.Debug("Step has sigs", "count", len(packedStep.Signatures))
+	c.logger.Debug("Step has sigs", "count", len(coseSign.Signatures))
 
 	// Should be able to unmarshal body
 	var parsedBody ParsedStepBody
-	err = cbor.Unmarshal(packedStep.Body, &parsedBody)
+	err = strictDecMode.Unmarshal(coseSign.Payload, &parsedBody)
 	if errors.Is(err, ErrHashUnsupportedAlgorithm) {
 		c.logger.Debug("prev uses an unsupported hash algorithm", "err", err)
 		return ErrHashUnsupportedAlgorithm
@@ -97,6 +126,13 @@ func (c *TrustedPasskeyChain) Append(
 	}
 
 	c.logger.Debug("body parsed")
+
+	// parse step passkeys
+	passkeys, err := ParseStepPasskeys(parsedBody)
+	if err != nil {
+		c.logger.Debug("bad passkey in body", "err", err)
+		return ErrStepBodyUnmarshal
+	}
 
 	// Get previous steps for prev check
 	prevSteps, err := c.storage.Steps(ctx, account)
@@ -118,11 +154,6 @@ func (c *TrustedPasskeyChain) Append(
 		}
 	}
 
-	// check version
-	if parsedBody.Version != StepVersion1 {
-		return ErrStepUnsupportedVersion
-	}
-
 	if n == 0 {
 		// If first step, prev must be nil
 		if parsedBody.Prev != nil {
@@ -136,35 +167,53 @@ func (c *TrustedPasskeyChain) Append(
 		}
 		// Otherwise prev must be the hash of the previous step's body, with
 		// whichever algorithm prev names.
-		var prevStep PackedStep
+		var prevStep cose.SignMessage
 		err = cbor.Unmarshal(prevSteps[len(prevSteps)-1], &prevStep)
 		if err != nil {
 			c.logger.Debug("prev step corrupt")
 			return ErrStoredStepCorrupt
 		}
 
-		if !parsedBody.Prev.Matches(prevStep.Body) {
+		hashInput, err := stepHashInput(&prevStep)
+		if err != nil {
+			return ErrStoredStepCorrupt
+		}
+
+		if !parsedBody.Prev.Matches(hashInput) {
 			c.logger.Debug("prev mismatch")
 			return ErrPrevMismatch
 		}
 
 		var prevBody ParsedStepBody
-		err = cbor.Unmarshal(prevStep.Body, &prevBody)
+		err = cbor.Unmarshal(prevStep.Payload, &prevBody)
 		if err != nil {
 			c.logger.Debug("prev body unmarshal failed", "err", err)
 			return ErrStoredStepCorrupt
 		}
 
+		// parse step passkeys
+		prevKeys, err := ParseStepPasskeys(prevBody)
+		if err != nil {
+			c.logger.Debug("bad passkey in body", "err", err)
+			return ErrStoredStepCorrupt
+		}
+
 		// it must also be signed by a key from prev step
-		prevKeys := prevBody.Passkeys
-		sigs := packedStep.Signatures
+		sigs := coseSign.Signatures
 
 		trustedSigners := 0
 		for _, sig := range sigs {
 			found := false
-			var passkey Passkey
+
+			kid, ok := headerValue(sig.Headers.Protected, cose.HeaderLabelKeyID).([]byte)
+			if !ok {
+				continue
+			}
+
+			var passkey StepPasskey
 			for _, key := range prevKeys {
-				if bytes.Equal(sig.CredentialId, key.CredentialId) {
+
+				if bytes.Equal(kid, key.CredentialID) {
 					found = true
 					passkey = key
 					break
@@ -177,10 +226,21 @@ func (c *TrustedPasskeyChain) Append(
 			}
 
 			// also verify the signatures
-			err = passkey.VerifyChainSignature(StepSignLabel, packedStep.Body, sig.Sig)
+			keyVerifier, err := passkey.ChainSigningKey.Verifier()
 			if err != nil {
 				return ErrStepBadSignature
 			}
+
+			err = sig.Verify(
+				keyVerifier,
+				coseSign.Headers.RawProtected,
+				coseSign.Payload,
+				nil,
+			)
+			if err != nil {
+				return ErrStepBadSignature
+			}
+
 			trustedSigners++
 		}
 		if trustedSigners == 0 {
@@ -195,18 +255,47 @@ func (c *TrustedPasskeyChain) Append(
 }
 
 type ParsedStepBody struct {
-	Version  uint8     `cbor:"version" json:"version"`
-	Prev     *Hash     `cbor:"prev" json:"prev"`
-	Passkeys []Passkey `cbor:"passkeys" json:"passkeys"`
+	Prev     *Hash             `cbor:"prev" json:"prev"`
+	Passkeys []cbor.RawMessage `cbor:"passkeys" json:"passkeys"`
 }
 
-func (b *ParsedStepBody) FindPasskey(id []byte) *Passkey {
-	for _, pk := range b.Passkeys {
-		if bytes.Equal(pk.CredentialId, id) {
-			return &pk
+type StepPasskey struct {
+	CredentialID    []byte
+	ChainSigningKey SigningKey
+	Raw             cbor.RawMessage // to spot a changed passkey
+}
+
+// rawPasskey is a passkey entry as it is in the CBOR.
+type rawPasskey struct {
+	CredentialID    []byte          `cbor:"credential_id"`
+	ChainSigningKey cbor.RawMessage `cbor:"chain_signing_key"`
+	RecipientKey    cbor.RawMessage `cbor:"recipient_key"`
+}
+
+func ParseStepPasskeys(body ParsedStepBody) ([]StepPasskey, error) {
+	var keys []StepPasskey
+	for _, pk := range body.Passkeys {
+		var raw rawPasskey
+		if err := cbor.Unmarshal(pk, &raw); err != nil {
+			return nil, err
 		}
+
+		signingKey, err := ParseSigningKey(raw.ChainSigningKey)
+		if err != nil {
+			return nil, err
+		}
+
+		if _, err := ParseRecipientKey(raw.RecipientKey); err != nil {
+			return nil, err
+		}
+
+		keys = append(keys, StepPasskey{
+			CredentialID:    raw.CredentialID,
+			ChainSigningKey: signingKey,
+			Raw:             pk,
+		})
 	}
-	return nil
+	return keys, nil
 }
 
 type Passkey struct {
@@ -246,4 +335,14 @@ type PackedStep struct {
 type Signature struct {
 	CredentialId []byte `cbor:"credential_id" json:"credential_id"`
 	Sig          []byte `cbor:"sig" json:"sig"`
+}
+
+// what a step's hash covers (protected header, body)
+func stepHashInput(msg *cose.SignMessage) ([]byte, error) {
+	var protected []byte
+	if err := cbor.Unmarshal(msg.Headers.RawProtected, &protected); err != nil {
+		return nil, err
+	}
+
+	return hashEncMode.Marshal([][]byte{protected, msg.Payload})
 }
