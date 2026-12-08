@@ -90,10 +90,18 @@ impl SessionKeys {
 		self.inner.signing_public_key().bytes().to_vec()
 	}
 
-	/// The session's ECDH key.
-	#[wasm_bindgen(js_name = ecdhPublicKey)]
-	pub fn ecdh_public_key(&self) -> Vec<u8> {
-		self.inner.ecdh_public_key().bytes().to_vec()
+	/// The session's recipient key.
+	#[wasm_bindgen(js_name = recipientKey)]
+	pub fn recipient_key(&self) -> Result<Vec<u8>, JsValue> {
+		Ok(
+			self
+				.inner
+				.recipient_key()
+				.map_err(js_error)?
+				.public()
+				.bytes()
+				.to_vec(),
+		)
 	}
 
 	/// Serialize the session keys. Useful for storage.
