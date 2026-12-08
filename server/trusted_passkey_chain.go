@@ -215,6 +215,26 @@ func (c *TrustedPasskeyChain) Append(
 			}
 		}
 
+		// at most one passkey may be new
+		newCount := 0
+		for _, k := range passkeys {
+			found := false
+
+			for _, pk := range prevKeys {
+				if bytes.Equal(k.CredentialID, pk.CredentialID) {
+					found = true
+					break
+				}
+			}
+
+			if !found {
+				newCount++
+			}
+		}
+		if newCount > 1 {
+			return ErrStepTooManyNewPasskeys
+		}
+
 		// it must also be signed by a key from prev step
 		sigs := coseSign.Signatures
 
