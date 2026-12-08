@@ -2,14 +2,14 @@ package server
 
 import (
 	"context"
-	"crypto/ecdh"
-	"crypto/ecdsa"
-	"crypto/elliptic"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
+	"github.com/veraison/go-cose"
 )
 
 const PermitSizeLimit = 1024
@@ -86,39 +86,33 @@ func (s *SessionPermits) AddPermit(
 		return ErrPermitTooLarge
 	}
 
-	permit := &ParsedSessionPermit{}
-
-	err := cbor.Unmarshal(data, permit)
+	coseSign1, claims, err := parsePermit(data)
 	if err != nil {
-		return ErrPermitUnmarshal
+		return err
 	}
 
-	parsedData, err := permit.ParsedData()
+	s.logger.Debug("permit unmarshaled")
+
+	credentialID, err := base64.RawURLEncoding.Strict().DecodeString(claims.Iss)
 	if err != nil {
 		return ErrPermitDataUnmarshal
 	}
-	if parsedData.Expired(now.Unix()) {
+
+	if claims.Exp < now.Unix() {
 		return ErrPermitExpired
 	}
 
-	if parsedData.ExpiresAt > now.Add(PermitMaxLifeTime).Unix() {
+	if claims.Exp > now.Add(PermitMaxLifeTime).Unix() {
 		return ErrPermitTooLongLived
 	}
 
-	// check keys
-	_, err = ecdsa.ParseUncompressedPublicKey(elliptic.P256(), parsedData.SigningPublicKey)
+	_, err = ParseSigningKey(claims.Cnf.Key)
 	if err != nil {
 		return ErrPermitBadKey
 	}
 
-	_, err = ecdh.P256().NewPublicKey(parsedData.ECDHPublicKey)
-	if err != nil {
+	if _, err := ParseRecipientKey(claims.RecipientKey); err != nil {
 		return ErrPermitBadKey
-	}
-
-	// check version
-	if parsedData.Version != PermitVersion1 {
-		return ErrPermitUnsupportedVersion
 	}
 
 	// check signature
@@ -130,34 +124,47 @@ func (s *SessionPermits) AddPermit(
 		return ErrPermitNoChain
 	}
 
-	lastStep := PackedStep{}
+	var lastStep cose.SignMessage
 	err = cbor.Unmarshal(steps[len(steps)-1], &lastStep)
 	if err != nil {
 		return ErrStoredStepCorrupt
 	}
 
 	lastStepBody := ParsedStepBody{}
-	err = cbor.Unmarshal(lastStep.Body, &lastStepBody)
+	err = cbor.Unmarshal(lastStep.Payload, &lastStepBody)
 	if err != nil {
 		return ErrStoredStepCorrupt
 	}
 
 	// Find passkey in last step
-	passkey := lastStepBody.FindPasskey(parsedData.CredentialID)
+	passkeys, err := ParseStepPasskeys(lastStepBody)
+	if err != nil {
+		return ErrStoredStepCorrupt
+	}
+
+	passkey := findPasskey(passkeys, credentialID)
 	if passkey == nil {
 		return ErrPermitNotTrusted
 	}
 
-	err = passkey.VerifyChainSignature(PermitSignLabel, permit.Data, permit.Signature)
+	verifier, err := passkey.ChainSigningKey.Verifier()
 	if err != nil {
 		return ErrPermitBadSignature
+	}
+	if err := coseSign1.Verify(nil, verifier); err != nil {
+		return ErrPermitBadSignature
+	}
+
+	hash, err := permitHash(coseSign1)
+	if err != nil {
+		return err
 	}
 
 	err = s.storage.Store(
 		ctx,
 		account,
-		permit.Hash().String(),
-		parsedData.ExpiresAt,
+		hash.String(),
+		claims.Exp,
 		data,
 	)
 	if err != nil {
@@ -190,24 +197,21 @@ func (s *SessionPermits) separateValidAndExpired(permits [][]byte, now int64) ([
 	expired := []string{}
 
 	for _, p := range permits {
-		permit := &ParsedSessionPermit{}
-
 		// Stored permits were checked by AddPermit, so failing to parse one means
 		// storage is broken. Skip it rather than failing every reader.
-		err := cbor.Unmarshal(p, permit)
+		coseSign1, claims, err := parsePermit(p)
 		if err != nil {
 			s.logger.Warn("stored permit corrupt", "err", err)
 			continue
 		}
 
-		data, err := permit.ParsedData()
+		hash, err := permitHash(coseSign1)
 		if err != nil {
-			s.logger.Warn("stored permit data corrupt", "hash", permit.Hash().String(), "err", err)
 			continue
 		}
 
-		if data.Expired(now) {
-			expired = append(expired, permit.Hash().String())
+		if claims.Exp < now {
+			expired = append(expired, hash.String())
 			continue
 		}
 
@@ -217,31 +221,86 @@ func (s *SessionPermits) separateValidAndExpired(permits [][]byte, now int64) ([
 	return valid, expired
 }
 
-type ParsedSessionPermit struct {
-	Data      []byte `cbor:"data" json:"data"`
-	Signature []byte `cbor:"signature" json:"signature"`
+// permitClaims are exactly the claims the client writes. strictDecMode
+// refuses any other claim, and duplicates.
+type permitClaims struct {
+	Iss          string          `cbor:"1,keyasint"`
+	Exp          int64           `cbor:"4,keyasint"`
+	Cnf          permitCnf       `cbor:"8,keyasint"`
+	RecipientKey cbor.RawMessage `cbor:"-65537,keyasint"`
 }
 
-func (p *ParsedSessionPermit) ParsedData() (*ParsedSessionPermitData, error) {
-	d := &ParsedSessionPermitData{}
-	err := cbor.Unmarshal(p.Data, d)
-	return d, err
+// permitCnf is the cnf claim (RFC 8747): one COSE_Key, under 1.
+type permitCnf struct {
+	Key cbor.RawMessage `cbor:"1,keyasint"`
 }
 
-// Hash is the permit's ID. It leaves out the signature, which can change
-// without the key.
-func (p *ParsedSessionPermit) Hash() Hash {
-	return NewHash(p.Data)
+func checkPermitSignature(sign1 *cose.Sign1Message) error {
+	alg, err := sign1.Headers.Protected.Algorithm()
+	if err != nil {
+		return ErrPermitUnreadable
+	}
+	if _, ok := signAlgs[alg]; !ok {
+		return ErrPermitUnreadable
+	}
+	return nil
 }
 
-type ParsedSessionPermitData struct {
-	Version          uint8  `cbor:"version" json:"version"`
-	CredentialID     []byte `cbor:"credential_id" json:"credential_id"`
-	SigningPublicKey []byte `cbor:"signing_public_key" json:"signing_public_key"`
-	ECDHPublicKey    []byte `cbor:"ecdh_public_key" json:"ecdh_public_key"`
-	ExpiresAt        int64  `cbor:"expires_at" json:"expires_at"`
+func parsePermit(data []byte) (*cose.Sign1Message, permitClaims, error) {
+	sign1 := &cose.Sign1Message{}
+	if err := sign1.UnmarshalCBOR(data); err != nil {
+		return nil, permitClaims{}, ErrPermitUnmarshal
+	}
+
+	// make sure typ is correct
+	err := checkTyp(sign1.Headers.Protected, TypPermitV1)
+	if err != nil {
+		if errors.Is(err, errUnsupportedVersion) {
+			return nil, permitClaims{}, ErrPermitUnsupportedVersion
+		}
+
+		return nil, permitClaims{}, ErrPermitUnreadable
+	}
+
+	// check signature header (need alg)
+	err = checkPermitSignature(sign1)
+	if err != nil {
+		return nil, permitClaims{}, err
+	}
+
+	// make sure we have payload
+	if sign1.Payload == nil {
+		return nil, permitClaims{}, ErrPermitUnreadable
+	}
+
+	// strict claim checks
+	var claims permitClaims
+	if err := strictDecMode.Unmarshal(sign1.Payload, &claims); err != nil {
+		return nil, permitClaims{}, ErrPermitDataUnmarshal
+	}
+
+	// a missing claim decodes as empty, so check they're all there
+	if claims.Iss == "" || claims.Cnf.Key == nil || claims.RecipientKey == nil {
+		return nil, permitClaims{}, ErrPermitDataUnmarshal
+	}
+
+	return sign1, claims, nil
 }
 
-func (d *ParsedSessionPermitData) Expired(now int64) bool {
-	return d.ExpiresAt < now
+func permitHash(msg *cose.Sign1Message) (Hash, error) {
+	var protected []byte
+
+	err := cbor.Unmarshal(msg.Headers.RawProtected, &protected)
+	if err != nil {
+		return Hash{}, err
+	}
+
+	sigStructure, err := hashEncMode.Marshal([]any{
+		"Signature1", protected, []byte{}, msg.Payload,
+	})
+	if err != nil {
+		return Hash{}, err
+	}
+
+	return NewHash(sigStructure), nil
 }

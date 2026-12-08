@@ -44,6 +44,7 @@ var (
 	ErrPermitBadSignature       = errors.New("permit has an invalid signature")
 	ErrPermitBadKey             = errors.New("permit has a bad key")
 	ErrPermitUnsupportedVersion = errors.New("unsupported permit version")
+	ErrPermitUnreadable         = errors.New("permit unreadable")
 )
 
 // Hash client errors
@@ -97,6 +98,7 @@ var errorResponses = []struct {
 	{ErrStepTooManyNewPasskeys, http.StatusBadRequest, "step_too_many_new_passkeys"},
 	{ErrStepUnknownSigner, http.StatusBadRequest, "step_unknown_signer"},
 	{ErrStepNewPasskeyNotSigned, http.StatusBadRequest, "step_new_passkey_not_signed"},
+	{ErrStepUnsupportedVersion, http.StatusBadRequest, "step_unsupported_version"},
 	{ErrPermitTooLarge, http.StatusRequestEntityTooLarge, "permit_too_large"},
 	{ErrPermitUnmarshal, http.StatusBadRequest, "permit_unreadable"},
 	{ErrPermitDataUnmarshal, http.StatusBadRequest, "permit_data_unreadable"},
@@ -106,13 +108,13 @@ var errorResponses = []struct {
 	{ErrPermitNotTrusted, http.StatusBadRequest, "permit_not_trusted"},
 	{ErrPermitBadSignature, http.StatusBadRequest, "permit_bad_signature"},
 	{ErrPermitBadKey, http.StatusBadRequest, "permit_bad_key"},
-	{ErrUnauthorized, http.StatusUnauthorized, "unauthorized"},
-	{ErrMethodNotAllowed, http.StatusMethodNotAllowed, "method_not_allowed"},
-	{ErrStepUnsupportedVersion, http.StatusBadRequest, "step_unsupported_version"},
 	{ErrPermitUnsupportedVersion, http.StatusBadRequest, "permit_unsupported_version"},
+	{ErrPermitUnreadable, http.StatusBadRequest, "permit_unreadable"},
 	{ErrHashInvalid, http.StatusBadRequest, "hash_invalid"},
 	{ErrHashUnsupportedAlgorithm, http.StatusBadRequest, "hash_unsupported_algorithm"},
 	{ErrHashUnsupportedAlgorithm, http.StatusBadRequest, "hash_unsupported_alg"},
+	{ErrUnauthorized, http.StatusUnauthorized, "unauthorized"},
+	{ErrMethodNotAllowed, http.StatusMethodNotAllowed, "method_not_allowed"},
 }
 
 func MapError(err error) (status int, code string) {
