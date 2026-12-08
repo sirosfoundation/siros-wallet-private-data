@@ -57,22 +57,21 @@ impl SessionKeys {
 		})
 	}
 
-	/// Lets a reloaded tab open data without a passkey,
-	/// the private key stays here.
-	pub fn unwrap_key(
+	/// Decrypt data that was locked for this session's key.
+	pub fn decrypt(
 		&self,
-		ephemeral_public: Vec<u8>,
-		wrapped_key: Vec<u8>,
+		bytes: Vec<u8>,
+		kid: Vec<u8>,
+		external_aad: Vec<u8>,
 	) -> Result<Vec<u8>, UniffiError> {
 		let crypto = RustCrypto;
 
 		pollster::block_on(async {
-			let unwrapped_key = self
+			let res = self
 				.inner
-				.unwrap_key(&crypto, &ephemeral_public, &wrapped_key)
+				.decrypt(&crypto, &bytes, &kid, &external_aad)
 				.await?;
-
-			Ok(unwrapped_key)
+			Ok(res)
 		})
 	}
 
