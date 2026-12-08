@@ -1007,6 +1007,7 @@ dependencies = [
 name = "siros-wallet-private-data-uniffi"
 version = "0.0.0"
 dependencies = [
+ "coset",
  "pollster",
  "siros-wallet-private-data",
  "siros-wallet-private-data-crypto",

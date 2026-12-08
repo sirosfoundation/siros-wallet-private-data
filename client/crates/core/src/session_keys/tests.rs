@@ -478,6 +478,38 @@ mod session_permit_create {
 		});
 	}
 
+	/// The expiry is a CWT `exp`, a signed integer: the largest one fits, one
+	/// more is refused rather than wrapped or capped.
+	#[test]
+	fn refuses_an_expiry_past_the_cwt_range() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let chain = chain_started_by(&crypto, &a).await;
+			let keys = Keys::generate(&crypto).await.unwrap();
+			let largest = i64::MAX as u64 - NOW;
+
+			let fits =
+				Permit::create(&crypto, &clock(), &chain, a.unlocked.signer(), &keys, largest)
+					.await
+					.unwrap();
+			assert_eq!(fits.data().unwrap().expires_at(), i64::MAX as u64);
+
+			for valid_for in [largest + 1, u64::MAX] {
+				let result = Permit::create(
+					&crypto,
+					&clock(),
+					&chain,
+					a.unlocked.signer(),
+					&keys,
+					valid_for,
+				)
+				.await;
+				assert_eq!(code(result), "invalid_input", "{valid_for}");
+			}
+		});
+	}
+
 	#[test]
 	fn never_holds_the_session_private_keys() {
 		pollster::block_on(async {

@@ -13,3 +13,6 @@ siros-wallet-private-data-crypto = { path = "../crypto" }
 thiserror = "2"
 pollster = "0.4"
 uniffi = "0.29.5"
+
+[dev-dependencies]
+coset = "0.4.2"

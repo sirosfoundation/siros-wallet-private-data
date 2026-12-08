@@ -247,17 +247,19 @@ pub struct DataSignature {
 	pub step_hash: Vec<u8>,
 }
 
-/// Wraps the content key for every passkey in the last step
-/// and every valid permit. Invalid permits are skipped: the backend's
-/// list may hold stale or forged ones.
+/// Encrypt data for every passkey in the last step
+/// and every valid permit. Invalid permits are skipped, since
+/// the backend's list may hold stale or forged ones.
 #[uniffi::export]
-pub fn wrap_key_for_account_recipients(
+pub fn encrypt_for_account_recipients(
 	chain: &TrustedPasskeyChain,
 	permits: Vec<Vec<u8>>,
-	content_key: Vec<u8>,
-) -> Result<WrappedKeys, UniffiError> {
+	plaintext: Vec<u8>,
+	external_aad: Vec<u8>,
+) -> Result<Vec<u8>, UniffiError> {
 	let crypto = RustCrypto;
 	let clock = UniffiClock;
+
 
 	let permits: Vec<Permit> = permits
 		.iter()
@@ -267,68 +269,26 @@ pub fn wrap_key_for_account_recipients(
 	pollster::block_on(async {
 		let chain = chain.chain()?;
 
-		let res = recipients::wrap_key_for_account_recipients(
+		let res = recipients::encrypt_for_account_recipients(
 			&crypto,
 			&clock,
 			&chain,
 			permits.as_slice(),
-			content_key.as_slice(),
+			plaintext.as_slice(),
+			external_aad.as_slice(),
 		)
 		.await?;
 
-		let wrapped_passkeys = res
-			.wrapped_passkeys
-			.into_iter()
-			.map(|passkey| WrappedPasskey {
-				credential_id: passkey.credential_id,
-				wrapped_key: passkey.wrapped_key,
-			})
-			.collect::<Vec<_>>();
-
-		let wrapped_permits = res
-			.wrapped_permits
-			.into_iter()
-			.map(|permit| {
-				Ok(WrappedPermit {
-					permit_hash: permit.permit_hash.to_bytes().map_err(Error::from)?,
-					wrapped_key: permit.wrapped_key,
-				})
-			})
-			.collect::<Result<Vec<_>, UniffiError>>()?;
-
-		Ok(WrappedKeys {
-			ephemeral_public_key: res.ephemeral_public_key,
-			wrapped_passkeys,
-			wrapped_permits,
-		})
+		Ok(res)
 	})
-}
-
-#[derive(uniffi::Record)]
-pub struct WrappedKeys {
-	pub ephemeral_public_key: Vec<u8>,
-	pub wrapped_passkeys: Vec<WrappedPasskey>,
-	pub wrapped_permits: Vec<WrappedPermit>,
-}
-
-#[derive(uniffi::Record)]
-pub struct WrappedPasskey {
-	pub credential_id: Vec<u8>,
-	pub wrapped_key: Vec<u8>,
-}
-
-#[derive(uniffi::Record)]
-pub struct WrappedPermit {
-	pub permit_hash: Vec<u8>,
-	pub wrapped_key: Vec<u8>,
 }
 
 #[cfg(test)]
 mod tests {
 	use std::time::{SystemTime, UNIX_EPOCH};
 
-	use siros_wallet_private_data::deps::crypto::Crypto;
-	use siros_wallet_private_data::encryption::wrap_key;
+	use coset::cbor::value::Value;
+	use coset::{CborSerializable, CoseEncrypt, CoseSign1, Label, iana};
 
 	use super::*;
 
@@ -338,7 +298,10 @@ mod tests {
 	const ALICE_PRF_OUTPUT: &[u8] = &[2; 32];
 	const BOB_PRF_OUTPUT: &[u8] = &[3; 32];
 	const DAY: u64 = 24 * 60 * 60;
-	const CONTENT_KEY: [u8; 32] = [5; 32];
+	const PLAINTEXT: &[u8] = b"the wallet";
+	const AAD: &[u8] = b"object header";
+	/// Written out here rather than imported, so the tests pin the format.
+	const STEP_HASH_HEADER: i64 = -65537;
 
 	#[test]
 	fn keys_round_trip_through_bytes() {
@@ -346,8 +309,11 @@ mod tests {
 
 		let loaded = SessionKeys::from_bytes(keys.to_bytes().unwrap()).unwrap();
 
-		assert_eq!(loaded.signing_public_key(), keys.signing_public_key());
-		assert_eq!(loaded.ecdh_public_key(), keys.ecdh_public_key());
+		assert_eq!(loaded.signing_key().unwrap(), keys.signing_key().unwrap());
+		assert_eq!(
+			loaded.recipient_key().unwrap(),
+			keys.recipient_key().unwrap()
+		);
 		assert_eq!(loaded.to_bytes().unwrap(), keys.to_bytes().unwrap());
 	}
 
@@ -370,8 +336,9 @@ mod tests {
 			.unwrap();
 
 		assert_eq!(data.credential_id(), ALICE.to_vec());
-		assert_eq!(data.signing_public_key(), keys.signing_public_key());
-		assert_eq!(data.ecdh_public_key(), keys.ecdh_public_key());
+		assert_eq!(data.step_hash().unwrap(), chain.head_hash().unwrap());
+		assert_eq!(data.public_signing_key(), keys.signing_key().unwrap());
+		assert_eq!(data.public_recipient_key(), keys.recipient_key().unwrap());
 	}
 
 	#[test]
@@ -393,18 +360,16 @@ mod tests {
 		);
 	}
 
+	/// The expiry is a CWT `exp`, a signed integer, so a validity past its
+	/// range is refused rather than wrapped or capped.
 	#[test]
-	fn a_huge_validity_saturates_instead_of_wrapping() {
+	fn a_validity_past_the_cwt_range_is_refused() {
 		let chain = alice_chain();
 		let keys = SessionKeys::generate().unwrap();
 
-		let permit = SessionPermit::create(&chain, &keys, u64::MAX).unwrap();
+		let result = SessionPermit::create(&chain, &keys, u64::MAX);
 
-		let expires_at = permit
-			.verify_self(&chain, chain.head_hash().unwrap())
-			.unwrap()
-			.expires_at();
-		assert_eq!(expires_at, u64::MAX);
+		assert_eq!(error_code(result), "invalid_input");
 	}
 
 	#[test]
@@ -495,7 +460,7 @@ mod tests {
 		let permit = SessionPermit::create(&chain, &keys, DAY).unwrap();
 
 		let keys = SessionKeys::from_bytes(keys.to_bytes().unwrap()).unwrap();
-		let permit = SessionPermit::from_bytes(permit.to_bytes().unwrap()).unwrap();
+		let permit = SessionPermit::from_bytes(permit.to_bytes()).unwrap();
 
 		assert!(permit.matches(&keys).unwrap());
 	}
@@ -506,9 +471,9 @@ mod tests {
 		let keys = SessionKeys::generate().unwrap();
 		let permit = SessionPermit::create(&chain, &keys, DAY).unwrap();
 
-		let loaded = SessionPermit::from_bytes(permit.to_bytes().unwrap()).unwrap();
+		let loaded = SessionPermit::from_bytes(permit.to_bytes()).unwrap();
 
-		assert_eq!(loaded.to_bytes().unwrap(), permit.to_bytes().unwrap());
+		assert_eq!(loaded.to_bytes(), permit.to_bytes());
 		assert_eq!(loaded.hash().unwrap(), permit.hash().unwrap());
 		assert!(
 			loaded
@@ -551,7 +516,7 @@ mod tests {
 			"invalid_permit"
 		);
 		assert_eq!(
-			error_code(SessionKeys::from_bytes(permit.to_bytes().unwrap())),
+			error_code(SessionKeys::from_bytes(permit.to_bytes())),
 			"invalid_keys"
 		);
 	}
@@ -565,15 +530,11 @@ mod tests {
 
 		assert_eq!(signed.step_hash, chain.head_hash().unwrap());
 		let data = permit
-			.verify_data(
-				&chain,
-				signed.step_hash,
-				b"wallet".to_vec(),
-				signed.signature,
-			)
+			.verify_data(&chain, b"wallet".to_vec(), signed.signature)
 			.unwrap();
 		assert_eq!(data.credential_id(), ALICE.to_vec());
-		assert_eq!(data.signing_public_key(), keys.signing_public_key());
+		assert_eq!(data.step_hash().unwrap(), signed.step_hash);
+		assert_eq!(data.public_signing_key(), keys.signing_key().unwrap());
 	}
 
 	#[test]
@@ -581,7 +542,7 @@ mod tests {
 		let chain = alice_chain();
 		let (keys, permit) = session(&chain);
 		let keys = SessionKeys::from_bytes(keys.to_bytes().unwrap()).unwrap();
-		let permit = SessionPermit::from_bytes(permit.to_bytes().unwrap()).unwrap();
+		let permit = SessionPermit::from_bytes(permit.to_bytes()).unwrap();
 		let reloaded = TrustedPasskeyChain::reload(
 			chain.steps().unwrap(),
 			ALICE.to_vec(),
@@ -595,12 +556,7 @@ mod tests {
 
 		assert!(
 			permit
-				.verify_data(
-					&reloaded,
-					signed.step_hash,
-					b"wallet".to_vec(),
-					signed.signature
-				)
+				.verify_data(&reloaded, b"wallet".to_vec(), signed.signature)
 				.is_ok()
 		);
 	}
@@ -611,12 +567,8 @@ mod tests {
 		let (keys, permit) = session(&chain);
 		let signed = keys.sign_data(&chain, &permit, b"wallet".to_vec()).unwrap();
 
-		let result = permit.verify_data(
-			&chain,
-			signed.step_hash,
-			b"forged".to_vec(),
-			signed.signature,
-		);
+		let result =
+			permit.verify_data(&chain, b"forged".to_vec(), signed.signature);
 
 		assert_eq!(error_code(result), "invalid_signature");
 	}
@@ -626,15 +578,18 @@ mod tests {
 		let chain = alice_chain();
 		let (keys, permit) = session(&chain);
 		let signed = keys.sign_data(&chain, &permit, b"wallet".to_vec()).unwrap();
-		let mut changed = signed.signature;
-		changed[0] ^= 1;
 
-		let result =
-			permit.verify_data(&chain, signed.step_hash, b"wallet".to_vec(), changed);
+		let result = permit.verify_data(
+			&chain,
+			b"wallet".to_vec(),
+			with_changed_signature(&signed.signature),
+		);
 
 		assert_eq!(error_code(result), "invalid_signature");
 	}
 
+	/// The envelope names its permit, so another permit is refused before any
+	/// signature check.
 	#[test]
 	fn verify_data_rejects_another_sessions_permit() {
 		let chain = alice_chain();
@@ -642,28 +597,23 @@ mod tests {
 		let (_, other_permit) = session(&chain);
 		let signed = keys.sign_data(&chain, &permit, b"wallet".to_vec()).unwrap();
 
-		let result = other_permit.verify_data(
-			&chain,
-			signed.step_hash,
-			b"wallet".to_vec(),
-			signed.signature,
-		);
+		let result =
+			other_permit.verify_data(&chain, b"wallet".to_vec(), signed.signature);
 
-		assert_eq!(error_code(result), "invalid_signature");
+		assert_eq!(error_code(result), "invalid_permit");
 	}
 
 	#[test]
-	fn verify_data_rejects_an_invalid_step_hash() {
+	fn verify_data_rejects_an_invalid_step_hash_header() {
 		let chain = alice_chain();
 		let (keys, permit) = session(&chain);
 		let signed = keys.sign_data(&chain, &permit, b"wallet".to_vec()).unwrap();
 
-		for (name, step_hash) in invalid_hashes() {
+		for (name, value) in invalid_step_hash_headers() {
 			let result = permit.verify_data(
 				&chain,
-				step_hash,
 				b"wallet".to_vec(),
-				signed.signature.clone(),
+				with_step_hash_header(&signed.signature, value),
 			);
 			assert_eq!(error_code(result), "invalid_input", "{name}");
 		}
@@ -672,15 +622,19 @@ mod tests {
 	#[test]
 	fn verify_data_rejects_a_step_that_is_not_in_the_chain() {
 		let chain = alice_chain();
+		let first_step = chain.head_hash().unwrap();
 		let (keys, permit) = session(&chain);
+		add_bob(&chain);
 		let signed = keys.sign_data(&chain, &permit, b"wallet".to_vec()).unwrap();
+		let before_bob = TrustedPasskeyChain::reload(
+			chain.steps().unwrap()[..1].to_vec(),
+			ALICE.to_vec(),
+			first_step,
+		)
+		.unwrap();
 
-		let result = permit.verify_data(
-			&chain,
-			elsewhere(),
-			b"wallet".to_vec(),
-			signed.signature,
-		);
+		let result =
+			permit.verify_data(&before_bob, b"wallet".to_vec(), signed.signature);
 
 		assert_eq!(error_code(result), "invalid_permit");
 	}
@@ -748,163 +702,193 @@ mod tests {
 
 		assert!(
 			permit
-				.verify_data(
-					&chain,
-					signed.step_hash,
-					b"wallet".to_vec(),
-					signed.signature
-				)
+				.verify_data(&chain, b"wallet".to_vec(), signed.signature)
 				.is_ok()
 		);
 	}
 
 	#[test]
-	fn unwraps_a_key_wrapped_for_the_permit() {
+	fn decrypts_data_encrypted_for_its_permit() {
 		let chain = alice_chain();
 		let (keys, permit) = session(&chain);
-		let data = permit
-			.verify_self(&chain, chain.head_hash().unwrap())
-			.unwrap();
-		let (ephemeral, wrapped) = wrap_for(&data.ecdh_public_key(), &CONTENT_KEY);
 
-		assert_eq!(keys.unwrap_key(ephemeral, wrapped).unwrap(), CONTENT_KEY);
+		let bytes = encrypt_now(&chain, vec![permit.to_bytes()]).unwrap();
+
+		assert_eq!(decrypt_as_session(&bytes, &keys, &permit), PLAINTEXT);
 	}
 
 	#[test]
-	fn unwraps_after_a_reload_from_bytes() {
+	fn decrypts_after_a_reload_from_bytes() {
 		let chain = alice_chain();
-		let (keys, _) = session(&chain);
-		let (ephemeral, wrapped) = wrap_for(&keys.ecdh_public_key(), &CONTENT_KEY);
+		let (keys, permit) = session(&chain);
+		let bytes = encrypt_now(&chain, vec![permit.to_bytes()]).unwrap();
 		let restored = SessionKeys::from_bytes(keys.to_bytes().unwrap()).unwrap();
 
-		assert_eq!(
-			restored.unwrap_key(ephemeral, wrapped).unwrap(),
-			CONTENT_KEY
-		);
+		assert_eq!(decrypt_as_session(&bytes, &restored, &permit), PLAINTEXT);
 	}
 
 	#[test]
-	fn unwrap_refuses_a_key_wrapped_for_another_session() {
+	fn decrypt_refuses_data_encrypted_for_another_session() {
 		let chain = alice_chain();
-		let (keys, _) = session(&chain);
-		let (other, _) = session(&chain);
-		let (ephemeral, wrapped) = wrap_for(&other.ecdh_public_key(), &CONTENT_KEY);
+		let (keys, permit) = session(&chain);
+		let (_, other_permit) = session(&chain);
+		let bytes = encrypt_now(&chain, vec![other_permit.to_bytes()]).unwrap();
 
-		assert_eq!(
-			error_code(keys.unwrap_key(ephemeral, wrapped)),
-			"invalid_input"
-		);
+		let as_other =
+			keys.decrypt(bytes.clone(), other_permit.hash().unwrap(), AAD.to_vec());
+		let as_self = keys.decrypt(bytes, permit.hash().unwrap(), AAD.to_vec());
+
+		assert_eq!(error_code(as_other), "invalid_input");
+		assert_eq!(error_code(as_self), "invalid_input");
 	}
 
 	#[test]
-	fn unwrap_refuses_a_changed_wrapped_key() {
+	fn decrypt_refuses_a_changed_ciphertext() {
 		let chain = alice_chain();
-		let (keys, _) = session(&chain);
-		let (ephemeral, mut wrapped) =
-			wrap_for(&keys.ecdh_public_key(), &CONTENT_KEY);
-		wrapped[0] ^= 1;
+		let (keys, permit) = session(&chain);
+		let bytes = encrypt_now(&chain, vec![permit.to_bytes()]).unwrap();
 
-		assert_eq!(
-			error_code(keys.unwrap_key(ephemeral, wrapped)),
-			"invalid_input"
+		let result = keys.decrypt(
+			with_changed_ciphertext(&bytes),
+			permit.hash().unwrap(),
+			AAD.to_vec(),
 		);
+
+		assert_eq!(error_code(result), "invalid_input");
 	}
 
 	#[test]
-	fn unwrap_refuses_a_broken_ephemeral_public_key() {
+	fn decrypt_refuses_another_external_aad() {
 		let chain = alice_chain();
-		let (keys, _) = session(&chain);
-		let (_, wrapped) = wrap_for(&keys.ecdh_public_key(), &CONTENT_KEY);
+		let (keys, permit) = session(&chain);
+		let bytes = encrypt_now(&chain, vec![permit.to_bytes()]).unwrap();
 
-		assert_eq!(
-			error_code(keys.unwrap_key(vec![4; 65], wrapped)),
-			"invalid_input"
-		);
+		let result =
+			keys.decrypt(bytes, permit.hash().unwrap(), b"other header".to_vec());
+
+		assert_eq!(error_code(result), "invalid_input");
+	}
+
+	/// A valid point, but not the one the entry was wrapped with.
+	#[test]
+	fn decrypt_refuses_a_swapped_ephemeral_key() {
+		let chain = alice_chain();
+		let (keys, permit) = session(&chain);
+		let kid = permit.hash().unwrap();
+		let bytes = encrypt_now(&chain, vec![permit.to_bytes()]).unwrap();
+		let other = encrypt_now(&chain, vec![permit.to_bytes()]).unwrap();
+
+		let swapped =
+			with_ephemeral_key(&bytes, &kid, ephemeral_key(&other, &kid));
+		let result = keys.decrypt(swapped, kid, AAD.to_vec());
+
+		assert_eq!(error_code(result), "invalid_input");
 	}
 
 	#[test]
-	fn wrap_gives_every_trusted_passkey_an_entry_it_can_unwrap() {
+	fn decrypt_refuses_a_changed_wrapped_key() {
+		let chain = alice_chain();
+		let (keys, permit) = session(&chain);
+		let kid = permit.hash().unwrap();
+		let bytes = encrypt_now(&chain, vec![permit.to_bytes()]).unwrap();
+
+		let result =
+			keys.decrypt(with_changed_wrapped_key(&bytes, &kid), kid, AAD.to_vec());
+
+		assert_eq!(error_code(result), "invalid_input");
+	}
+
+	#[test]
+	fn encrypt_gives_every_trusted_passkey_a_recipient_it_can_decrypt() {
 		let chain = alice_and_bob_chain();
 		let bob = load_as_bob(&chain);
 
-		let wrapped = wrap_now(&chain, vec![]).unwrap();
+		let bytes = encrypt_now(&chain, vec![]).unwrap();
 
-		assert_eq!(passkey_ids(&wrapped), vec![ALICE.to_vec(), BOB.to_vec()]);
-		assert_eq!(unwrap_as_passkey(&chain, &wrapped, ALICE), CONTENT_KEY);
-		assert_eq!(unwrap_as_passkey(&bob, &wrapped, BOB), CONTENT_KEY);
+		assert_eq!(recipient_kids(&bytes), sorted(vec![ALICE.to_vec(), BOB.to_vec()]));
+		assert_eq!(chain.decrypt(bytes.clone(), AAD.to_vec()).unwrap(), PLAINTEXT);
+		assert_eq!(bob.decrypt(bytes, AAD.to_vec()).unwrap(), PLAINTEXT);
 	}
 
 	#[test]
-	fn wrap_gives_every_valid_session_an_entry_it_can_unwrap() {
+	fn encrypt_gives_every_valid_session_a_recipient_it_can_decrypt() {
 		let chain = alice_and_bob_chain();
 		let bob = load_as_bob(&chain);
 		let sessions = [session(&chain), session(&chain), session(&bob)];
-		let permits = sessions
-			.iter()
-			.map(|(_, p)| p.to_bytes().unwrap())
-			.collect();
+		let permits = sessions.iter().map(|(_, p)| p.to_bytes()).collect();
 
-		let wrapped = wrap_now(&chain, permits).unwrap();
+		let bytes = encrypt_now(&chain, permits).unwrap();
 
-		assert_eq!(wrapped.wrapped_permits.len(), 3);
+		let mut expected = vec![ALICE.to_vec(), BOB.to_vec()];
+		expected.extend(sessions.iter().map(|(_, p)| p.hash().unwrap()));
+		assert_eq!(recipient_kids(&bytes), sorted(expected));
 		for (keys, permit) in &sessions {
-			assert_eq!(unwrap_as_session(&wrapped, keys, permit), CONTENT_KEY);
+			assert_eq!(decrypt_as_session(&bytes, keys, permit), PLAINTEXT);
 		}
 	}
 
 	#[test]
-	fn wrap_entries_only_open_for_their_own_recipient() {
-		let chain = alice_and_bob_chain();
-		let bob = load_as_bob(&chain);
+	fn encrypt_recipients_only_open_for_their_own_key() {
+		let chain = alice_chain();
 		let (keys, permit) = session(&chain);
 		let (other_keys, _) = session(&chain);
 
-		let wrapped = wrap_now(&chain, vec![permit.to_bytes().unwrap()]).unwrap();
+		let bytes = encrypt_now(&chain, vec![permit.to_bytes()]).unwrap();
 
 		assert_eq!(
-			error_code(bob.unwrap_key(
-				wrapped.ephemeral_public_key.clone(),
-				passkey_entry(&wrapped, ALICE)
+			error_code(other_keys.decrypt(
+				bytes.clone(),
+				permit.hash().unwrap(),
+				AAD.to_vec()
 			)),
 			"invalid_input"
 		);
-		assert_eq!(
-			error_code(other_keys.unwrap_key(
-				wrapped.ephemeral_public_key.clone(),
-				permit_entry(&wrapped, &permit.hash().unwrap())
-			)),
-			"invalid_input"
-		);
-		assert_eq!(unwrap_as_session(&wrapped, &keys, &permit), CONTENT_KEY);
+		assert_eq!(decrypt_as_session(&bytes, &keys, &permit), PLAINTEXT);
 	}
 
 	#[test]
-	fn wrap_skips_bytes_that_are_not_a_permit() {
+	fn a_passkey_added_later_cannot_decrypt_older_data() {
+		let chain = alice_chain();
+		let bytes = encrypt_now(&chain, vec![]).unwrap();
+		add_bob(&chain);
+		let bob = load_as_bob(&chain);
+
+		assert_eq!(
+			error_code(bob.decrypt(bytes, AAD.to_vec())),
+			"invalid_input"
+		);
+	}
+
+	#[test]
+	fn encrypt_skips_bytes_that_are_not_a_permit() {
 		let chain = alice_chain();
 		let (_, permit) = session(&chain);
 
-		let wrapped = wrap_now(
+		let bytes = encrypt_now(
 			&chain,
-			vec![b"not a permit".to_vec(), vec![], permit.to_bytes().unwrap()],
+			vec![b"not a permit".to_vec(), vec![], permit.to_bytes()],
 		)
 		.unwrap();
 
-		assert_eq!(permit_hashes(&wrapped), vec![permit.hash().unwrap()]);
+		assert_eq!(
+			recipient_kids(&bytes),
+			sorted(vec![ALICE.to_vec(), permit.hash().unwrap()])
+		);
 	}
 
 	#[test]
-	fn wrap_skips_a_permit_from_another_chain() {
+	fn encrypt_skips_a_permit_from_another_chain() {
 		let chain = alice_chain();
 		let other_chain = alice_chain();
 		let (_, permit) = session(&other_chain);
 
-		let wrapped = wrap_now(&chain, vec![permit.to_bytes().unwrap()]).unwrap();
+		let bytes = encrypt_now(&chain, vec![permit.to_bytes()]).unwrap();
 
-		assert!(wrapped.wrapped_permits.is_empty());
+		assert_eq!(recipient_kids(&bytes), vec![ALICE.to_vec()]);
 	}
 
 	#[test]
-	fn wrap_leaves_out_a_removed_passkey_and_its_sessions() {
+	fn encrypt_leaves_out_a_removed_passkey_and_its_sessions() {
 		let chain = alice_and_bob_chain();
 		let bob = load_as_bob(&chain);
 		let (_, bobs_permit) = session(&bob);
@@ -913,15 +897,13 @@ mod tests {
 			.unwrap();
 		chain.append(step).unwrap();
 
-		let wrapped =
-			wrap_now(&chain, vec![bobs_permit.to_bytes().unwrap()]).unwrap();
+		let bytes = encrypt_now(&chain, vec![bobs_permit.to_bytes()]).unwrap();
 
-		assert_eq!(passkey_ids(&wrapped), vec![ALICE.to_vec()]);
-		assert!(wrapped.wrapped_permits.is_empty());
+		assert_eq!(recipient_kids(&bytes), vec![ALICE.to_vec()]);
 	}
 
 	#[test]
-	fn wrap_works_on_a_reloaded_chain() {
+	fn encrypt_works_on_a_reloaded_chain() {
 		let chain = alice_chain();
 		let (keys, permit) = session(&chain);
 		let reloaded = TrustedPasskeyChain::reload(
@@ -931,15 +913,14 @@ mod tests {
 		)
 		.unwrap();
 
-		let wrapped =
-			wrap_now(&reloaded, vec![permit.to_bytes().unwrap()]).unwrap();
+		let bytes = encrypt_now(&reloaded, vec![permit.to_bytes()]).unwrap();
 
-		assert_eq!(unwrap_as_passkey(&chain, &wrapped, ALICE), CONTENT_KEY);
-		assert_eq!(unwrap_as_session(&wrapped, &keys, &permit), CONTENT_KEY);
+		assert_eq!(chain.decrypt(bytes.clone(), AAD.to_vec()).unwrap(), PLAINTEXT);
+		assert_eq!(decrypt_as_session(&bytes, &keys, &permit), PLAINTEXT);
 	}
 
 	#[test]
-	fn wrap_refuses_a_chain_with_rejected_steps() {
+	fn encrypt_refuses_a_chain_with_rejected_steps() {
 		let chain = alice_chain();
 		let adding_bob = chain
 			.create_next_step_adding_passkey(
@@ -968,28 +949,17 @@ mod tests {
 		.unwrap();
 		assert_eq!(loaded.rejected_steps().unwrap(), 1);
 
-		assert_eq!(error_code(wrap_now(&loaded, vec![])), "steps_rejected");
+		assert_eq!(error_code(encrypt_now(&loaded, vec![])), "steps_rejected");
 	}
 
 	#[test]
-	fn wrap_refuses_a_content_key_that_is_not_32_bytes() {
+	fn encrypt_uses_a_fresh_throwaway_key_each_call() {
 		let chain = alice_chain();
 
-		for length in [0, 16, 24, 31, 33, 40] {
-			let result =
-				wrap_key_for_account_recipients(&chain, vec![], vec![5; length]);
-			assert_eq!(error_code(result), "invalid_input", "{length} bytes");
-		}
-	}
+		let first = encrypt_now(&chain, vec![]).unwrap();
+		let second = encrypt_now(&chain, vec![]).unwrap();
 
-	#[test]
-	fn wrap_uses_a_fresh_throwaway_key_each_call() {
-		let chain = alice_chain();
-
-		let first = wrap_now(&chain, vec![]).unwrap();
-		let second = wrap_now(&chain, vec![]).unwrap();
-
-		assert_ne!(first.ephemeral_public_key, second.ephemeral_public_key);
+		assert_ne!(ephemeral_key(&first, ALICE), ephemeral_key(&second, ALICE));
 	}
 
 	#[test]
@@ -1008,7 +978,7 @@ mod tests {
 		)
 		.unwrap();
 		let keys = SessionKeys::from_bytes(keys.to_bytes().unwrap()).unwrap();
-		let permit = SessionPermit::from_bytes(permit.to_bytes().unwrap()).unwrap();
+		let permit = SessionPermit::from_bytes(permit.to_bytes()).unwrap();
 
 		assert_ne!(reloaded.head_hash().unwrap(), remembered);
 		let data = permit
@@ -1038,12 +1008,7 @@ mod tests {
 		assert_eq!(signed.step_hash, reloaded.head_hash().unwrap());
 		assert!(
 			permit
-				.verify_data(
-					&reloaded,
-					signed.step_hash,
-					b"wallet".to_vec(),
-					signed.signature
-				)
+				.verify_data(&reloaded, b"wallet".to_vec(), signed.signature)
 				.is_ok()
 		);
 	}
@@ -1145,23 +1110,16 @@ mod tests {
 		}
 	}
 
-	/// Wraps `key` for `recipient` the way wallet-frontend does: with a fresh
-	/// throwaway key pair. Returns its public half and the wrapped key.
-	fn wrap_for(recipient: &[u8], key: &[u8]) -> (Vec<u8>, Vec<u8>) {
-		pollster::block_on(async {
-			let ephemeral = RustCrypto.ecdh_generate().await.unwrap();
-			let wrapped = wrap_key(&RustCrypto, recipient, &ephemeral.private, key)
-				.await
-				.unwrap();
-			(ephemeral.public, wrapped)
-		})
-	}
-
-	fn wrap_now(
+	fn encrypt_now(
 		chain: &TrustedPasskeyChain,
 		permits: Vec<Vec<u8>>,
-	) -> Result<WrappedKeys, UniffiError> {
-		wrap_key_for_account_recipients(chain, permits, CONTENT_KEY.to_vec())
+	) -> Result<Vec<u8>, UniffiError> {
+		encrypt_for_account_recipients(
+			chain,
+			permits,
+			PLAINTEXT.to_vec(),
+			AAD.to_vec(),
+		)
 	}
 
 	fn load_as_bob(chain: &TrustedPasskeyChain) -> TrustedPasskeyChain {
@@ -1186,68 +1144,129 @@ mod tests {
 		chain.append(step).unwrap();
 	}
 
-	fn passkey_ids(wrapped: &WrappedKeys) -> Vec<Vec<u8>> {
-		let mut ids: Vec<_> = wrapped
-			.wrapped_passkeys
-			.iter()
-			.map(|p| p.credential_id.clone())
-			.collect();
-		ids.sort();
-		ids
-	}
-
-	fn permit_hashes(wrapped: &WrappedKeys) -> Vec<Vec<u8>> {
-		wrapped
-			.wrapped_permits
-			.iter()
-			.map(|p| p.permit_hash.clone())
-			.collect()
-	}
-
-	fn passkey_entry(wrapped: &WrappedKeys, credential_id: &[u8]) -> Vec<u8> {
-		wrapped
-			.wrapped_passkeys
-			.iter()
-			.find(|p| p.credential_id == credential_id)
-			.expect("no entry for this passkey")
-			.wrapped_key
-			.clone()
-	}
-
-	fn permit_entry(wrapped: &WrappedKeys, hash: &[u8]) -> Vec<u8> {
-		wrapped
-			.wrapped_permits
-			.iter()
-			.find(|p| p.permit_hash == hash)
-			.expect("no entry for this permit")
-			.wrapped_key
-			.clone()
-	}
-
-	fn unwrap_as_passkey(
-		chain: &TrustedPasskeyChain,
-		wrapped: &WrappedKeys,
-		credential_id: &[u8],
-	) -> Vec<u8> {
-		chain
-			.unwrap_key(
-				wrapped.ephemeral_public_key.clone(),
-				passkey_entry(wrapped, credential_id),
-			)
-			.unwrap()
-	}
-
-	fn unwrap_as_session(
-		wrapped: &WrappedKeys,
+	fn decrypt_as_session(
+		bytes: &[u8],
 		keys: &SessionKeys,
 		permit: &SessionPermit,
 	) -> Vec<u8> {
 		keys
-			.unwrap_key(
-				wrapped.ephemeral_public_key.clone(),
-				permit_entry(wrapped, &permit.hash().unwrap()),
-			)
+			.decrypt(bytes.to_vec(), permit.hash().unwrap(), AAD.to_vec())
 			.unwrap()
+	}
+
+	fn sorted(mut ids: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+		ids.sort();
+		ids
+	}
+
+	/// The kid of every recipient in a `COSE_Encrypt`, sorted.
+	fn recipient_kids(bytes: &[u8]) -> Vec<Vec<u8>> {
+		let encrypt = CoseEncrypt::from_slice(bytes).unwrap();
+		sorted(
+			encrypt
+				.recipients
+				.iter()
+				.map(|r| r.unprotected.key_id.clone())
+				.collect(),
+		)
+	}
+
+	/// The throwaway public key in the recipient entry for `kid`.
+	fn ephemeral_key(bytes: &[u8], kid: &[u8]) -> Value {
+		let encrypt = CoseEncrypt::from_slice(bytes).unwrap();
+		let recipient = encrypt
+			.recipients
+			.iter()
+			.find(|r| r.unprotected.key_id == kid)
+			.expect("no recipient for this kid");
+		recipient
+			.unprotected
+			.rest
+			.iter()
+			.find(|(label, _)| *label == ephemeral_label())
+			.expect("no ephemeral key")
+			.1
+			.clone()
+	}
+
+	fn with_ephemeral_key(bytes: &[u8], kid: &[u8], key: Value) -> Vec<u8> {
+		let mut encrypt = CoseEncrypt::from_slice(bytes).unwrap();
+		let recipient = encrypt
+			.recipients
+			.iter_mut()
+			.find(|r| r.unprotected.key_id == kid)
+			.expect("no recipient for this kid");
+		let entry = recipient
+			.unprotected
+			.rest
+			.iter_mut()
+			.find(|(label, _)| *label == ephemeral_label())
+			.expect("no ephemeral key");
+		entry.1 = key;
+		encrypt.to_vec().unwrap()
+	}
+
+	fn with_changed_wrapped_key(bytes: &[u8], kid: &[u8]) -> Vec<u8> {
+		let mut encrypt = CoseEncrypt::from_slice(bytes).unwrap();
+		let recipient = encrypt
+			.recipients
+			.iter_mut()
+			.find(|r| r.unprotected.key_id == kid)
+			.expect("no recipient for this kid");
+		recipient.ciphertext.as_mut().unwrap()[0] ^= 1;
+		encrypt.to_vec().unwrap()
+	}
+
+	fn with_changed_ciphertext(bytes: &[u8]) -> Vec<u8> {
+		let mut encrypt = CoseEncrypt::from_slice(bytes).unwrap();
+		encrypt.ciphertext.as_mut().unwrap()[0] ^= 1;
+		encrypt.to_vec().unwrap()
+	}
+
+	fn ephemeral_label() -> Label {
+		Label::Int(iana::HeaderAlgorithmParameter::EphemeralKey as i64)
+	}
+
+	fn with_changed_signature(envelope: &[u8]) -> Vec<u8> {
+		let mut sign1 = CoseSign1::from_slice(envelope).unwrap();
+		sign1.signature[0] ^= 1;
+		sign1.to_vec().unwrap()
+	}
+
+	/// Replaces the step hash header, or drops it for `None`. Breaks the
+	/// signature too, but the header is read first.
+	fn with_step_hash_header(envelope: &[u8], value: Option<Value>) -> Vec<u8> {
+		let mut sign1 = CoseSign1::from_slice(envelope).unwrap();
+		sign1.protected.original_data = None;
+		let rest = &mut sign1.protected.header.rest;
+		rest.retain(|(label, _)| *label != Label::Int(STEP_HASH_HEADER));
+		if let Some(value) = value {
+			rest.push((Label::Int(STEP_HASH_HEADER), value));
+		}
+		sign1.to_vec().unwrap()
+	}
+
+	/// Step hash headers the reader must refuse before looking at the chain.
+	fn invalid_step_hash_headers() -> Vec<(&'static str, Option<Value>)> {
+		vec![
+			("missing", None),
+			("empty bytes", Some(Value::Bytes(vec![]))),
+			("bare digest", Some(Value::Bytes(vec![0; 64]))),
+			(
+				"unsupported alg",
+				Some(Value::Array(vec![
+					Value::Integer(15.into()),
+					Value::Bytes(vec![0; 32]),
+				])),
+			),
+			(
+				"wrong length",
+				Some(Value::Array(vec![
+					Value::Integer((-44).into()),
+					Value::Bytes(vec![0; 48]),
+				])),
+			),
+		]
 	}
 
 	/// A well-formed step hash that names no step in any test chain.
