@@ -303,19 +303,39 @@ type StepPasskey struct {
 	Raw             cbor.RawMessage // to spot a changed passkey
 }
 
-// rawPasskey is a passkey entry as it is in the CBOR.
+// rawPasskey is a passkey entry as it is in the CBOR. Every field the client
+// writes must be there
 type rawPasskey struct {
-	CredentialID    []byte          `cbor:"credential_id"`
-	ChainSigningKey cbor.RawMessage `cbor:"chain_signing_key"`
-	RecipientKey    cbor.RawMessage `cbor:"recipient_key"`
+	CredentialID                    *[]byte         `cbor:"credential_id"`
+	PrfInput                        *[]byte         `cbor:"prf_input"`
+	HkdfInput                       *[]byte         `cbor:"hkdf_input"`
+	ChainSigningKey                 cbor.RawMessage `cbor:"chain_signing_key"`
+	ChainSigningPrivateKeyEncrypted *[]byte         `cbor:"chain_signing_private_key_encrypted"`
+	RecipientKey                    cbor.RawMessage `cbor:"recipient_key"`
+	EcdhPrivateKeyEncrypted         *[]byte         `cbor:"ecdh_private_key_encrypted"`
 }
+
+// passkeyDecMode refuses a field written twice, as the client does, but
+// ignores unknown fields, so later versions can add some.
+var passkeyDecMode, _ = cbor.DecOptions{
+	DupMapKey:   cbor.DupMapKeyEnforcedAPF,
+	IndefLength: cbor.IndefLengthForbidden,
+}.DecMode()
+
+// errMissingField is returned by ParseStepPasskeys for an incomplete entry.
+var errMissingField = errors.New("passkey entry is missing a field")
 
 func ParseStepPasskeys(body ParsedStepBody) ([]StepPasskey, error) {
 	var keys []StepPasskey
 	for _, pk := range body.Passkeys {
 		var raw rawPasskey
-		if err := cbor.Unmarshal(pk, &raw); err != nil {
+		if err := passkeyDecMode.Unmarshal(pk, &raw); err != nil {
 			return nil, err
+		}
+
+		if raw.CredentialID == nil || raw.PrfInput == nil || raw.HkdfInput == nil ||
+			raw.ChainSigningPrivateKeyEncrypted == nil || raw.EcdhPrivateKeyEncrypted == nil {
+			return nil, errMissingField
 		}
 
 		signingKey, err := ParseSigningKey(raw.ChainSigningKey)
@@ -328,7 +348,7 @@ func ParseStepPasskeys(body ParsedStepBody) ([]StepPasskey, error) {
 		}
 
 		keys = append(keys, StepPasskey{
-			CredentialID:    raw.CredentialID,
+			CredentialID:    *raw.CredentialID,
 			ChainSigningKey: signingKey,
 			Raw:             pk,
 		})

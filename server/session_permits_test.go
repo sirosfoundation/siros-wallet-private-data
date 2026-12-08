@@ -7,7 +7,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -19,6 +19,7 @@ import (
 	"time"
 
 	cbor "github.com/fxamacker/cbor/v2"
+	cose "github.com/veraison/go-cose"
 )
 
 func TestAddPermitStoresAValidPermit(t *testing.T) {
@@ -37,15 +38,15 @@ func TestAddPermitStoresAValidPermit(t *testing.T) {
 	if !bytes.Equal(stored[0].data, permit) {
 		t.Fatal("stored bytes differ from the uploaded permit")
 	}
-	if stored[0].hash != hashOf(dataOf(t, permit)) {
-		t.Fatalf("stored under %q, want the hash of the permit data", stored[0].hash)
+	if stored[0].hash != hashOfPermit(t, permit).String() {
+		t.Fatalf("stored under %q, want the hash of what the passkey signed", stored[0].hash)
 	}
 	if stored[0].expiresAt != expiresAtOf(t, permit) {
 		t.Fatalf("stored expiry %d, want %d", stored[0].expiresAt, expiresAtOf(t, permit))
 	}
 }
 
-func TestAddPermitStoresUnderTheHashOfTheDataNotTheWholePermit(t *testing.T) {
+func TestAddPermitStoresUnderTheHashOfWhatWasSignedNotTheWholePermit(t *testing.T) {
 	alice := newTestPasskey("alice")
 	permits, storage := permitsWith(chainOf(t, alice))
 	permit := permitFrom(t, alice, nil)
@@ -57,18 +58,37 @@ func TestAddPermitStoresUnderTheHashOfTheDataNotTheWholePermit(t *testing.T) {
 	whole := NewHash(permit)
 	stored := storedPermits(storage, account)[0]
 	if stored.hash == whole.String() {
-		t.Fatal("stored under the hash of the whole permit, want the hash of its data")
+		t.Fatal("stored under the hash of the whole permit, want the hash of what was signed")
 	}
 	if _, err := ParseHashString(stored.hash); err != nil {
 		t.Fatalf("hash %q isn't a hash's text form: %v", stored.hash, err)
 	}
 }
 
+// An ECDSA signature can change without the key, so a permit signed again is
+// still the same permit.
+func TestAddPermitTreatsAResignedPermitAsTheSamePermit(t *testing.T) {
+	alice := newTestPasskey("alice")
+	permits, storage := permitsWith(chainOf(t, alice))
+	claims := marshal(t, permitClaimsFor(alice.id, newSessionKeys(t), inAnHour()))
+	first := signedPermit(t, alice.key, permitProtected(), claims)
+	second := signedPermit(t, alice.key, permitProtected(), claims)
+	if bytes.Equal(first, second) {
+		t.Fatal("want two different signatures")
+	}
+
+	mustAddPermits(t, permits, account, first, second)
+
+	if got := len(storedPermits(storage, account)); got != 1 {
+		t.Fatalf("got %d stored permits, want 1", got)
+	}
+}
+
 func TestAddPermitAcceptsAPasskeyThatJoinedInTheLastStep(t *testing.T) {
 	alice := newTestPasskey("alice")
 	bob := newTestPasskey("bob")
-	first := signed(t, passkeysBody(t, nil, alice), alice)
-	second := signed(t, linkedBody(t, first, alice, bob), alice, bob)
+	first := chainOf(t, alice)
+	second := signedStep(t, linked(t, first, alice, bob), alice.signer(), bob.signer())
 	permits, storage := permitsWith(first, second)
 
 	if err := permits.AddPermit(t.Context(), account, permitFrom(t, bob, nil)); err != nil {
@@ -82,8 +102,8 @@ func TestAddPermitAcceptsAPasskeyThatJoinedInTheLastStep(t *testing.T) {
 func TestAddPermitRejectsAPasskeyRemovedInTheLastStep(t *testing.T) {
 	alice := newTestPasskey("alice")
 	bob := newTestPasskey("bob")
-	first := signed(t, passkeysBody(t, nil, alice, bob), alice)
-	second := signed(t, linkedBody(t, first, alice), alice)
+	first := signedStep(t, bodyBytes(t, nil, alice, bob), alice.signer(), bob.signer())
+	second := signedStep(t, linked(t, first, alice), alice.signer())
 	permits, storage := permitsWith(first, second)
 
 	err := permits.AddPermit(t.Context(), account, permitFrom(t, bob, nil))
@@ -135,8 +155,8 @@ func TestAddPermitRejectsAPermitOneByteOverTheSizeLimit(t *testing.T) {
 func TestAddPermitAcceptsAnExpiryJustInsideTheMaxLifetime(t *testing.T) {
 	alice := newTestPasskey("alice")
 	permits, storage := permitsWith(chainOf(t, alice))
-	permit := permitFrom(t, alice, func(d map[string]any) {
-		d["expires_at"] = time.Now().Add(PermitMaxLifeTime - time.Minute).Unix()
+	permit := permitFrom(t, alice, func(c map[int64]any) {
+		c[claimExp] = time.Now().Add(PermitMaxLifeTime - time.Minute).Unix()
 	})
 
 	if err := permits.AddPermit(t.Context(), account, permit); err != nil {
@@ -150,18 +170,53 @@ func TestAddPermitAcceptsAnExpiryJustInsideTheMaxLifetime(t *testing.T) {
 func TestAddPermitRejectsInvalidPermits(t *testing.T) {
 	alice := newTestPasskey("alice")
 	stranger := newTestPasskey("stranger")
+	keys := newSessionKeys(t)
+	valid := permitFrom(t, alice, nil)
+	validClaims := marshal(t, permitClaimsFor(alice.id, keys, inAnHour()))
+	header := map[int64]any{
+		cose.HeaderLabelAlgorithm: int64(cose.AlgorithmES256),
+		cose.HeaderLabelType:      TypPermitV1,
+	}
 
-	aliceData := marshal(t, permitData(alice.id, newSessionKeys(t), inAnHour()))
-	aliceSig := signPermitData(alice.key, PermitSignLabel, aliceData)
+	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	p384Point, err := p384.PublicKey.ECDH()
+	if err != nil {
+		t.Fatalf("p-384 point: %v", err)
+	}
+	der, err := ecdsa.SignASN1(rand.Reader, alice.key, make([]byte, 32))
+	if err != nil {
+		t.Fatalf("sign: %v", err)
+	}
 
-	changed := permitData(alice.id, newSessionKeys(t), inAnHour())
-	changedData := marshal(t, changed)
-	changedSig := signPermitData(alice.key, PermitSignLabel, changedData)
-	changed["expires_at"] = changed["expires_at"].(int64) + 1
-
-	otherSigningKey := newSessionKeys(t).signing
-	offCurve := append([]byte{0x04}, bytes.Repeat([]byte{0x01}, 64)...)
-	compressed := append([]byte{0x02}, otherSigningKey[1:33]...)
+	withTyp := func(typ any) []byte {
+		protected := permitProtected()
+		if typ == nil {
+			delete(protected, cose.HeaderLabelType)
+		} else {
+			protected[cose.HeaderLabelType] = typ
+		}
+		return signedPermit(t, alice.key, protected, validClaims)
+	}
+	withSigningKey := func(key any) []byte {
+		return permitFrom(t, alice, func(c map[int64]any) {
+			c[claimCnf] = map[int64]any{1: key}
+		})
+	}
+	withRecipientKey := func(key any) []byte {
+		return permitFrom(t, alice, func(c map[int64]any) {
+			c[claimRecipientKey] = key
+		})
+	}
+	withSig := func(sig []byte) []byte {
+		return editPermit(t, valid, func(m *cose.Sign1Message) {
+			m.Signature = sig
+		})
+	}
+	changedSig := bytes.Clone(parsePermit1(t, valid).Signature)
+	changedSig[len(changedSig)-1] ^= 1
 
 	cases := []struct {
 		name   string
@@ -171,85 +226,123 @@ func TestAddPermitRejectsInvalidPermits(t *testing.T) {
 		{"too large", bytes.Repeat([]byte("x"), PermitSizeLimit+1), ErrPermitTooLarge},
 		{"empty", []byte{}, ErrPermitUnmarshal},
 		{"not cbor", []byte("not a permit"), ErrPermitUnmarshal},
-		{"cbor but not a map", marshal(t, 42), ErrPermitUnmarshal},
-		{"data is not a byte string", marshal(t, map[string]any{"data": 42, "signature": aliceSig}), ErrPermitUnmarshal},
-		{"data is not permit data", encodePermit(t, []byte("nope"), aliceSig), ErrPermitDataUnmarshal},
-		{"missing version", permitFrom(t, alice, func(d map[string]any) {
-			delete(d, "version")
-		}), ErrPermitUnsupportedVersion},
-		{"version 0", permitFrom(t, alice, func(d map[string]any) {
-			d["version"] = 0
-		}), ErrPermitUnsupportedVersion},
-		{"version 2", permitFrom(t, alice, func(d map[string]any) {
-			d["version"] = 2
-		}), ErrPermitUnsupportedVersion},
-		{"version is text", permitFrom(t, alice, func(d map[string]any) {
-			d["version"] = "1"
+		{"cbor but not a permit", marshal(t, 42), ErrPermitUnmarshal},
+		{"cbor null", []byte{0xf6}, ErrPermitUnmarshal},
+		{"truncated", valid[:len(valid)-1], ErrPermitUnmarshal},
+		{"trailing bytes", append(bytes.Clone(valid), 0), ErrPermitUnmarshal},
+		{"untagged", valid[1:], ErrPermitUnmarshal},
+		{"under the COSE_Encrypt0 tag", append([]byte{0xd0}, valid[1:]...), ErrPermitUnmarshal},
+		{"a step instead of a permit", chainOf(t, alice), ErrPermitUnmarshal},
+		{"no typ", withTyp(nil), ErrPermitUnmarshal},
+		{"step typ", withTyp(TypStepV1), ErrPermitUnmarshal},
+		{"typ is a number", withTyp(uint64(1)), ErrPermitUnmarshal},
+		{"same version, written differently", withTyp("application/wallet-session-permit+cwt;v=1"), ErrPermitUnmarshal},
+		{"version 0", withTyp("application/wallet-session-permit+cwt; v=0"), ErrPermitUnsupportedVersion},
+		{"version 2", withTyp("application/wallet-session-permit+cwt; v=2"), ErrPermitUnsupportedVersion},
+		{"no alg", rawPermit(t, withParam(header, cose.HeaderLabelAlgorithm, nil), validClaims, make([]byte, 64)), ErrPermitUnmarshal},
+		{"alg isn't allowed", signedPermit(t, p384, cose.ProtectedHeader{
+			cose.HeaderLabelAlgorithm: cose.AlgorithmES384,
+			cose.HeaderLabelType:      TypPermitV1,
+		}, validClaims), ErrPermitUnmarshal},
+		{"detached claims", rawPermit(t, header, nil, make([]byte, 64)), ErrPermitUnmarshal},
+		{"empty signature", rawPermit(t, header, validClaims, []byte{}), ErrPermitUnmarshal},
+		{"claims aren't cbor", signedPermit(t, alice.key, permitProtected(), []byte{0xff}), ErrPermitDataUnmarshal},
+		{"claims aren't a map", signedPermit(t, alice.key, permitProtected(), marshal(t, 42)), ErrPermitDataUnmarshal},
+		{"an extra claim", permitFrom(t, alice, func(c map[int64]any) {
+			c[2] = "subject"
 		}), ErrPermitDataUnmarshal},
-		{"expiry overflows int64", permitFrom(t, alice, func(d map[string]any) {
-			d["expires_at"] = uint64(math.MaxUint64)
+		{"a claim under a text key", signedPermit(t, alice.key, permitProtected(), rawMap(t,
+			claimIss, base64.RawURLEncoding.EncodeToString(alice.id),
+			claimExp, inAnHour(),
+			claimCnf, map[int64]any{1: keys.signing},
+			claimRecipientKey, keys.recipient,
+			"version", 1,
+		)), ErrPermitDataUnmarshal},
+		{"a claim twice", signedPermit(t, alice.key, permitProtected(), rawMap(t,
+			claimIss, base64.RawURLEncoding.EncodeToString(alice.id),
+			claimIss, base64.RawURLEncoding.EncodeToString(alice.id),
+			claimExp, inAnHour(),
+			claimCnf, map[int64]any{1: keys.signing},
+			claimRecipientKey, keys.recipient,
+		)), ErrPermitDataUnmarshal},
+		{"no iss", permitFrom(t, alice, func(c map[int64]any) {
+			delete(c, claimIss)
 		}), ErrPermitDataUnmarshal},
-		{"expiry is text", permitFrom(t, alice, func(d map[string]any) {
-			d["expires_at"] = "tomorrow"
+		{"empty iss", permitFrom(t, alice, func(c map[int64]any) {
+			c[claimIss] = ""
 		}), ErrPermitDataUnmarshal},
-		{"expired", permitFrom(t, alice, func(d map[string]any) {
-			d["expires_at"] = anHourAgo()
+		{"iss as bytes", permitFrom(t, alice, func(c map[int64]any) {
+			c[claimIss] = alice.id
+		}), ErrPermitDataUnmarshal},
+		{"iss with padding", permitFrom(t, alice, func(c map[int64]any) {
+			c[claimIss] = base64.URLEncoding.EncodeToString(alice.id)
+		}), ErrPermitDataUnmarshal},
+		{"iss in standard base64", permitFrom(t, alice, func(c map[int64]any) {
+			c[claimIss] = base64.RawStdEncoding.EncodeToString([]byte{0xfb, 0xff, 0xbf})
+		}), ErrPermitDataUnmarshal},
+		{"no cnf", permitFrom(t, alice, func(c map[int64]any) {
+			delete(c, claimCnf)
+		}), ErrPermitDataUnmarshal},
+		{"cnf isn't a map", permitFrom(t, alice, func(c map[int64]any) {
+			c[claimCnf] = []byte("key")
+		}), ErrPermitDataUnmarshal},
+		{"cnf with an extra entry", permitFrom(t, alice, func(c map[int64]any) {
+			c[claimCnf] = map[int64]any{1: keys.signing, 2: "extra"}
+		}), ErrPermitDataUnmarshal},
+		{"no recipient key", permitFrom(t, alice, func(c map[int64]any) {
+			delete(c, claimRecipientKey)
+		}), ErrPermitDataUnmarshal},
+		{"exp is text", permitFrom(t, alice, func(c map[int64]any) {
+			c[claimExp] = "tomorrow"
+		}), ErrPermitDataUnmarshal},
+		{"exp has a fraction", permitFrom(t, alice, func(c map[int64]any) {
+			c[claimExp] = float64(inAnHour()) + 0.5
+		}), ErrPermitDataUnmarshal},
+		{"exp overflows int64", permitFrom(t, alice, func(c map[int64]any) {
+			c[claimExp] = uint64(math.MaxUint64)
+		}), ErrPermitDataUnmarshal},
+		{"expired", permitFrom(t, alice, func(c map[int64]any) {
+			c[claimExp] = anHourAgo()
 		}), ErrPermitExpired},
-		{"missing expiry", permitFrom(t, alice, func(d map[string]any) {
-			delete(d, "expires_at")
+		{"no exp", permitFrom(t, alice, func(c map[int64]any) {
+			delete(c, claimExp)
 		}), ErrPermitExpired},
-		{"negative expiry", permitFrom(t, alice, func(d map[string]any) {
-			d["expires_at"] = int64(-1)
+		{"negative exp", permitFrom(t, alice, func(c map[int64]any) {
+			c[claimExp] = int64(-1)
 		}), ErrPermitExpired},
-		{"expires after the max lifetime", permitFrom(t, alice, func(d map[string]any) {
-			d["expires_at"] = time.Now().Add(PermitMaxLifeTime + time.Hour).Unix()
+		{"expires after the max lifetime", permitFrom(t, alice, func(c map[int64]any) {
+			c[claimExp] = time.Now().Add(PermitMaxLifeTime + time.Hour).Unix()
 		}), ErrPermitTooLongLived},
-		{"signing key missing", permitFrom(t, alice, func(d map[string]any) {
-			delete(d, "signing_public_key")
-		}), ErrPermitBadKey},
-		{"signing key is garbage", permitFrom(t, alice, func(d map[string]any) {
-			d["signing_public_key"] = []byte("garbage")
-		}), ErrPermitBadKey},
-		{"signing key is off the curve", permitFrom(t, alice, func(d map[string]any) {
-			d["signing_public_key"] = offCurve
-		}), ErrPermitBadKey},
-		{"signing key is compressed", permitFrom(t, alice, func(d map[string]any) {
-			d["signing_public_key"] = compressed
-		}), ErrPermitBadKey},
-		{"signing key is truncated", permitFrom(t, alice, func(d map[string]any) {
-			d["signing_public_key"] = otherSigningKey[:64]
-		}), ErrPermitBadKey},
-		{"ecdh key missing", permitFrom(t, alice, func(d map[string]any) {
-			delete(d, "ecdh_public_key")
-		}), ErrPermitBadKey},
-		{"ecdh key is garbage", permitFrom(t, alice, func(d map[string]any) {
-			d["ecdh_public_key"] = []byte("garbage")
-		}), ErrPermitBadKey},
-		{"ecdh key is off the curve", permitFrom(t, alice, func(d map[string]any) {
-			d["ecdh_public_key"] = offCurve
-		}), ErrPermitBadKey},
-		{"ecdh key is compressed", permitFrom(t, alice, func(d map[string]any) {
-			d["ecdh_public_key"] = compressed
-		}), ErrPermitBadKey},
-		{"ecdh key is the point at infinity", permitFrom(t, alice, func(d map[string]any) {
-			d["ecdh_public_key"] = []byte{0x00}
-		}), ErrPermitBadKey},
+		{"signing key isn't a COSE_Key", withSigningKey([]byte("garbage")), ErrPermitBadKey},
+		{"signing key without an alg", withSigningKey(withParam(keys.signing, keyLabelAlg, nil)), ErrPermitBadKey},
+		{"signing key with an alg that isn't allowed", withSigningKey(withParam(keys.signing, keyLabelAlg, int64(cose.AlgorithmES384))), ErrPermitBadKey},
+		{"signing key with a recipient alg", withSigningKey(withParam(keys.signing, keyLabelAlg, int64(algECDHESA256KW))), ErrPermitBadKey},
+		{"signing key on another curve than its alg's", withSigningKey(ec2KeyMap(cose.AlgorithmES256, coseCurveP384, p384Point.Bytes())), ErrPermitBadKey},
+		{"signing key off its curve", withSigningKey(withParam(keys.signing, keyLabelX, bytes.Repeat([]byte{1}, 32))), ErrPermitBadKey},
+		{"signing key compressed", withSigningKey(withParam(keys.signing, keyLabelY, true)), ErrPermitBadKey},
+		{"signing key carries its private part", withSigningKey(withParam(keys.signing, keyLabelD, make([]byte, 32))), ErrPermitBadKey},
+		{"recipient key isn't a COSE_Key", withRecipientKey([]byte("garbage")), ErrPermitBadKey},
+		{"recipient key without an alg", withRecipientKey(withParam(keys.recipient, keyLabelAlg, nil)), ErrPermitBadKey},
+		{"recipient key with a signing alg", withRecipientKey(withParam(keys.recipient, keyLabelAlg, int64(cose.AlgorithmES256))), ErrPermitBadKey},
+		{"recipient key off its curve", withRecipientKey(withParam(keys.recipient, keyLabelX, bytes.Repeat([]byte{1}, 48))), ErrPermitBadKey},
+		{"recipient key compressed", withRecipientKey(withParam(keys.recipient, keyLabelY, true)), ErrPermitBadKey},
+		{"recipient key carries its private part", withRecipientKey(withParam(keys.recipient, keyLabelD, make([]byte, 48))), ErrPermitBadKey},
 		{"signed by a passkey not in the chain", permitFrom(t, stranger, nil), ErrPermitNotTrusted},
-		{"empty credential id", permitFrom(t, alice, func(d map[string]any) {
-			d["credential_id"] = []byte{}
-		}), ErrPermitNotTrusted},
-		{"claims a trusted id but signed by another key", permitFrom(t, stranger, func(d map[string]any) {
-			d["credential_id"] = alice.id
+		{"claims a trusted id but signed by another key", permitFrom(t, stranger, func(c map[int64]any) {
+			c[claimIss] = base64.RawURLEncoding.EncodeToString(alice.id)
 		}), ErrPermitBadSignature},
-		{"signed without the label", encodePermit(t, aliceData, signPermitData(alice.key, nil, aliceData)), ErrPermitBadSignature},
-		{"signed with the step label", encodePermit(t, aliceData, signPermitData(alice.key, StepSignLabel, aliceData)), ErrPermitBadSignature},
-		{"data changed after signing", encodePermit(t, marshal(t, changed), changedSig), ErrPermitBadSignature},
-		{"signature changed", encodePermit(t, aliceData, flipped(aliceSig)), ErrPermitBadSignature},
-		{"signature missing", encodePermit(t, aliceData, nil), ErrPermitBadSignature},
-		{"signature too short", encodePermit(t, aliceData, aliceSig[:63]), ErrPermitBadSignature},
-		{"signature too long", encodePermit(t, aliceData, append(bytes.Clone(aliceSig), 0)), ErrPermitBadSignature},
-		{"signature is all zeros", encodePermit(t, aliceData, make([]byte, 64)), ErrPermitBadSignature},
-		{"signature is DER", encodePermit(t, aliceData, signPermitDataDER(alice.key, aliceData)), ErrPermitBadSignature},
+		{"claims changed after signing", editPermit(t, valid, func(m *cose.Sign1Message) {
+			m.Payload = marshal(t, permitClaimsFor(alice.id, newSessionKeys(t), inAnHour()))
+		}), ErrPermitBadSignature},
+		{"header added after signing", editPermit(t, valid, func(m *cose.Sign1Message) {
+			m.Headers.Protected[cose.HeaderLabelKeyID] = alice.id
+			m.Headers.RawProtected = nil
+		}), ErrPermitBadSignature},
+		{"signature changed", withSig(changedSig), ErrPermitBadSignature},
+		{"signature is all zeros", withSig(make([]byte, 64)), ErrPermitBadSignature},
+		{"signature one byte short", withSig(changedSig[:63]), ErrPermitBadSignature},
+		{"signature one byte long", withSig(append(bytes.Clone(changedSig), 0)), ErrPermitBadSignature},
+		{"signature is DER", withSig(der), ErrPermitBadSignature},
 	}
 
 	for _, tc := range cases {
@@ -319,8 +412,8 @@ func TestAddPermitChecksThePermitBeforeReadingTheChain(t *testing.T) {
 	alice := newTestPasskey("alice")
 	chain := NewTrustedPasskeyChain(&brokenStorage{stepsErr: errors.New("disk on fire")}, nil)
 	permits := NewSessionPermits(newMemoryPermitStorage(), chain, nil)
-	expired := permitFrom(t, alice, func(d map[string]any) {
-		d["expires_at"] = anHourAgo()
+	expired := permitFrom(t, alice, func(c map[int64]any) {
+		c[claimExp] = anHourAgo()
 	})
 
 	err := permits.AddPermit(t.Context(), account, expired)
@@ -332,9 +425,13 @@ func TestAddPermitChecksThePermitBeforeReadingTheChain(t *testing.T) {
 
 func TestAddPermitReportsACorruptLastStep(t *testing.T) {
 	alice := newTestPasskey("alice")
+	brokenKey := alice.with(func(e map[string]any) {
+		e["chain_signing_key"] = []byte("garbage")
+	})
 	cases := map[string][]byte{
-		"step isn't cbor":      []byte("corrupt"),
-		"step body isn't cbor": packWithSignatures(t, []byte("corrupt"), nil),
+		"step isn't cbor":         []byte("corrupt"),
+		"step body isn't cbor":    signedStep(t, []byte("corrupt"), alice.signer()),
+		"step lists a broken key": signedStep(t, bodyBytes(t, nil, brokenKey), alice.signer()),
 	}
 
 	for name, step := range cases {
@@ -393,11 +490,7 @@ func TestAddPermitStoresSeveralPermitsForOnePasskey(t *testing.T) {
 	first := permitFrom(t, alice, nil)
 	second := permitFrom(t, alice, nil)
 
-	for _, permit := range [][]byte{first, second} {
-		if err := permits.AddPermit(t.Context(), account, permit); err != nil {
-			t.Fatalf("AddPermit: %v", err)
-		}
-	}
+	mustAddPermits(t, permits, account, first, second)
 
 	stored := storedPermits(storage, account)
 	if len(stored) != 2 {
@@ -483,7 +576,7 @@ func TestAllValidPermitsDropsAndDeletesExpiredPermits(t *testing.T) {
 		t.Fatal("want only the valid permit")
 	}
 	for _, p := range storedPermits(storage, account) {
-		if p.hash == hashOf(dataOf(t, expired)) {
+		if p.hash == hashOfPermit(t, expired).String() {
 			t.Fatal("expired permit is still stored")
 		}
 	}
@@ -495,12 +588,12 @@ func TestAllValidPermitsDropsAndDeletesExpiredPermits(t *testing.T) {
 func TestAllValidPermitsReturnsRemovedPasskeysPermitsUntilTheyExpire(t *testing.T) {
 	alice := newTestPasskey("alice")
 	bob := newTestPasskey("bob")
-	first := signed(t, passkeysBody(t, nil, alice, bob), alice)
+	first := signedStep(t, bodyBytes(t, nil, alice, bob), alice.signer(), bob.signer())
 	permits, _ := permitsWith(first)
 	bobs := permitFrom(t, bob, nil)
 	mustAddPermits(t, permits, account, bobs)
 	chain := permits.chain.storage.(*memoryStorage)
-	chain.steps[account] = append(chain.steps[account], signed(t, linkedBody(t, first, alice), alice))
+	chain.steps[account] = append(chain.steps[account], signedStep(t, linked(t, first, alice), alice.signer()))
 
 	got, err := permits.AllValidPermits(t.Context(), account)
 
@@ -521,7 +614,8 @@ func TestAllValidPermitsSkipsAndLogsCorruptStoredPermits(t *testing.T) {
 	valid := permitFrom(t, alice, nil)
 	mustAddPermits(t, permits, account, valid)
 	storage.put(account, "corrupt", inAnHour(), []byte("corrupt"))
-	storage.put(account, "corrupt-data", inAnHour(), encodePermit(t, []byte("corrupt"), nil))
+	storage.put(account, "corrupt-claims", inAnHour(),
+		signedPermit(t, alice.key, permitProtected(), []byte("corrupt")))
 
 	got, err := permits.AllValidPermits(t.Context(), account)
 
@@ -534,10 +628,8 @@ func TestAllValidPermitsSkipsAndLogsCorruptStoredPermits(t *testing.T) {
 	if got := len(storedPermits(storage, account)); got != 3 {
 		t.Fatalf("got %d stored permits, want 3: corrupt ones aren't deleted", got)
 	}
-	for _, want := range []string{"stored permit corrupt", "stored permit data corrupt"} {
-		if !bytes.Contains(logs.Bytes(), []byte(want)) {
-			t.Fatalf("log is missing %q:\n%s", want, logs)
-		}
+	if got := bytes.Count(logs.Bytes(), []byte("stored permit corrupt")); got != 2 {
+		t.Fatalf("logged %d corrupt permits, want 2:\n%s", got, logs)
 	}
 }
 
@@ -610,13 +702,13 @@ func TestAllValidPermitsKeepsAccountsSeparate(t *testing.T) {
 	}
 }
 
-func TestDeletePermitDeletesByTheHashOfTheData(t *testing.T) {
+func TestDeletePermitDeletesByThePermitHash(t *testing.T) {
 	alice := newTestPasskey("alice")
 	permits, storage := permitsWith(chainOf(t, alice))
 	permit := permitFrom(t, alice, nil)
 	mustAddPermits(t, permits, account, permit)
 
-	if err := permits.DeletePermit(t.Context(), account, NewHash(dataOf(t, permit))); err != nil {
+	if err := permits.DeletePermit(t.Context(), account, hashOfPermit(t, permit)); err != nil {
 		t.Fatalf("DeletePermit: %v", err)
 	}
 	assertNoPermitsStored(t, storage, account)
@@ -629,7 +721,7 @@ func TestDeletePermitLeavesOtherPermits(t *testing.T) {
 	kept := permitFrom(t, alice, nil)
 	mustAddPermits(t, permits, account, deleted, kept)
 
-	if err := permits.DeletePermit(t.Context(), account, NewHash(dataOf(t, deleted))); err != nil {
+	if err := permits.DeletePermit(t.Context(), account, hashOfPermit(t, deleted)); err != nil {
 		t.Fatalf("DeletePermit: %v", err)
 	}
 
@@ -645,7 +737,7 @@ func TestDeletePermitOnlyDeletesFromTheGivenAccount(t *testing.T) {
 	permit := permitFrom(t, alice, nil)
 	mustAddPermits(t, permits, account, permit)
 
-	if err := permits.DeletePermit(t.Context(), "someone-else", NewHash(dataOf(t, permit))); err != nil {
+	if err := permits.DeletePermit(t.Context(), "someone-else", hashOfPermit(t, permit)); err != nil {
 		t.Fatalf("DeletePermit: %v", err)
 	}
 	if got := len(storedPermits(storage, account)); got != 1 {
@@ -669,46 +761,6 @@ func TestDeletePermitReportsStorageFailure(t *testing.T) {
 	}
 }
 
-func TestParsedSessionPermitHashIsTheNewHashOfTheData(t *testing.T) {
-	permit := ParsedSessionPermit{Data: []byte("data"), Signature: []byte("sig")}
-
-	if got, want := permit.Hash(), NewHash([]byte("data")); !got.Equal(want) {
-		t.Fatalf("got %v, want %v", got, want)
-	}
-}
-
-func TestParsedSessionPermitHashIgnoresTheSignature(t *testing.T) {
-	first := ParsedSessionPermit{Data: []byte("data"), Signature: []byte("one")}
-	second := ParsedSessionPermit{Data: []byte("data"), Signature: []byte("two")}
-
-	if !first.Hash().Equal(second.Hash()) {
-		t.Fatal("hash changed with the signature")
-	}
-}
-
-func TestParsedSessionPermitDataExpired(t *testing.T) {
-	cases := []struct {
-		expiresAt int64
-		now       int64
-		want      bool
-	}{
-		{expiresAt: 100, now: 99, want: false},
-		{expiresAt: 100, now: 100, want: false},
-		{expiresAt: 100, now: 101, want: true},
-		{expiresAt: 0, now: 1, want: true},
-		{expiresAt: -1, now: 0, want: true},
-	}
-
-	for _, tc := range cases {
-		t.Run(fmt.Sprintf("%d at %d", tc.expiresAt, tc.now), func(t *testing.T) {
-			data := ParsedSessionPermitData{ExpiresAt: tc.expiresAt}
-			if got := data.Expired(tc.now); got != tc.want {
-				t.Fatalf("got %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
 func TestMapErrorMapsPermitErrors(t *testing.T) {
 	cases := []struct {
 		err        error
@@ -727,7 +779,6 @@ func TestMapErrorMapsPermitErrors(t *testing.T) {
 		{ErrCouldntGetPermits, http.StatusInternalServerError, "internal_error"},
 		{ErrCouldntStorePermit, http.StatusInternalServerError, "internal_error"},
 		{ErrCouldntDeletePermit, http.StatusInternalServerError, "internal_error"},
-		{errBadSignature, http.StatusInternalServerError, "internal_error"},
 		{fmt.Errorf("wrapped: %w", ErrPermitExpired), http.StatusBadRequest, "permit_expired"},
 	}
 
@@ -758,11 +809,10 @@ func TestWriteErrorHidesPermitStorageDetails(t *testing.T) {
 func FuzzAddPermit(f *testing.F) {
 	alice := newTestPasskey("alice")
 	chainStep := chainOf(f, alice)
-	valid := permitFrom(f, alice, nil)
-	f.Add(valid)
+	f.Add(permitFrom(f, alice, nil))
 	f.Add([]byte{})
 	f.Add([]byte("not a permit"))
-	f.Add(encodePermit(f, []byte("nope"), nil))
+	f.Add(signedPermit(f, alice.key, permitProtected(), []byte("nope")))
 	f.Add(bytes.Repeat([]byte("x"), PermitSizeLimit+1))
 
 	f.Fuzz(func(t *testing.T, permit []byte) {
@@ -782,12 +832,18 @@ func FuzzAddPermit(f *testing.F) {
 		if len(stored) != 1 || !bytes.Equal(stored[0].data, permit) {
 			t.Fatal("accepted permit wasn't stored as uploaded")
 		}
-		var parsed ParsedSessionPermit
-		if err := cbor.Unmarshal(permit, &parsed); err != nil {
+		var msg cose.Sign1Message
+		if err := cbor.Unmarshal(permit, &msg); err != nil {
 			t.Fatalf("accepted an unreadable permit: %v", err)
 		}
-		key := Passkey{CredentialId: alice.id, ChainSigningPublicKey: alice.public}
-		if err := key.VerifyChainSignature(PermitSignLabel, parsed.Data, parsed.Signature); err != nil {
+		if typ, _ := headerValue(msg.Headers.Protected, typLabel).(string); typ != TypPermitV1 {
+			t.Fatalf("accepted a permit with typ %q", typ)
+		}
+		verifier, err := cose.NewVerifier(cose.AlgorithmES256, &alice.key.PublicKey)
+		if err != nil {
+			t.Fatalf("verifier: %v", err)
+		}
+		if err := msg.Verify(nil, verifier); err != nil {
 			t.Fatal("accepted a permit alice didn't sign")
 		}
 	})
@@ -922,20 +978,24 @@ func mustAddPermits(t testing.TB, permits *SessionPermits, acct string, all ...[
 func storeExpiredPermit(t testing.TB, storage *memoryPermitStorage, p *testPasskey) []byte {
 	t.Helper()
 	expiresAt := anHourAgo()
-	permit := permitFrom(t, p, func(d map[string]any) { d["expires_at"] = expiresAt })
-	storage.put(account, hashOf(dataOf(t, permit)), expiresAt, permit)
+	permit := permitFrom(t, p, func(c map[int64]any) { c[claimExp] = expiresAt })
+	storage.put(account, hashOfPermit(t, permit).String(), expiresAt, permit)
 	return permit
 }
 
-// A one-step chain trusting only p.
-func chainOf(t testing.TB, p *testPasskey) []byte {
-	t.Helper()
-	return signed(t, passkeysBody(t, nil, p), p)
-}
+// CWT claim numbers the client writes. Written out here, so the tests pin
+// them.
+const (
+	claimIss          int64 = 1
+	claimExp          int64 = 4
+	claimCnf          int64 = 8
+	claimRecipientKey int64 = -65537
+)
 
+// sessionKeys are a session's public keys, as COSE_Key maps.
 type sessionKeys struct {
-	signing []byte
-	ecdh    []byte
+	signing   map[int64]any
+	recipient map[int64]any
 }
 
 func newSessionKeys(t testing.TB) sessionKeys {
@@ -944,111 +1004,152 @@ func newSessionKeys(t testing.TB) sessionKeys {
 	if err != nil {
 		t.Fatalf("generate signing key: %v", err)
 	}
-	signingPublic, err := signing.PublicKey.ECDH()
+	recipient, err := ecdh.P384().GenerateKey(rand.Reader)
 	if err != nil {
-		t.Fatalf("signing public key: %v", err)
+		t.Fatalf("generate recipient key: %v", err)
 	}
-	exchange, err := ecdh.P256().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("generate ecdh key: %v", err)
-	}
-	return sessionKeys{signing: signingPublic.Bytes(), ecdh: exchange.PublicKey().Bytes()}
-}
-
-// The permit data fields, shaped like the Rust client's SessionPermitData.
-func permitData(credentialID []byte, keys sessionKeys, expiresAt any) map[string]any {
-	return map[string]any{
-		"version":            1,
-		"credential_id":      credentialID,
-		"signing_public_key": keys.signing,
-		"ecdh_public_key":    keys.ecdh,
-		"expires_at":         expiresAt,
+	return sessionKeys{
+		signing:   signingKeyMap(&signing.PublicKey),
+		recipient: recipientKeyMap(recipient.PublicKey()),
 	}
 }
 
-// A permit for fresh session keys, expiring in an hour, signed by p with the
-// permit label. change edits the data before it's signed.
-func permitFrom(t testing.TB, p *testPasskey, change func(map[string]any)) []byte {
+// permitClaimsFor are the claims the client writes: the passkey as base64url
+// iss, exp, the signing key in cnf and the recipient key in a private claim.
+func permitClaimsFor(id []byte, keys sessionKeys, expiresAt any) map[int64]any {
+	return map[int64]any{
+		claimIss:          base64.RawURLEncoding.EncodeToString(id),
+		claimExp:          expiresAt,
+		claimCnf:          map[int64]any{1: keys.signing},
+		claimRecipientKey: keys.recipient,
+	}
+}
+
+// permitFrom is a permit for fresh session keys, expiring in an hour, signed
+// by p. change edits the claims before they're signed.
+func permitFrom(t testing.TB, p *testPasskey, change func(map[int64]any)) []byte {
 	t.Helper()
-	data := permitData(p.id, newSessionKeys(t), inAnHour())
+	claims := permitClaimsFor(p.id, newSessionKeys(t), inAnHour())
 	if change != nil {
-		change(data)
+		change(claims)
 	}
-	dataBytes := marshal(t, data)
-	return encodePermit(t, dataBytes, signPermitData(p.key, PermitSignLabel, dataBytes))
+	return signedPermit(t, p.key, permitProtected(), marshal(t, claims))
 }
 
-// A valid permit of exactly size bytes, made by lengthening p's credential ID.
-// Build p's chain after calling this.
+// permitProtected is the protected header the client writes on a permit.
+func permitProtected() cose.ProtectedHeader {
+	return cose.ProtectedHeader{
+		cose.HeaderLabelAlgorithm: cose.AlgorithmES256,
+		cose.HeaderLabelType:      TypPermitV1,
+	}
+}
+
+// signedPermit signs claims as a tagged COSE_Sign1, with the alg protected
+// names.
+func signedPermit(
+	t testing.TB,
+	key *ecdsa.PrivateKey,
+	protected cose.ProtectedHeader,
+	claims []byte,
+) []byte {
+	t.Helper()
+	alg, err := protected.Algorithm()
+	if err != nil {
+		t.Fatalf("permit alg: %v", err)
+	}
+	signer, err := cose.NewSigner(alg, key)
+	if err != nil {
+		t.Fatalf("signer: %v", err)
+	}
+	msg := cose.NewSign1Message()
+	msg.Headers.Protected = protected
+	msg.Payload = claims
+	if err := msg.Sign(rand.Reader, nil, signer); err != nil {
+		t.Fatalf("sign permit: %v", err)
+	}
+	data, err := msg.MarshalCBOR()
+	if err != nil {
+		t.Fatalf("encode permit: %v", err)
+	}
+	return data
+}
+
+// rawPermit writes a tagged COSE_Sign1 from parts as given, without signing,
+// so tests can write ones go-cose refuses to. A nil payload is detached.
+func rawPermit(t testing.TB, protected map[int64]any, payload any, signature []byte) []byte {
+	t.Helper()
+	return marshal(t, cbor.Tag{Number: 18, Content: []any{
+		marshal(t, protected),
+		map[int64]any{},
+		payload,
+		signature,
+	}})
+}
+
+// A valid permit of exactly size bytes, padded in its unprotected header,
+// which isn't signed or read.
 func permitOfSize(t testing.TB, p *testPasskey, size int) []byte {
 	t.Helper()
-	keys := newSessionKeys(t)
-	expiresAt := inAnHour()
-	for n := 1; n <= size; n++ {
-		p.id = bytes.Repeat([]byte("a"), n)
-		data := marshal(t, permitData(p.id, keys, expiresAt))
-		permit := encodePermit(t, data, signPermitData(p.key, PermitSignLabel, data))
-		if len(permit) == size {
-			return permit
+	permit := permitFrom(t, p, nil)
+	for n := max(0, size-len(permit)-16); n <= size-len(permit); n++ {
+		padded := editPermit(t, permit, func(m *cose.Sign1Message) {
+			m.Headers.Unprotected = cose.UnprotectedHeader{padLabel: make([]byte, n)}
+			m.Headers.RawUnprotected = nil
+		})
+		if len(padded) == size {
+			return padded
 		}
 	}
 	t.Fatalf("could not build a permit of %d bytes", size)
 	return nil
 }
 
-func encodePermit(t testing.TB, data, signature []byte) []byte {
+func parsePermit1(t testing.TB, permit []byte) *cose.Sign1Message {
 	t.Helper()
-	return marshal(t, map[string]any{"data": data, "signature": signature})
-}
-
-// Signs label || data in the r‖s format the Rust client produces.
-func signPermitData(key *ecdsa.PrivateKey, label, data []byte) []byte {
-	hash := sha256.Sum256(append(append([]byte{}, label...), data...))
-	r, s, err := ecdsa.Sign(rand.Reader, key, hash[:])
-	if err != nil {
-		panic(err)
+	var msg cose.Sign1Message
+	if err := cbor.Unmarshal(permit, &msg); err != nil {
+		t.Fatalf("parse permit: %v", err)
 	}
-	sig := make([]byte, 64)
-	r.FillBytes(sig[:32])
-	s.FillBytes(sig[32:])
-	return sig
+	return &msg
 }
 
-func signPermitDataDER(key *ecdsa.PrivateKey, data []byte) []byte {
-	hash := sha256.Sum256(append(append([]byte{}, PermitSignLabel...), data...))
-	sig, err := ecdsa.SignASN1(rand.Reader, key, hash[:])
-	if err != nil {
-		panic(err)
-	}
-	return sig
-}
-
-func dataOf(t testing.TB, permit []byte) []byte {
+// editPermit re-encodes a permit after edit. The raw headers are reused
+// unless edit clears them, so the signature still covers them.
+func editPermit(t testing.TB, permit []byte, edit func(*cose.Sign1Message)) []byte {
 	t.Helper()
-	var parsed ParsedSessionPermit
-	if err := cbor.Unmarshal(permit, &parsed); err != nil {
-		t.Fatalf("unmarshal permit: %v", err)
+	msg := parsePermit1(t, permit)
+	edit(msg)
+	data, err := msg.MarshalCBOR()
+	if err != nil {
+		t.Fatalf("encode permit: %v", err)
 	}
-	return parsed.Data
+	return data
+}
+
+// hashOfPermit is the permit's ID: the hash of its Sig_structure, so of what
+// the passkey signed and not the signature. Written out here rather than with
+// the server's helper, so the tests pin it.
+func hashOfPermit(t testing.TB, permit []byte) Hash {
+	t.Helper()
+	msg := parsePermit1(t, permit)
+	var protected []byte
+	if err := cbor.Unmarshal(msg.Headers.RawProtected, &protected); err != nil {
+		t.Fatalf("protected header: %v", err)
+	}
+	return NewHash(marshal(t, []any{"Signature1", protected, []byte{}, msg.Payload}))
 }
 
 func expiresAtOf(t testing.TB, permit []byte) int64 {
 	t.Helper()
-	var data ParsedSessionPermitData
-	if err := cbor.Unmarshal(dataOf(t, permit), &data); err != nil {
-		t.Fatalf("unmarshal permit data: %v", err)
+	var claims map[int64]cbor.RawMessage
+	if err := cbor.Unmarshal(parsePermit1(t, permit).Payload, &claims); err != nil {
+		t.Fatalf("claims: %v", err)
 	}
-	return data.ExpiresAt
-}
-
-func hashOf(data []byte) string {
-	return NewHash(data).String()
-}
-
-func flipped(sig []byte) []byte {
-	changed := bytes.Clone(sig)
-	changed[len(changed)-1] ^= 1
-	return changed
+	var exp int64
+	if err := cbor.Unmarshal(claims[claimExp], &exp); err != nil {
+		t.Fatalf("exp: %v", err)
+	}
+	return exp
 }
 
 func inAnHour() int64 {

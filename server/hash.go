@@ -15,12 +15,10 @@ const (
 	HashSHA512 int64 = -44
 )
 
-// hashEncMode writes deterministic CBOR (RFC 8949 §4.2.1), so one hash has one
-// byte form.
+// hashEncMode writes deterministic CBOR, so one hash has onebyte form.
 var hashEncMode, _ = cbor.CoreDetEncOptions().EncMode()
 
-// Hash is a digest together with the algorithm that made it. On the wire it's
-// the CBOR pair [alg, digest].
+// On the wire it's the CBOR pair [alg, digest].
 type Hash struct {
 	Alg    int64
 	Digest []byte

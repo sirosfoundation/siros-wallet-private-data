@@ -3,20 +3,22 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
 
 	cbor "github.com/fxamacker/cbor/v2"
+	cose "github.com/veraison/go-cose"
 )
 
 const account = "alice"
@@ -48,7 +50,7 @@ func TestStepsReturnsStorageError(t *testing.T) {
 
 func TestAppendAcceptsFirstStep(t *testing.T) {
 	chain, storage := chainWith()
-	first := firstStep(t, "first")
+	first := firstStep(t)
 
 	if err := chain.Append(t.Context(), account, first); err != nil {
 		t.Fatalf("Append: %v", err)
@@ -67,9 +69,10 @@ func TestAppendAcceptsLinkedSteps(t *testing.T) {
 func TestAppendAcceptsPrevWithEitherAlgorithm(t *testing.T) {
 	for _, alg := range []int64{HashSHA384, HashSHA512} {
 		t.Run(fmt.Sprint(alg), func(t *testing.T) {
-			first := firstStep(t, "first")
+			first := firstStep(t)
 			chain, storage := chainWith(first)
-			second := pack(t, body(t, mustHashOf(t, alg, bodyOf(t, first)), "second"))
+			prev := mustHashOf(t, alg, hashInput(t, first))
+			second := signedStep(t, bodyBytes(t, prev, owner()), owner().signer())
 
 			if err := chain.Append(t.Context(), account, second); err != nil {
 				t.Fatalf("Append: %v", err)
@@ -82,10 +85,10 @@ func TestAppendAcceptsPrevWithEitherAlgorithm(t *testing.T) {
 // Writers may switch algorithms, so links of both kinds can follow each other.
 func TestAppendAcceptsAChainWhoseLinksSwitchAlgorithms(t *testing.T) {
 	chain, storage := chainWith()
-	steps := [][]byte{firstStep(t, "step-0")}
+	steps := [][]byte{firstStep(t)}
 	for i, alg := range []int64{HashSHA512, HashSHA384, HashSHA512, HashSHA384} {
-		prev := mustHashOf(t, alg, bodyOf(t, steps[i]))
-		steps = append(steps, pack(t, body(t, prev, fmt.Sprintf("step-%d", i+1))))
+		prev := mustHashOf(t, alg, hashInput(t, steps[i]))
+		steps = append(steps, signedStep(t, bodyBytes(t, prev, owner()), owner().signer()))
 	}
 
 	mustAppend(t, chain, account, steps...)
@@ -103,9 +106,33 @@ func TestAppendAcceptsStepAtSizeLimit(t *testing.T) {
 	assertStored(t, storage, account, step)
 }
 
+// The client ignores passkey fields it doesn't know, so later versions can add
+// some.
+func TestAppendAcceptsUnknownPasskeyFields(t *testing.T) {
+	chain, storage := chainWith()
+	p := newTestPasskey("p").with(func(e map[string]any) {
+		e["added_later"] = "something"
+	})
+	step := signedStep(t, bodyBytes(t, nil, p), p.signer())
+
+	if err := chain.Append(t.Context(), account, step); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	assertStored(t, storage, account, step)
+}
+
 func TestAppendRejectsInvalidSteps(t *testing.T) {
-	first := firstStep(t, "first")
-	second := nextStep(t, first, "second")
+	first := firstStep(t)
+	second := nextStep(t, first)
+	body := bodyBytes(t, nil, owner())
+	ownerSig := map[int64]any{
+		cose.HeaderLabelAlgorithm: int64(cose.AlgorithmES256),
+		cose.HeaderLabelKeyID:     owner().id,
+	}
+	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
 
 	cases := []struct {
 		name     string
@@ -129,6 +156,16 @@ func TestAppendRejectsInvalidSteps(t *testing.T) {
 			want: ErrStepUnmarshal,
 		},
 		{
+			name: "cbor null",
+			step: []byte{0xf6},
+			want: ErrStepUnmarshal,
+		},
+		{
+			name: "cbor array instead of a step",
+			step: marshal(t, []int{1, 2, 3}),
+			want: ErrStepUnmarshal,
+		},
+		{
 			name: "truncated step",
 			step: first[:len(first)-1],
 			want: ErrStepUnmarshal,
@@ -139,91 +176,244 @@ func TestAppendRejectsInvalidSteps(t *testing.T) {
 			want: ErrStepUnmarshal,
 		},
 		{
-			name: "cbor array instead of a step",
-			step: marshal(t, []int{1, 2, 3}),
+			name: "untagged step",
+			step: first[2:],
 			want: ErrStepUnmarshal,
 		},
 		{
-			name: "signatures of the wrong type",
-			step: marshal(t, map[string]any{
-				"body":       body(t, nil, "x"),
-				"signatures": "nope",
+			name: "step under the COSE_Sign1 tag",
+			step: append([]byte{0xd2}, first[2:]...),
+			want: ErrStepUnmarshal,
+		},
+		{
+			name: "no signatures",
+			step: rawStep(t, body),
+			want: ErrStepUnmarshal,
+		},
+		{
+			name: "empty signature",
+			step: rawStep(t, body, rawSignature{ownerSig, []byte{}}),
+			want: ErrStepUnmarshal,
+		},
+		{
+			name: "detached body",
+			step: rawStep(t, nil, rawSignature{ownerSig, make([]byte, 64)}),
+			want: ErrStepUnmarshal,
+		},
+		{
+			name: "signature without an alg",
+			step: rawStep(t, body, rawSignature{
+				map[int64]any{cose.HeaderLabelKeyID: owner().id},
+				make([]byte, 64),
 			}),
 			want: ErrStepUnmarshal,
 		},
 		{
-			name: "cbor null",
-			step: []byte{0xf6},
-			want: ErrStepNotEnoughSigs,
+			name: "signature with an alg that isn't allowed",
+			step: signedStep(t, body, stepSigner{
+				kid: owner().id,
+				key: p384,
+				alg: cose.AlgorithmES384,
+			}),
+			want: ErrStepUnmarshal,
 		},
 		{
-			name: "no signatures",
-			step: packWithSignatures(t, body(t, nil, "x"), nil),
-			want: ErrStepNotEnoughSigs,
+			name: "no typ",
+			step: stepWithTyp(t, nil),
+			want: ErrStepUnmarshal,
+		},
+		{
+			name: "permit typ",
+			step: stepWithTyp(t, TypPermitV1),
+			want: ErrStepUnmarshal,
+		},
+		{
+			name: "typ is a number",
+			step: stepWithTyp(t, uint64(1)),
+			want: ErrStepUnmarshal,
+		},
+		{
+			name: "typ with a version that isn't a number",
+			step: stepWithTyp(t, "application/wallet-step+cose; v=x"),
+			want: ErrStepUnmarshal,
+		},
+		{
+			name: "typ with another parameter",
+			step: stepWithTyp(t, "application/wallet-step+cose; v=1; x=2"),
+			want: ErrStepUnmarshal,
+		},
+		// Only the exact typ is accepted, even for the same version.
+		{
+			name: "same version, written differently",
+			step: stepWithTyp(t, "application/wallet-step+cose;v=1"),
+			want: ErrStepUnmarshal,
+		},
+		{
+			name: "version 0",
+			step: stepWithTyp(t, "application/wallet-step+cose; v=0"),
+			want: ErrStepUnsupportedVersion,
+		},
+		{
+			name: "version 2",
+			step: stepWithTyp(t, "application/wallet-step+cose; v=2"),
+			want: ErrStepUnsupportedVersion,
+		},
+		// go-cose refuses leading or trailing whitespace in a typ, so only the
+		// spacing inside is tested.
+		{
+			name: "version 2, with other spacing",
+			step: stepWithTyp(t, "application/wallet-step+cose ;  v=2"),
+			want: ErrStepUnsupportedVersion,
+		},
+		{
+			name:     "later step from version 2",
+			existing: [][]byte{first},
+			step:     stepWithTyp(t, "application/wallet-step+cose; v=2"),
+			want:     ErrStepUnsupportedVersion,
 		},
 		{
 			name: "body is not cbor",
-			step: pack(t, []byte{0xff}),
+			step: signedStep(t, []byte{0xff}, owner().signer()),
 			want: ErrStepBodyUnmarshal,
+		},
+		{
+			name: "body is not a map",
+			step: signedStep(t, marshal(t, []int{1}), owner().signer()),
+			want: ErrStepBodyUnmarshal,
+		},
+		// The typ carries the version now, so the old field is refused like any
+		// other unknown one.
+		{
+			name: "body with a version field",
+			step: signedStep(t, bodyWith(t, nil, func(b map[string]any) {
+				b["version"] = 1
+			}), owner().signer()),
+			want: ErrStepBodyUnmarshal,
+		},
+		{
+			name: "body with the same field twice",
+			step: signedStep(t, rawMap(t,
+				"prev", nil,
+				"prev", nil,
+				"passkeys", []any{owner().entry},
+			), owner().signer()),
+			want: ErrStepBodyUnmarshal,
+		},
+		{
+			name: "passkeys is not a list",
+			step: signedStep(t, bodyWith(t, nil, func(b map[string]any) {
+				b["passkeys"] = "nope"
+			}), owner().signer()),
+			want: ErrStepBodyUnmarshal,
+		},
+		{
+			name: "passkey entry is not a map",
+			step: signedStep(t, bodyWith(t, nil, func(b map[string]any) {
+				b["passkeys"] = []any{42}
+			}), owner().signer()),
+			want: ErrStepBodyUnmarshal,
+		},
+		{
+			name: "no passkeys field",
+			step: signedStep(t, bodyWith(t, nil, func(b map[string]any) {
+				delete(b, "passkeys")
+			}), owner().signer()),
+			want: ErrStepNoPasskeys,
+		},
+		{
+			name: "empty passkey list",
+			step: signedStep(t, bodyBytes(t, nil), owner().signer()),
+			want: ErrStepNoPasskeys,
+		},
+		{
+			name: "same passkey listed twice",
+			step: signedStep(t, bodyBytes(t, nil, owner(), owner()), owner().signer()),
+			want: ErrStepDuplicatePasskey,
 		},
 		{
 			name:     "prev of the wrong type",
 			existing: [][]byte{first},
-			step:     pack(t, body(t, "not a hash", "x")),
+			step:     signedStep(t, bodyBytes(t, "not a hash", owner()), owner().signer()),
 			want:     ErrStepBodyUnmarshal,
 		},
 		{
 			name:     "prev as a bare digest",
 			existing: [][]byte{first},
-			step:     pack(t, body(t, bodyHash(t, first).Digest, "x")),
+			step:     signedStep(t, bodyBytes(t, stepHash(t, first).Digest, owner()), owner().signer()),
 			want:     ErrStepBodyUnmarshal,
 		},
 		{
 			name:     "prev as a list of numbers",
 			existing: [][]byte{first},
-			step:     pack(t, body(t, []any{HashSHA512, numbers(bodyHash(t, first).Digest)}, "x")),
-			want:     ErrStepBodyUnmarshal,
+			step: signedStep(t, bodyBytes(t,
+				[]any{HashSHA512, numbers(stepHash(t, first).Digest)},
+				owner(),
+			), owner().signer()),
+			want: ErrStepBodyUnmarshal,
 		},
 		{
 			name:     "prev with an unsupported algorithm",
 			existing: [][]byte{first},
-			step:     pack(t, body(t, cbor.RawMessage(cborHash(t, -16, make([]byte, 32))), "x")),
-			want:     ErrHashUnsupportedAlgorithm,
+			step: signedStep(t, bodyBytes(t,
+				cbor.RawMessage(cborHash(t, -16, make([]byte, 32))),
+				owner(),
+			), owner().signer()),
+			want: ErrHashUnsupportedAlgorithm,
 		},
 		{
 			name:     "prev with the wrong length for its algorithm",
 			existing: [][]byte{first},
-			step:     pack(t, body(t, cbor.RawMessage(cborHash(t, HashSHA384, bodyHash(t, first).Digest)), "x")),
-			want:     ErrStepBodyUnmarshal,
+			step: signedStep(t, bodyBytes(t,
+				cbor.RawMessage(cborHash(t, HashSHA384, stepHash(t, first).Digest)),
+				owner(),
+			), owner().signer()),
+			want: ErrStepBodyUnmarshal,
 		},
 		{
 			name: "first step with prev",
-			step: pack(t, body(t, bodyHash(t, first), "x")),
+			step: signedStep(t, bodyBytes(t, stepHash(t, first), owner()), owner().signer()),
 			want: ErrStepIsFirstWithPrev,
 		},
 		{
 			name:     "later step without prev",
 			existing: [][]byte{first},
-			step:     firstStep(t, "again"),
+			step:     firstStep(t),
 			want:     ErrStepMissingPrev,
 		},
 		{
 			name:     "prev that matches nothing",
 			existing: [][]byte{first},
-			step:     pack(t, body(t, NewHash([]byte("elsewhere")), "x")),
+			step:     signedStep(t, bodyBytes(t, NewHash([]byte("elsewhere")), owner()), owner().signer()),
+			want:     ErrPrevMismatch,
+		},
+		// The hash covers [protected, body], not the body alone.
+		{
+			name:     "prev that hashes only the previous body",
+			existing: [][]byte{first},
+			step:     signedStep(t, bodyBytes(t, NewHash(payloadOf(t, first)), owner()), owner().signer()),
+			want:     ErrPrevMismatch,
+		},
+		// Nor the signatures, which can change without the keys.
+		{
+			name:     "prev that hashes the whole previous step",
+			existing: [][]byte{first},
+			step:     signedStep(t, bodyBytes(t, NewHash(first), owner()), owner().signer()),
 			want:     ErrPrevMismatch,
 		},
 		{
 			name:     "prev that points at an older step",
 			existing: [][]byte{first, second},
-			step:     nextStep(t, first, "fork"),
+			step:     nextStep(t, first),
 			want:     ErrPrevMismatch,
 		},
 		{
 			name:     "SHA-384 prev that points at an older step",
 			existing: [][]byte{first, second},
-			step:     pack(t, body(t, mustHashOf(t, HashSHA384, bodyOf(t, first)), "fork")),
-			want:     ErrPrevMismatch,
+			step: signedStep(t, bodyBytes(t,
+				mustHashOf(t, HashSHA384, hashInput(t, first)),
+				owner(),
+			), owner().signer()),
+			want: ErrPrevMismatch,
 		},
 		{
 			name:     "retry of the last step",
@@ -237,50 +427,6 @@ func TestAppendRejectsInvalidSteps(t *testing.T) {
 			step:     first,
 			want:     ErrStepAlreadyAppended,
 		},
-		{
-			name: "first step without a version",
-			step: pack(t, bodyWith(t, nil, "x", func(b map[string]any) {
-				delete(b, "version")
-			})),
-			want: ErrStepUnsupportedVersion,
-		},
-		{
-			name: "first step with version 0",
-			step: pack(t, bodyWith(t, nil, "x", func(b map[string]any) {
-				b["version"] = 0
-			})),
-			want: ErrStepUnsupportedVersion,
-		},
-		{
-			name: "first step with version 2",
-			step: pack(t, bodyWith(t, nil, "x", func(b map[string]any) {
-				b["version"] = 2
-			})),
-			want: ErrStepUnsupportedVersion,
-		},
-		{
-			name:     "later step with version 2, signed by the last step's passkey",
-			existing: [][]byte{first},
-			step: pack(t, bodyWith(t, bodyHash(t, first), "x", func(b map[string]any) {
-				b["version"] = 2
-			})),
-			want: ErrStepUnsupportedVersion,
-		},
-		{
-			name:     "later step without a version, signed by the last step's passkey",
-			existing: [][]byte{first},
-			step: pack(t, bodyWith(t, bodyHash(t, first), "x", func(b map[string]any) {
-				delete(b, "version")
-			})),
-			want: ErrStepUnsupportedVersion,
-		},
-		{
-			name: "version is text",
-			step: pack(t, bodyWith(t, nil, "x", func(b map[string]any) {
-				b["version"] = "1"
-			})),
-			want: ErrStepBodyUnmarshal,
-		},
 	}
 
 	for _, tc := range cases {
@@ -292,6 +438,360 @@ func TestAppendRejectsInvalidSteps(t *testing.T) {
 				t.Fatalf("got %v, want %v", err, tc.want)
 			}
 			assertStored(t, storage, account, tc.existing...)
+		})
+	}
+}
+
+// Keys come from the backend's clients, so each one gets the client's strict
+// COSE_Key checks, and a step with one bad key is refused whole.
+func TestAppendRejectsAPasskeyWithABadKey(t *testing.T) {
+	p := owner()
+	signing := signingKeyMap(&p.key.PublicKey)
+	recipient := recipientKeyMap(p.recipient)
+	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	p384Point, err := p384.PublicKey.ECDH()
+	if err != nil {
+		t.Fatalf("p-384 point: %v", err)
+	}
+	signingPoint, err := p.key.PublicKey.ECDH()
+	if err != nil {
+		t.Fatalf("p-256 point: %v", err)
+	}
+
+	cases := []struct {
+		name  string
+		field string
+		key   any // nil leaves the key out
+	}{
+		{"signing key missing", "chain_signing_key", nil},
+		{"signing key is a bare point", "chain_signing_key", signingPoint.Bytes()},
+		{"signing key is garbage", "chain_signing_key", []byte("garbage")},
+		{"signing key without an alg", "chain_signing_key", withParam(signing, keyLabelAlg, nil)},
+		{"signing key with an alg that isn't allowed", "chain_signing_key", withParam(signing, keyLabelAlg, int64(cose.AlgorithmES384))},
+		{"signing key with a recipient alg", "chain_signing_key", withParam(signing, keyLabelAlg, int64(algECDHESA256KW))},
+		{"signing key on another curve than its alg's", "chain_signing_key", ec2KeyMap(cose.AlgorithmES256, coseCurveP384, p384Point.Bytes())},
+		{"signing key on an unknown curve", "chain_signing_key", withParam(signing, keyLabelCrv, int64(8))},
+		{"signing key off its curve", "chain_signing_key", withParam(signing, keyLabelX, bytes.Repeat([]byte{1}, 32))},
+		{"signing key with a short coordinate", "chain_signing_key", withParam(signing, keyLabelX, signing[keyLabelX].([]byte)[:31])},
+		{"signing key compressed", "chain_signing_key", withParam(signing, keyLabelY, true)},
+		{"signing key carries its private part", "chain_signing_key", withParam(signing, keyLabelD, make([]byte, 32))},
+		{"signing key that isn't EC2", "chain_signing_key", withParam(signing, keyLabelKty, int64(1))},
+		{"recipient key missing", "recipient_key", nil},
+		{"recipient key is garbage", "recipient_key", []byte("garbage")},
+		{"recipient key without an alg", "recipient_key", withParam(recipient, keyLabelAlg, nil)},
+		{"recipient key with a signing alg", "recipient_key", withParam(recipient, keyLabelAlg, int64(cose.AlgorithmES256))},
+		{"recipient key off its curve", "recipient_key", withParam(recipient, keyLabelX, bytes.Repeat([]byte{1}, 48))},
+		{"recipient key compressed", "recipient_key", withParam(recipient, keyLabelY, true)},
+		{"recipient key carries its private part", "recipient_key", withParam(recipient, keyLabelD, make([]byte, 48))},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			chain, storage := chainWith()
+			listed := p.with(func(e map[string]any) {
+				if tc.key == nil {
+					delete(e, tc.field)
+				} else {
+					e[tc.field] = tc.key
+				}
+			})
+			step := signedStep(t, bodyBytes(t, nil, listed), p.signer())
+
+			err := chain.Append(t.Context(), account, step)
+			if !errors.Is(err, ErrStepBodyUnmarshal) {
+				t.Fatalf("got %v, want %v", err, ErrStepBodyUnmarshal)
+			}
+			assertStored(t, storage, account)
+		})
+	}
+}
+
+// The client refuses an entry missing any of its fields, or with one written
+// twice, so a step every client would reject isn't stored.
+func TestAppendRejectsAnIncompletePasskeyEntry(t *testing.T) {
+	p := owner()
+	fields := p.entryFields()
+	var cases []struct {
+		name  string
+		entry cbor.RawMessage
+	}
+	add := func(name string, entry []byte) {
+		cases = append(cases, struct {
+			name  string
+			entry cbor.RawMessage
+		}{name, entry})
+	}
+
+	for _, field := range []string{
+		"credential_id",
+		"prf_input",
+		"hkdf_input",
+		"chain_signing_private_key_encrypted",
+		"ecdh_private_key_encrypted",
+	} {
+		add(field+" missing", p.with(func(e map[string]any) {
+			delete(e, field)
+		}).entry)
+		add(field+" is null", p.with(func(e map[string]any) {
+			e[field] = nil
+		}).entry)
+		add(field+" is text", p.with(func(e map[string]any) {
+			e[field] = "text"
+		}).entry)
+	}
+	add("a field written twice", rawMap(t,
+		"credential_id", fields["credential_id"],
+		"credential_id", fields["credential_id"],
+		"prf_input", fields["prf_input"],
+		"hkdf_input", fields["hkdf_input"],
+		"chain_signing_key", fields["chain_signing_key"],
+		"chain_signing_private_key_encrypted", fields["chain_signing_private_key_encrypted"],
+		"recipient_key", fields["recipient_key"],
+		"ecdh_private_key_encrypted", fields["ecdh_private_key_encrypted"],
+	))
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			chain, storage := chainWith()
+			listed := *p
+			listed.entry = tc.entry
+			step := signedStep(t, bodyBytes(t, nil, &listed), p.signer())
+
+			err := chain.Append(t.Context(), account, step)
+			if !errors.Is(err, ErrStepBodyUnmarshal) {
+				t.Fatalf("got %v, want %v", err, ErrStepBodyUnmarshal)
+			}
+			assertStored(t, storage, account)
+		})
+	}
+}
+
+// Empty is not missing: the client accepts empty byte strings.
+func TestAppendAcceptsEmptyPasskeyByteFields(t *testing.T) {
+	chain, storage := chainWith()
+	p := newTestPasskey("p").with(func(e map[string]any) {
+		e["prf_input"] = []byte{}
+		e["hkdf_input"] = []byte{}
+	})
+	step := signedStep(t, bodyBytes(t, nil, p), p.signer())
+
+	if err := chain.Append(t.Context(), account, step); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	assertStored(t, storage, account, step)
+}
+
+func TestAppendChecksStepSignatures(t *testing.T) {
+	alice := newTestPasskey("alice")
+	bob := newTestPasskey("bob")
+	carol := newTestPasskey("carol")
+	stranger := newTestPasskey("stranger")
+
+	aliceOnly := chainOf(t, alice)
+	aliceAndBob := signedStep(t, bodyBytes(t, nil, alice, bob), alice.signer(), bob.signer())
+
+	toAlice := linked(t, aliceOnly, alice)
+	addBob := linked(t, aliceOnly, alice, bob)
+	addBobFirst := linked(t, aliceOnly, bob, alice)
+	fromBoth := linked(t, aliceAndBob, alice, bob)
+	dropBob := linked(t, aliceAndBob, alice)
+
+	// The same passkey, signed under the same prev, but by SHA-384, so it's a
+	// different body to copy alice's signature onto.
+	otherBody := bodyBytes(t, mustHashOf(t, HashSHA384, hashInput(t, aliceOnly)), alice)
+	copiedSig := editStep(t, signedStep(t, otherBody, alice.signer()), func(m *cose.SignMessage) {
+		m.Signatures[0].Signature = signatureOf(t, signedStep(t, toAlice, alice.signer()), 0)
+	})
+	der, err := ecdsa.SignASN1(rand.Reader, alice.key, make([]byte, 32))
+	if err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		prev []byte
+		step []byte
+		want error
+	}{
+		{
+			name: "first step signed by its passkey",
+			step: aliceOnly,
+		},
+		{
+			name: "first step signed by both its passkeys",
+			step: aliceAndBob,
+		},
+		{
+			name: "first step signed by a passkey it doesn't list",
+			step: signedStep(t, bodyBytes(t, nil, alice), stranger.signer()),
+			want: ErrStepUnknownSigner,
+		},
+		{
+			name: "first step with an extra unknown signer",
+			step: signedStep(t, bodyBytes(t, nil, alice), alice.signer(), stranger.signer()),
+			want: ErrStepUnknownSigner,
+		},
+		{
+			name: "first step signed with another key under its passkey's ID",
+			step: signedStep(t, bodyBytes(t, nil, alice), stranger.signerAs(alice.id)),
+			want: ErrStepBadSignature,
+		},
+		{
+			name: "first step signature without a kid",
+			step: signedStep(t, bodyBytes(t, nil, alice), alice.signerAs(nil)),
+			want: ErrStepUnknownSigner,
+		},
+		{
+			name: "signed by a passkey from the previous step",
+			prev: aliceOnly,
+			step: signedStep(t, toAlice, alice.signer()),
+		},
+		{
+			name: "signed by one of several trusted passkeys",
+			prev: aliceAndBob,
+			step: signedStep(t, fromBoth, bob.signer()),
+		},
+		{
+			name: "removing a passkey, signed by the one that stays",
+			prev: aliceAndBob,
+			step: signedStep(t, dropBob, alice.signer()),
+		},
+		{
+			name: "removing a passkey, signed by the one removed",
+			prev: aliceAndBob,
+			step: signedStep(t, dropBob, bob.signer()),
+		},
+		{
+			name: "adding a passkey, signed by the old and the new one",
+			prev: aliceOnly,
+			step: signedStep(t, addBob, alice.signer(), bob.signer()),
+		},
+		{
+			name: "adding a passkey listed first, signed by the old and the new one",
+			prev: aliceOnly,
+			step: signedStep(t, addBobFirst, alice.signer(), bob.signer()),
+		},
+		{
+			name: "adding a passkey that doesn't sign",
+			prev: aliceOnly,
+			step: signedStep(t, addBob, alice.signer()),
+			want: ErrStepNewPasskeyNotSigned,
+		},
+		// Every passkey must be compared, not only the first one in the list.
+		{
+			name: "adding a passkey listed first that doesn't sign",
+			prev: aliceOnly,
+			step: signedStep(t, addBobFirst, alice.signer()),
+			want: ErrStepNewPasskeyNotSigned,
+		},
+		// A passkey can't add itself without one already in the chain.
+		{
+			name: "adding a passkey, signed only by the new one",
+			prev: aliceOnly,
+			step: signedStep(t, addBob, bob.signer()),
+			want: ErrStepNotSignedByPrev,
+		},
+		{
+			name: "adding a passkey, its signature made with another key",
+			prev: aliceOnly,
+			step: signedStep(t, addBob, alice.signer(), stranger.signerAs(bob.id)),
+			want: ErrStepBadSignature,
+		},
+		{
+			name: "adding two passkeys at once",
+			prev: aliceOnly,
+			step: signedStep(t, linked(t, aliceOnly, alice, bob, carol), alice.signer(), bob.signer(), carol.signer()),
+			want: ErrStepTooManyNewPasskeys,
+		},
+		{
+			name: "an existing passkey's key changed",
+			prev: aliceOnly,
+			step: signedStep(t, linked(t, aliceOnly, newTestPasskey("alice")), alice.signer()),
+			want: ErrStepPasskeyChanged,
+		},
+		// Fields the server doesn't read are compared too.
+		{
+			name: "an existing passkey's PRF input changed",
+			prev: aliceOnly,
+			step: signedStep(t, linked(t, aliceOnly, alice.with(func(e map[string]any) {
+				e["prf_input"] = bytes.Repeat([]byte{9}, 32)
+			})), alice.signer()),
+			want: ErrStepPasskeyChanged,
+		},
+		{
+			name: "signed only by a stranger",
+			prev: aliceOnly,
+			step: signedStep(t, toAlice, stranger.signer()),
+			want: ErrStepUnknownSigner,
+		},
+		{
+			name: "extra signature from an unknown passkey",
+			prev: aliceOnly,
+			step: signedStep(t, toAlice, alice.signer(), stranger.signer()),
+			want: ErrStepUnknownSigner,
+		},
+		{
+			name: "signature without a kid",
+			prev: aliceOnly,
+			step: signedStep(t, toAlice, alice.signer(), alice.signerAs(nil)),
+			want: ErrStepUnknownSigner,
+		},
+		{
+			name: "stranger signing under a trusted credential ID",
+			prev: aliceOnly,
+			step: signedStep(t, toAlice, stranger.signerAs(alice.id)),
+			want: ErrStepBadSignature,
+		},
+		{
+			name: "trusted signature copied from another step",
+			prev: aliceOnly,
+			step: copiedSig,
+			want: ErrStepBadSignature,
+		},
+		{
+			name: "signature in DER instead of r and s",
+			prev: aliceOnly,
+			step: withSignature(t, signedStep(t, toAlice, alice.signer()), 0, der),
+			want: ErrStepBadSignature,
+		},
+		{
+			name: "signature one byte short",
+			prev: aliceOnly,
+			step: withSignature(t, signedStep(t, toAlice, alice.signer()), 0,
+				signatureOf(t, signedStep(t, toAlice, alice.signer()), 0)[:63]),
+			want: ErrStepBadSignature,
+		},
+		{
+			name: "one good and one bad signature from trusted passkeys",
+			prev: aliceAndBob,
+			step: withSignature(t, signedStep(t, fromBoth, alice.signer(), bob.signer()), 1, make([]byte, 64)),
+			want: ErrStepBadSignature,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var existing [][]byte
+			if tc.prev != nil {
+				existing = [][]byte{tc.prev}
+			}
+			chain, storage := chainWith(existing...)
+
+			err := chain.Append(t.Context(), account, tc.step)
+			if tc.want == nil {
+				if err != nil {
+					t.Fatalf("Append: %v", err)
+				}
+				assertStored(t, storage, account, append(existing, tc.step)...)
+				return
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			assertStored(t, storage, account, existing...)
 		})
 	}
 }
@@ -320,12 +820,12 @@ func TestAppendKeepsAccountsSeparate(t *testing.T) {
 	alice := linkedSteps(t, 2)
 	mustAppend(t, chain, "alice", alice...)
 
-	err := chain.Append(t.Context(), "bob", nextStep(t, alice[1], "bob"))
+	err := chain.Append(t.Context(), "bob", nextStep(t, alice[1]))
 	if !errors.Is(err, ErrStepIsFirstWithPrev) {
 		t.Fatalf("got %v, want %v", err, ErrStepIsFirstWithPrev)
 	}
 
-	bob := firstStep(t, "bob")
+	bob := firstStep(t)
 	if err := chain.Append(t.Context(), "bob", bob); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
@@ -339,7 +839,7 @@ func TestAppendReportsStorageReadFailure(t *testing.T) {
 	storage := &brokenStorage{stepsErr: storageErr}
 	chain := NewTrustedPasskeyChain(storage, slog.New(slog.DiscardHandler))
 
-	err := chain.Append(t.Context(), account, firstStep(t, "first"))
+	err := chain.Append(t.Context(), account, firstStep(t))
 	if !errors.Is(err, ErrCouldntGetSteps) || !errors.Is(err, storageErr) {
 		t.Fatalf("got %v, want %v wrapping %v", err, ErrCouldntGetSteps, storageErr)
 	}
@@ -358,7 +858,7 @@ func TestAppendReportsStorageWriteFailure(t *testing.T) {
 		slog.New(slog.DiscardHandler),
 	)
 
-	err := chain.Append(t.Context(), account, firstStep(t, "first"))
+	err := chain.Append(t.Context(), account, firstStep(t))
 	if !errors.Is(err, storageErr) {
 		t.Fatalf("got %v, want %v", err, storageErr)
 	}
@@ -368,27 +868,48 @@ func TestAppendReportsStorageWriteFailure(t *testing.T) {
 }
 
 func TestAppendReportsCorruptStoredStep(t *testing.T) {
-	corrupt := []byte("not a step")
-	chain, storage := chainWith(corrupt)
+	brokenKey := owner().with(func(e map[string]any) {
+		e["chain_signing_key"] = []byte("garbage")
+	})
+	unreadableBody := signedStep(t, []byte{0xff}, owner().signer())
+	listsABrokenKey := signedStep(t, bodyBytes(t, nil, brokenKey), owner().signer())
 
-	err := chain.Append(t.Context(), account, pack(t, body(t, NewHash([]byte("elsewhere")), "x")))
-	if !errors.Is(err, ErrStoredStepCorrupt) {
-		t.Fatalf("got %v, want %v", err, ErrStoredStepCorrupt)
+	cases := []struct {
+		name   string
+		stored []byte
+		prev   Hash
+	}{
+		{"not a step", []byte("not a step"), NewHash([]byte("elsewhere"))},
+		{"body isn't readable", unreadableBody, stepHash(t, unreadableBody)},
+		{"lists a broken key", listsABrokenKey, stepHash(t, listsABrokenKey)},
 	}
-	if status := statusOf(err); status != http.StatusInternalServerError {
-		t.Fatalf("got status %d, want 500", status)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			chain, storage := chainWith(tc.stored)
+			step := signedStep(t, bodyBytes(t, tc.prev, owner()), owner().signer())
+
+			err := chain.Append(t.Context(), account, step)
+			if !errors.Is(err, ErrStoredStepCorrupt) {
+				t.Fatalf("got %v, want %v", err, ErrStoredStepCorrupt)
+			}
+			if status := statusOf(err); status != http.StatusInternalServerError {
+				t.Fatalf("got status %d, want 500", status)
+			}
+			assertStored(t, storage, account, tc.stored)
+		})
 	}
-	assertStored(t, storage, account, corrupt)
 }
 
 func TestAppendLetsOnlyOneConcurrentWriterWin(t *testing.T) {
 	const writers = 50
-	first := firstStep(t, "first")
+	first := firstStep(t)
 	chain, storage := chainWith(first)
 
+	// Signatures are randomized, so the candidates differ even with one body.
 	candidates := make([][]byte, writers)
 	for i := range writers {
-		candidates[i] = nextStep(t, first, fmt.Sprintf("writer-%d", i))
+		candidates[i] = nextStep(t, first)
 	}
 
 	errs := make([]error, writers)
@@ -426,14 +947,14 @@ func TestAppendLetsOnlyOneConcurrentWriterWin(t *testing.T) {
 
 func TestAppendNeverForksUnderContention(t *testing.T) {
 	const writers, length = 8, 40
-	chain, storage := chainWith(firstStep(t, "first"))
+	chain, storage := chainWith(firstStep(t))
 
 	var wg sync.WaitGroup
 	for w := range writers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for i := 0; ; i++ {
+			for {
 				steps, err := chain.Steps(t.Context(), account)
 				if err != nil {
 					t.Errorf("writer %d: Steps: %v", w, err)
@@ -442,7 +963,7 @@ func TestAppendNeverForksUnderContention(t *testing.T) {
 				if len(steps) >= length {
 					return
 				}
-				step, err := buildNext(steps[len(steps)-1], fmt.Sprintf("w%d-%d", w, i))
+				step, err := buildNext(steps[len(steps)-1])
 				if err != nil {
 					t.Errorf("writer %d: build step: %v", w, err)
 					return
@@ -494,139 +1015,6 @@ func TestAppendHandlesManyAccountsConcurrently(t *testing.T) {
 	}
 }
 
-func TestAppendChecksSignaturesAgainstPreviousStep(t *testing.T) {
-	alice := newTestPasskey("alice")
-	bob := newTestPasskey("bob")
-	stranger := newTestPasskey("stranger")
-
-	aliceOnly := signed(t, passkeysBody(t, nil, alice), alice)
-	aliceAndBob := signed(t, passkeysBody(t, nil, alice, bob), alice)
-	garbageKey := firstStepWithKey(t, alice.id, []byte("not a key"))
-	offCurveKey := firstStepWithKey(t, alice.id, append([]byte{4}, make([]byte, 64)...))
-
-	toAlice := linkedBody(t, aliceOnly, alice)
-	toStranger := linkedBody(t, aliceOnly, stranger)
-	fromBoth := linkedBody(t, aliceAndBob, alice, bob)
-
-	cases := []struct {
-		name string
-		prev []byte
-		step []byte
-		want error
-	}{
-		{
-			name: "first step is not checked",
-			step: packWithSignatures(t, passkeysBody(t, nil, stranger), []Signature{
-				{CredentialId: stranger.id, Sig: make([]byte, 64)},
-			}),
-		},
-		{
-			name: "signed by a passkey from the previous step",
-			prev: aliceOnly,
-			step: signed(t, toAlice, alice),
-		},
-		{
-			name: "adding a passkey, signed by the old and the new one",
-			prev: aliceOnly,
-			step: signed(t, linkedBody(t, aliceOnly, alice, bob), alice, bob),
-		},
-		{
-			name: "signed by one of several trusted passkeys",
-			prev: aliceAndBob,
-			step: signed(t, fromBoth, bob),
-		},
-		{
-			name: "extra signature from an unknown passkey",
-			prev: aliceOnly,
-			step: signed(t, toAlice, alice, stranger),
-		},
-		{
-			name: "signed only by a stranger",
-			prev: aliceOnly,
-			step: signed(t, toStranger, stranger),
-			want: ErrStepNotSignedByPrev,
-		},
-		{
-			name: "stranger signing under a trusted credential ID",
-			prev: aliceOnly,
-			step: packWithSignatures(t, toStranger, []Signature{
-				{CredentialId: alice.id, Sig: stranger.sign(toStranger).Sig},
-			}),
-			want: ErrStepBadSignature,
-		},
-		{
-			name: "trusted signature copied from another step",
-			prev: aliceOnly,
-			step: packWithSignatures(t, toStranger, []Signature{alice.sign(toAlice)}),
-			want: ErrStepBadSignature,
-		},
-		{
-			name: "signature in DER instead of r and s",
-			prev: aliceOnly,
-			step: packWithSignatures(t, toAlice, []Signature{alice.signDER(toAlice)}),
-			want: ErrStepBadSignature,
-		},
-		{
-			name: "signature one byte short",
-			prev: aliceOnly,
-			step: packWithSignatures(t, toAlice, []Signature{
-				{CredentialId: alice.id, Sig: alice.sign(toAlice).Sig[:63]},
-			}),
-			want: ErrStepBadSignature,
-		},
-		{
-			name: "empty signature",
-			prev: aliceOnly,
-			step: packWithSignatures(t, toAlice, []Signature{{CredentialId: alice.id}}),
-			want: ErrStepBadSignature,
-		},
-		{
-			name: "one good and one bad signature from trusted passkeys",
-			prev: aliceAndBob,
-			step: packWithSignatures(t, fromBoth, []Signature{
-				alice.sign(fromBoth),
-				{CredentialId: bob.id, Sig: make([]byte, 64)},
-			}),
-			want: ErrStepBadSignature,
-		},
-		{
-			name: "previous step lists a key that isn't a key",
-			prev: garbageKey,
-			step: signed(t, linkedBody(t, garbageKey, alice), alice),
-			want: ErrStepBadSignature,
-		},
-		{
-			name: "previous step lists a key that isn't on the curve",
-			prev: offCurveKey,
-			step: signed(t, linkedBody(t, offCurveKey, alice), alice),
-			want: ErrStepBadSignature,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			var existing [][]byte
-			if tc.prev != nil {
-				existing = [][]byte{tc.prev}
-			}
-			chain, storage := chainWith(existing...)
-
-			err := chain.Append(t.Context(), account, tc.step)
-			if tc.want == nil {
-				if err != nil {
-					t.Fatalf("Append: %v", err)
-				}
-				assertStored(t, storage, account, append(existing, tc.step)...)
-				return
-			}
-			if !errors.Is(err, tc.want) {
-				t.Fatalf("got %v, want %v", err, tc.want)
-			}
-			assertStored(t, storage, account, existing...)
-		})
-	}
-}
-
 func TestMapError(t *testing.T) {
 	cases := []struct {
 		err        error
@@ -644,6 +1032,12 @@ func TestMapError(t *testing.T) {
 		{ErrStepMissingPrev, http.StatusBadRequest, "step_missing_prev"},
 		{ErrStepNotSignedByPrev, http.StatusBadRequest, "step_not_signed_by_prev"},
 		{ErrStepBadSignature, http.StatusBadRequest, "step_bad_signature"},
+		{ErrStepNoPasskeys, http.StatusBadRequest, "step_no_passkeys"},
+		{ErrStepDuplicatePasskey, http.StatusBadRequest, "step_duplicate_passkey"},
+		{ErrStepPasskeyChanged, http.StatusBadRequest, "step_passkey_changed"},
+		{ErrStepTooManyNewPasskeys, http.StatusBadRequest, "step_too_many_new_passkeys"},
+		{ErrStepUnknownSigner, http.StatusBadRequest, "step_unknown_signer"},
+		{ErrStepNewPasskeyNotSigned, http.StatusBadRequest, "step_new_passkey_not_signed"},
 		{ErrUnauthorized, http.StatusUnauthorized, "unauthorized"},
 		{ErrMethodNotAllowed, http.StatusMethodNotAllowed, "method_not_allowed"},
 		{ErrStoredStepCorrupt, http.StatusInternalServerError, "internal_error"},
@@ -719,8 +1113,8 @@ func TestWriteErrorHidesServerErrorDetails(t *testing.T) {
 // Client input must never panic, never change the chain when rejected,
 // and never be reported as a server error.
 func FuzzAppend(f *testing.F) {
-	first := firstStep(f, "first")
-	f.Add(nextStep(f, first, "next"))
+	first := firstStep(f)
+	f.Add(nextStep(f, first))
 	f.Add(first)
 	f.Add([]byte{})
 	f.Add([]byte{0xf6})
@@ -835,21 +1229,17 @@ func assertStored(
 func assertLinked(t testing.TB, steps [][]byte) {
 	t.Helper()
 	for i, step := range steps {
-		var packed PackedStep
-		if err := cbor.Unmarshal(step, &packed); err != nil {
-			t.Fatalf("step %d: %v", i, err)
-		}
-		var parsed ParsedStepBody
-		if err := cbor.Unmarshal(packed.Body, &parsed); err != nil {
+		var body ParsedStepBody
+		if err := cbor.Unmarshal(payloadOf(t, step), &body); err != nil {
 			t.Fatalf("step %d body: %v", i, err)
 		}
 		if i == 0 {
-			if parsed.Prev != nil {
+			if body.Prev != nil {
 				t.Fatalf("first step has prev")
 			}
 			continue
 		}
-		if parsed.Prev == nil || !parsed.Prev.Matches(bodyOf(t, steps[i-1])) {
+		if body.Prev == nil || !body.Prev.Matches(hashInput(t, steps[i-1])) {
 			t.Fatalf("step %d does not link to step %d", i, i-1)
 		}
 	}
@@ -857,111 +1247,290 @@ func assertLinked(t testing.TB, steps [][]byte) {
 
 func linkedSteps(t testing.TB, n int) [][]byte {
 	t.Helper()
-	steps := [][]byte{firstStep(t, "step-0")}
+	steps := [][]byte{firstStep(t)}
 	for i := 1; i < n; i++ {
-		steps = append(steps, nextStep(t, steps[i-1], fmt.Sprintf("step-%d", i)))
+		steps = append(steps, nextStep(t, steps[i-1]))
 	}
 	return steps
 }
 
-func firstStep(t testing.TB, label string) []byte {
+// firstStep lists and is signed by owner. Signatures are randomized, so two
+// calls give different steps.
+func firstStep(t testing.TB) []byte {
 	t.Helper()
-	return pack(t, body(t, nil, label))
+	return chainOf(t, owner())
 }
 
-func nextStep(t testing.TB, prev []byte, label string) []byte {
+// chainOf is a first step trusting only p.
+func chainOf(t testing.TB, p *testPasskey) []byte {
 	t.Helper()
-	step, err := buildNext(prev, label)
+	return signedStep(t, bodyBytes(t, nil, p), p.signer())
+}
+
+func nextStep(t testing.TB, prev []byte) []byte {
+	t.Helper()
+	step, err := buildNext(prev)
 	if err != nil {
 		t.Fatalf("build step: %v", err)
 	}
 	return step
 }
 
-// Safe to call from goroutines, unlike the helpers that take a testing.TB.
-func buildNext(prev []byte, label string) ([]byte, error) {
-	var packed PackedStep
-	if err := cbor.Unmarshal(prev, &packed); err != nil {
-		return nil, err
-	}
-	nextBody, err := cbor.Marshal(bodyMap(NewHash(packed.Body), label))
+// buildNext links a step listing owner to prev. Safe to call from
+// goroutines, unlike the helpers that take a testing.TB.
+func buildNext(prev []byte) ([]byte, error) {
+	input, err := stepHashInputOf(prev)
 	if err != nil {
 		return nil, err
 	}
-	return cbor.Marshal(PackedStep{
-		Body:       nextBody,
-		Signatures: []Signature{owner().sign(nextBody)},
-	})
+	body, err := testEncMode.Marshal(bodyFields(NewHash(input), owner()))
+	if err != nil {
+		return nil, err
+	}
+	return buildStep(body, owner().signer())
 }
 
+// stepOfSize pads a valid first step to exactly size bytes, in its
+// unprotected header, which isn't signed or read.
 func stepOfSize(t testing.TB, size int) []byte {
 	t.Helper()
-	b := body(t, nil, "sized")
-	for pad := size; pad >= 0; pad-- {
-		step := packWithSignatures(t, b, []Signature{
-			{CredentialId: []byte("cred"), Sig: make([]byte, pad)},
+	step := firstStep(t)
+	for n := max(0, size-len(step)-16); n <= size-len(step); n++ {
+		padded := editStep(t, step, func(m *cose.SignMessage) {
+			m.Headers.Unprotected = cose.UnprotectedHeader{padLabel: make([]byte, n)}
+			m.Headers.RawUnprotected = nil
 		})
-		if len(step) == size {
-			return step
+		if len(padded) == size {
+			return padded
 		}
 	}
 	t.Fatalf("could not build a step of %d bytes", size)
 	return nil
 }
 
-func bodyHash(t testing.TB, step []byte) Hash {
+// padLabel is a private-use header label for padding.
+const padLabel int64 = -65540
+
+// linked is a body listing passkeys, linked to prev.
+func linked(t testing.TB, prev []byte, listed ...*testPasskey) []byte {
 	t.Helper()
-	return NewHash(bodyOf(t, step))
+	return bodyBytes(t, stepHash(t, prev), listed...)
 }
 
-func bodyOf(t testing.TB, step []byte) []byte {
+func bodyBytes(t testing.TB, prev any, listed ...*testPasskey) []byte {
 	t.Helper()
-	var packed PackedStep
-	if err := cbor.Unmarshal(step, &packed); err != nil {
-		t.Fatalf("unmarshal step: %v", err)
-	}
-	return packed.Body
+	return marshal(t, bodyFields(prev, listed...))
 }
 
-func body(t testing.TB, prev any, label string) []byte {
+// bodyWith is bodyBytes listing owner, with change applied to the fields
+// before encoding.
+func bodyWith(t testing.TB, prev any, change func(map[string]any)) []byte {
 	t.Helper()
-	return marshal(t, bodyMap(prev, label))
-}
-
-func bodyMap(prev any, label string) map[string]any {
-	return map[string]any{
-		"version": 1,
-		"prev":    prev,
-		"passkeys": []any{
-			owner().entry(),
-			map[string]any{"credential_id": []byte(label)},
-		},
-	}
-}
-
-// Like body, with change applied to the fields before encoding.
-func bodyWith(t testing.TB, prev any, label string, change func(map[string]any)) []byte {
-	t.Helper()
-	fields := bodyMap(prev, label)
+	fields := bodyFields(prev, owner())
 	change(fields)
 	return marshal(t, fields)
 }
 
-func pack(t testing.TB, body []byte) []byte {
-	t.Helper()
-	return packWithSignatures(t, body, []Signature{owner().sign(body)})
+// bodyFields are a step body's fields, as the client writes them.
+func bodyFields(prev any, listed ...*testPasskey) map[string]any {
+	entries := make([]any, len(listed))
+	for i, p := range listed {
+		entries[i] = p.entry
+	}
+	return map[string]any{"prev": prev, "passkeys": entries}
 }
 
-func packWithSignatures(t testing.TB, body []byte, sigs []Signature) []byte {
+func stepHash(t testing.TB, step []byte) Hash {
 	t.Helper()
-	return marshal(t, PackedStep{Body: body, Signatures: sigs})
+	return NewHash(hashInput(t, step))
 }
+
+func hashInput(t testing.TB, step []byte) []byte {
+	t.Helper()
+	input, err := stepHashInputOf(step)
+	if err != nil {
+		t.Fatalf("step hash input: %v", err)
+	}
+	return input
+}
+
+// stepHashInputOf is what a step's hash covers: [protected, body]. Written
+// out here rather than with the server's helper, so the tests pin it.
+func stepHashInputOf(step []byte) ([]byte, error) {
+	var msg cose.SignMessage
+	if err := cbor.Unmarshal(step, &msg); err != nil {
+		return nil, err
+	}
+	var protected []byte
+	if err := cbor.Unmarshal(msg.Headers.RawProtected, &protected); err != nil {
+		return nil, err
+	}
+	return testEncMode.Marshal([]any{protected, msg.Payload})
+}
+
+func payloadOf(t testing.TB, step []byte) []byte {
+	t.Helper()
+	return parseStep(t, step).Payload
+}
+
+func signatureOf(t testing.TB, step []byte, i int) []byte {
+	t.Helper()
+	return parseStep(t, step).Signatures[i].Signature
+}
+
+// withSignature replaces signature i with sig, leaving everything it covers
+// as it was.
+func withSignature(t testing.TB, step []byte, i int, sig []byte) []byte {
+	t.Helper()
+	return editStep(t, step, func(m *cose.SignMessage) {
+		m.Signatures[i].Signature = sig
+	})
+}
+
+func parseStep(t testing.TB, step []byte) *cose.SignMessage {
+	t.Helper()
+	var msg cose.SignMessage
+	if err := cbor.Unmarshal(step, &msg); err != nil {
+		t.Fatalf("parse step: %v", err)
+	}
+	return &msg
+}
+
+// editStep re-encodes a step after edit. The raw headers are reused unless
+// edit clears them, so signatures still cover them.
+func editStep(t testing.TB, step []byte, edit func(*cose.SignMessage)) []byte {
+	t.Helper()
+	msg := parseStep(t, step)
+	edit(msg)
+	data, err := msg.MarshalCBOR()
+	if err != nil {
+		t.Fatalf("encode step: %v", err)
+	}
+	return data
+}
+
+// stepSigner is one signature to put on a step.
+type stepSigner struct {
+	kid []byte // nil leaves out the kid header
+	key *ecdsa.PrivateKey
+	alg cose.Algorithm
+}
+
+func signedStep(t testing.TB, body []byte, signers ...stepSigner) []byte {
+	t.Helper()
+	step, err := buildStep(body, signers...)
+	if err != nil {
+		t.Fatalf("build step: %v", err)
+	}
+	return step
+}
+
+// stepWithTyp is a valid first step with typ as its typ, or none for nil.
+func stepWithTyp(t testing.TB, typ any) []byte {
+	t.Helper()
+	protected := cose.ProtectedHeader{}
+	if typ != nil {
+		protected[cose.HeaderLabelType] = typ
+	}
+	step, err := buildStepWith(protected, bodyBytes(t, nil, owner()), owner().signer())
+	if err != nil {
+		t.Fatalf("build step: %v", err)
+	}
+	return step
+}
+
+// buildStep signs body as a tagged COSE_Sign, the way the client does: typ
+// outside, alg and kid in each signature's protected header.
+func buildStep(body []byte, signers ...stepSigner) ([]byte, error) {
+	protected := cose.ProtectedHeader{cose.HeaderLabelType: TypStepV1}
+	return buildStepWith(protected, body, signers...)
+}
+
+func buildStepWith(
+	protected cose.ProtectedHeader,
+	body []byte,
+	signers ...stepSigner,
+) ([]byte, error) {
+	msg := cose.NewSignMessage()
+	msg.Headers.Protected = protected
+	msg.Payload = body
+
+	coseSigners := make([]cose.Signer, len(signers))
+	for i, s := range signers {
+		signer, err := cose.NewSigner(s.alg, s.key)
+		if err != nil {
+			return nil, err
+		}
+		sig := cose.NewSignature()
+		sig.Headers.Protected.SetAlgorithm(s.alg)
+		if s.kid != nil {
+			sig.Headers.Protected[cose.HeaderLabelKeyID] = s.kid
+		}
+		msg.Signatures = append(msg.Signatures, sig)
+		coseSigners[i] = signer
+	}
+
+	if err := msg.Sign(rand.Reader, nil, coseSigners...); err != nil {
+		return nil, err
+	}
+	return msg.MarshalCBOR()
+}
+
+// rawSignature is a COSE_Signature as given, so tests can write ones go-cose
+// refuses to.
+type rawSignature struct {
+	protected map[int64]any
+	signature []byte
+}
+
+// rawStep writes a tagged COSE_Sign with the step typ from parts as given,
+// without signing. A nil payload is detached.
+func rawStep(t testing.TB, payload any, sigs ...rawSignature) []byte {
+	t.Helper()
+	signatures := make([]any, len(sigs))
+	for i, s := range sigs {
+		signatures[i] = []any{marshal(t, s.protected), map[int64]any{}, s.signature}
+	}
+	return marshal(t, cbor.Tag{Number: 98, Content: []any{
+		marshal(t, map[int64]any{typLabel: TypStepV1}),
+		map[int64]any{},
+		payload,
+		signatures,
+	}})
+}
+
+// rawMap writes a CBOR map of the key, value pairs in order, so tests can
+// repeat a key.
+func rawMap(t testing.TB, pairs ...any) []byte {
+	t.Helper()
+	if len(pairs)%2 != 0 || len(pairs)/2 > 23 {
+		t.Fatal("rawMap: want up to 23 key, value pairs")
+	}
+	out := []byte{0xa0 | byte(len(pairs)/2)}
+	for _, item := range pairs {
+		out = append(out, marshal(t, item)...)
+	}
+	return out
+}
+
+// testEncMode writes deterministic CBOR, so a passkey entry is the same
+// bytes every time it's listed.
+var testEncMode, _ = cbor.CoreDetEncOptions().EncMode()
 
 func marshal(t testing.TB, v any) []byte {
 	t.Helper()
-	data, err := cbor.Marshal(v)
+	data, err := testEncMode.Marshal(v)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
+	}
+	return data
+}
+
+// encode is marshal for setup code without a testing.TB: it panics.
+func encode(v any) []byte {
+	data, err := testEncMode.Marshal(v)
+	if err != nil {
+		panic(err)
 	}
 	return data
 }
@@ -979,10 +1548,15 @@ func request(accept string) *http.Request {
 	return r
 }
 
+// testPasskey is a passkey as a step lists it, with the private key to sign
+// steps and permits.
 type testPasskey struct {
-	id     []byte
-	key    *ecdsa.PrivateKey
-	public []byte
+	id        []byte
+	key       *ecdsa.PrivateKey
+	recipient *ecdh.PublicKey
+	// entry is encoded once, so it's the same bytes in every step, as the
+	// client's are.
+	entry cbor.RawMessage
 }
 
 // Every step built by the generic helpers lists and is signed by this passkey.
@@ -994,72 +1568,77 @@ func newTestPasskey(name string) *testPasskey {
 	if err != nil {
 		panic(err)
 	}
-	public, err := key.PublicKey.ECDH()
+	recipient, err := ecdh.P384().GenerateKey(rand.Reader)
 	if err != nil {
 		panic(err)
 	}
-	return &testPasskey{id: []byte(name), key: key, public: public.Bytes()}
+	p := &testPasskey{id: []byte(name), key: key, recipient: recipient.PublicKey()}
+	p.entry = encode(p.entryFields())
+	return p
 }
 
-func (p *testPasskey) entry() map[string]any {
-	return map[string]any{"credential_id": p.id, "chain_signing_public_key": p.public}
+// entryFields are the fields the client writes for a passkey.
+func (p *testPasskey) entryFields() map[string]any {
+	return map[string]any{
+		"credential_id":                       p.id,
+		"prf_input":                           bytes.Repeat([]byte{1}, 32),
+		"hkdf_input":                          bytes.Repeat([]byte{2}, 32),
+		"chain_signing_key":                   signingKeyMap(&p.key.PublicKey),
+		"chain_signing_private_key_encrypted": []byte("encrypted"),
+		"recipient_key":                       recipientKeyMap(p.recipient),
+		"ecdh_private_key_encrypted":          []byte("encrypted"),
+	}
 }
 
-// Signs in the r‖s format that Rust and WebCrypto produce, over the step
-// label and the body, like the Rust client.
-func (p *testPasskey) sign(body []byte) Signature {
-	hash := sha256.Sum256(append(append([]byte{}, StepSignLabel...), body...))
-	r, s, err := ecdsa.Sign(rand.Reader, p.key, hash[:])
+// with is p listed with change applied to its entry. It signs with p's key.
+func (p *testPasskey) with(change func(map[string]any)) *testPasskey {
+	fields := p.entryFields()
+	change(fields)
+	changed := *p
+	changed.entry = encode(fields)
+	return &changed
+}
+
+func (p *testPasskey) signer() stepSigner {
+	return p.signerAs(p.id)
+}
+
+// signerAs signs with p's key under another ID, or none for nil.
+func (p *testPasskey) signerAs(id []byte) stepSigner {
+	return stepSigner{kid: id, key: p.key, alg: cose.AlgorithmES256}
+}
+
+func signingKeyMap(public *ecdsa.PublicKey) map[int64]any {
+	point, err := public.ECDH()
 	if err != nil {
 		panic(err)
 	}
-	sig := make([]byte, 64)
-	r.FillBytes(sig[:32])
-	s.FillBytes(sig[32:])
-	return Signature{CredentialId: p.id, Sig: sig}
+	return ec2KeyMap(cose.AlgorithmES256, coseCurveP256, point.Bytes())
 }
 
-func (p *testPasskey) signDER(body []byte) Signature {
-	hash := sha256.Sum256(append(append([]byte{}, StepSignLabel...), body...))
-	sig, err := ecdsa.SignASN1(rand.Reader, p.key, hash[:])
-	if err != nil {
-		panic(err)
+func recipientKeyMap(public *ecdh.PublicKey) map[int64]any {
+	return ec2KeyMap(algECDHESA256KW, coseCurveP384, public.Bytes())
+}
+
+// ec2KeyMap is a COSE_Key for an uncompressed point, as the client writes one.
+func ec2KeyMap(alg cose.Algorithm, curve int64, point []byte) map[int64]any {
+	size := (len(point) - 1) / 2
+	return map[int64]any{
+		keyLabelKty: keyTypeEC2,
+		keyLabelAlg: int64(alg),
+		keyLabelCrv: curve,
+		keyLabelX:   point[1 : 1+size],
+		keyLabelY:   point[1+size:],
 	}
-	return Signature{CredentialId: p.id, Sig: sig}
 }
 
-func passkeysBody(t testing.TB, prev any, listed ...*testPasskey) []byte {
-	t.Helper()
-	entries := make([]any, len(listed))
-	for i, p := range listed {
-		entries[i] = p.entry()
+// withParam is a copy of key with label set to value, or left out for nil.
+func withParam(key map[int64]any, label int64, value any) map[int64]any {
+	changed := maps.Clone(key)
+	if value == nil {
+		delete(changed, label)
+	} else {
+		changed[label] = value
 	}
-	return marshal(t, map[string]any{"version": 1, "prev": prev, "passkeys": entries})
-}
-
-func linkedBody(t testing.TB, prev []byte, listed ...*testPasskey) []byte {
-	t.Helper()
-	return passkeysBody(t, bodyHash(t, prev), listed...)
-}
-
-func signed(t testing.TB, body []byte, signers ...*testPasskey) []byte {
-	t.Helper()
-	sigs := make([]Signature, len(signers))
-	for i, p := range signers {
-		sigs[i] = p.sign(body)
-	}
-	return packWithSignatures(t, body, sigs)
-}
-
-// First steps aren't checked, so this can store any key.
-func firstStepWithKey(t testing.TB, id, key []byte) []byte {
-	t.Helper()
-	b := marshal(t, map[string]any{
-		"version": 1,
-		"prev":    nil,
-		"passkeys": []any{
-			map[string]any{"credential_id": id, "chain_signing_public_key": key},
-		},
-	})
-	return packWithSignatures(t, b, []Signature{{CredentialId: id, Sig: make([]byte, 64)}})
+	return changed
 }
