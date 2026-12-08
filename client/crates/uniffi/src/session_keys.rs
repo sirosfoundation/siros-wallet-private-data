@@ -1,8 +1,9 @@
 use siros_wallet_private_data::{
 	hash::Hash,
+	cose::keys::Key,
 	session_keys::{
 		Error,
-		keys::{self, Keys},
+		keys::{Keys},
 		permit::{Permit, PermitData},
 		recipients,
 		signature::{sign, verify},
@@ -76,13 +77,27 @@ impl SessionKeys {
 	}
 
 	/// The session's signing key.
-	pub fn signing_public_key(&self) -> Vec<u8> {
-		self.inner.signing_public_key().to_vec()
+	pub fn signing_key(&self) -> Result<Vec<u8>, UniffiError> {
+		Ok(
+			self
+				.inner
+				.signing_key()?
+				.public()
+				.bytes()
+				.to_vec()
+		)
 	}
 
-	/// The session's ECDH key.
-	pub fn ecdh_public_key(&self) -> Vec<u8> {
-		self.inner.ecdh_public_key().to_vec()
+	/// The session's recipient key.
+	pub fn recipient_key(&self) -> Result<Vec<u8>, UniffiError> {
+		Ok(
+			self
+				.inner
+				.recipient_key()?
+				.public()
+				.bytes()
+				.to_vec()
+		)
 	}
 
 	/// Serialize the session keys. Useful for storage.
