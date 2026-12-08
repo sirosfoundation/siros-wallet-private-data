@@ -206,6 +206,15 @@ func (c *TrustedPasskeyChain) Append(
 			return ErrStoredStepCorrupt
 		}
 
+		// a passkey in both steps must have the same Raw bytes
+		for _, key := range prevKeys {
+			for _, k := range passkeys {
+				if bytes.Equal(key.CredentialID, k.CredentialID) && !bytes.Equal(key.Raw, k.Raw) {
+					return ErrStepPasskeyChanged
+				}
+			}
+		}
+
 		// it must also be signed by a key from prev step
 		sigs := coseSign.Signatures
 

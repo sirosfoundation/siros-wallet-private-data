@@ -26,6 +26,7 @@ var (
 	ErrStepNoPasskeys         = errors.New("step has no passkeys")
 	ErrStepDuplicatePasskey   = errors.New("step has duplicate passkey")
 	ErrStepUnreadable         = errors.New("step unreadable")
+	ErrStepPasskeyChanged     = errors.New("step passkey changed")
 )
 
 // Session permit client errors
@@ -89,6 +90,7 @@ var errorResponses = []struct {
 	{ErrStepUnreadable, http.StatusBadRequest, "step_unreadable"},
 	{ErrStepNoPasskeys, http.StatusBadRequest, "step_no_passkeys"},
 	{ErrStepDuplicatePasskey, http.StatusBadRequest, "step_duplicate_passkey"},
+	{ErrStepPasskeyChanged, http.StatusBadRequest, "step_passkey_changed"},
 	{ErrPermitTooLarge, http.StatusRequestEntityTooLarge, "permit_too_large"},
 	{ErrPermitUnmarshal, http.StatusBadRequest, "permit_unreadable"},
 	{ErrPermitDataUnmarshal, http.StatusBadRequest, "permit_data_unreadable"},
