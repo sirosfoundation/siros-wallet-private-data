@@ -1,4 +1,5 @@
 use js_sys::Uint8Array;
+use siros_wallet_private_data::cose::keys::Key;
 use siros_wallet_private_data::hash::Hash;
 use siros_wallet_private_data::session_keys::{
 	Error,
@@ -74,14 +75,11 @@ impl SessionKeys {
 	) -> Result<Vec<u8>, JsValue> {
 		let crypto = web_crypto()?;
 
-		let res = self.inner.decrypt(
-			&crypto,
-			bytes,
-			kid,
-			external_aad
-		)
-		.await
-		.map_err(js_error)?;
+		let res = self
+			.inner
+			.decrypt(&crypto, bytes, kid, external_aad)
+			.await
+			.map_err(js_error)?;
 
 		Ok(res)
 	}
@@ -161,7 +159,10 @@ impl SessionPermit {
 			.await
 			.map_err(js_error)?;
 
-		Ok(SessionPermitData { inner: data })
+		Ok(SessionPermitData {
+			inner: data,
+			step_hash,
+		})
 	}
 
 	/// Ignores expiry, so old objects keep working. Callers must still refuse an
@@ -170,26 +171,20 @@ impl SessionPermit {
 	pub async fn verify_data(
 		&self,
 		chain: &TrustedPasskeyChain,
-		#[wasm_bindgen(js_name = stepHash)] step_hash: Vec<u8>,
 		data: &[u8],
 		signature: &[u8],
 	) -> Result<SessionPermitData, JsValue> {
 		let crypto = web_crypto()?;
-		let step_hash = Hash::from_bytes(&step_hash)
-			.map_err(|_| js_error(Error::InvalidInput("invalid step hash")))?;
 
-		let result = verify(
-			&crypto,
-			chain.inner(),
-			&self.inner,
-			&step_hash,
-			data,
-			signature,
-		)
-		.await
-		.map_err(js_error)?;
+		let (permit_data, step_hash) =
+			verify(&crypto, chain.inner(), &self.inner, signature, data)
+				.await
+				.map_err(js_error)?;
 
-		Ok(SessionPermitData { inner: result })
+		Ok(SessionPermitData {
+			inner: permit_data,
+			step_hash,
+		})
 	}
 
 	/// The permit's ID. Leaves out the signature, which can change without the
@@ -198,6 +193,7 @@ impl SessionPermit {
 		self
 			.inner
 			.hash()
+			.map_err(|e| js_error(Error::from(e)))?
 			.to_bytes()
 			.map_err(|e| js_error(Error::from(e)))
 	}
@@ -210,7 +206,7 @@ impl SessionPermit {
 	/// To CBOR bytes for storage and transport.
 	#[wasm_bindgen(js_name = toBytes)]
 	pub fn to_bytes(&self) -> Result<Vec<u8>, JsValue> {
-		self.inner.to_bytes().map_err(js_error)
+		Ok(self.inner.to_bytes())
 	}
 
 	/// Unpack from CBOR bytes for use.
@@ -225,6 +221,7 @@ impl SessionPermit {
 #[wasm_bindgen]
 pub struct SessionPermitData {
 	inner: PermitData,
+	step_hash: Hash,
 }
 
 #[wasm_bindgen]
@@ -235,16 +232,25 @@ impl SessionPermitData {
 		self.inner.credential_id().to_vec()
 	}
 
-	/// The session's public signing key.
-	#[wasm_bindgen(getter, js_name = signingPublicKey)]
-	pub fn signing_public_key(&self) -> Vec<u8> {
-		self.inner.signing_public_key().to_vec()
+	/// The step hash.
+	#[wasm_bindgen(getter, js_name = stepHash)]
+	pub fn step_hash(&self) -> Result<Vec<u8>, JsValue> {
+		self
+			.step_hash
+			.to_bytes()
+			.map_err(|e| js_error(Error::from(e)))
 	}
 
-	/// The session's public ECDH key.
-	#[wasm_bindgen(getter, js_name = ecdhPublicKey)]
-	pub fn ecdh_public_key(&self) -> Vec<u8> {
-		self.inner.ecdh_public_key().to_vec()
+	/// The session's public signing key.
+	#[wasm_bindgen(getter, js_name = signingKey)]
+	pub fn signing_key(&self) -> Vec<u8> {
+		self.inner.signing_key().public().bytes().to_vec()
+	}
+
+	/// The session's public recipient key.
+	#[wasm_bindgen(getter, js_name = recipientKey)]
+	pub fn recipient_key(&self) -> Vec<u8> {
+		self.inner.recipient_key().public().bytes().to_vec()
 	}
 
 	/// Unix seconds. A number, not a bigint, to compare with `Date.now()`.
@@ -270,8 +276,7 @@ pub async fn encrypt_for_account_recipients(
 	chain: &TrustedPasskeyChain,
 	permits: Vec<Uint8Array>,
 	plaintext: Vec<u8>,
-	#[wasm_bindgen(js_name = externalAad)]
-	external_aad: Vec<u8>,
+	#[wasm_bindgen(js_name = externalAad)] external_aad: Vec<u8>,
 ) -> Result<Vec<u8>, JsValue> {
 	let crypto = web_crypto()?;
 	let clock = web_clock();
@@ -293,32 +298,4 @@ pub async fn encrypt_for_account_recipients(
 	.map_err(js_error)?;
 
 	Ok(res)
-}
-
-#[wasm_bindgen(getter_with_clone)]
-pub struct WrappedKeys {
-	#[wasm_bindgen(readonly, js_name = ephemeralPublicKey)]
-	pub ephemeral_public_key: Vec<u8>,
-	#[wasm_bindgen(readonly, js_name = wrappedPasskeys)]
-	pub wrapped_passkeys: Vec<WrappedPasskey>,
-	#[wasm_bindgen(readonly, js_name = wrappedPermits)]
-	pub wrapped_permits: Vec<WrappedPermit>,
-}
-
-#[derive(Clone)]
-#[wasm_bindgen(getter_with_clone)]
-pub struct WrappedPasskey {
-	#[wasm_bindgen(readonly, js_name = credentialId)]
-	pub credential_id: Vec<u8>,
-	#[wasm_bindgen(readonly, js_name = wrappedKey)]
-	pub wrapped_key: Vec<u8>,
-}
-
-#[derive(Clone)]
-#[wasm_bindgen(getter_with_clone)]
-pub struct WrappedPermit {
-	#[wasm_bindgen(readonly, js_name = permitHash)]
-	pub permit_hash: Vec<u8>,
-	#[wasm_bindgen(readonly, js_name = wrappedKey)]
-	pub wrapped_key: Vec<u8>,
 }
