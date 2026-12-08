@@ -11,23 +11,25 @@ import (
 
 // Chain client errors
 var (
-	ErrStepNotNext            = errors.New("step is not next")
-	ErrStepTooLarge           = errors.New("step too large")
-	ErrStepUnmarshal          = errors.New("step cant be unmarshaled")
-	ErrStepBodyUnmarshal      = errors.New("step body cant be unmarshaled")
-	ErrStepNotEnoughSigs      = errors.New("step needs at least 1 signature")
-	ErrStepIsFirstWithPrev    = errors.New("step is first but has prev")
-	ErrPrevMismatch           = errors.New("prev doesn't match")
-	ErrStepMissingPrev        = errors.New("step missing prev")
-	ErrStepNotSignedByPrev    = errors.New("step not signed by a passkey from the previous step")
-	ErrStepBadSignature       = errors.New("step has an invalid signature")
-	ErrStepAlreadyAppended    = errors.New("step is already in the chain")
-	ErrStepUnsupportedVersion = errors.New("unsupported step version")
-	ErrStepNoPasskeys         = errors.New("step has no passkeys")
-	ErrStepDuplicatePasskey   = errors.New("step has duplicate passkey")
-	ErrStepUnreadable         = errors.New("step unreadable")
-	ErrStepPasskeyChanged     = errors.New("step passkey changed")
-	ErrStepTooManyNewPasskeys = errors.New("too many new passkeys")
+	ErrStepNotNext             = errors.New("step is not next")
+	ErrStepTooLarge            = errors.New("step too large")
+	ErrStepUnmarshal           = errors.New("step cant be unmarshaled")
+	ErrStepBodyUnmarshal       = errors.New("step body cant be unmarshaled")
+	ErrStepNotEnoughSigs       = errors.New("step needs at least 1 signature")
+	ErrStepIsFirstWithPrev     = errors.New("step is first but has prev")
+	ErrPrevMismatch            = errors.New("prev doesn't match")
+	ErrStepMissingPrev         = errors.New("step missing prev")
+	ErrStepNotSignedByPrev     = errors.New("step not signed by a passkey from the previous step")
+	ErrStepBadSignature        = errors.New("step has an invalid signature")
+	ErrStepAlreadyAppended     = errors.New("step is already in the chain")
+	ErrStepUnsupportedVersion  = errors.New("unsupported step version")
+	ErrStepNoPasskeys          = errors.New("step has no passkeys")
+	ErrStepDuplicatePasskey    = errors.New("step has duplicate passkey")
+	ErrStepUnreadable          = errors.New("step unreadable")
+	ErrStepPasskeyChanged      = errors.New("step passkey changed")
+	ErrStepTooManyNewPasskeys  = errors.New("too many new passkeys")
+	ErrStepUnknownSigner       = errors.New("step has unknown signer")
+	ErrStepNewPasskeyNotSigned = errors.New("new passkey not signed")
 )
 
 // Session permit client errors
@@ -93,6 +95,8 @@ var errorResponses = []struct {
 	{ErrStepDuplicatePasskey, http.StatusBadRequest, "step_duplicate_passkey"},
 	{ErrStepPasskeyChanged, http.StatusBadRequest, "step_passkey_changed"},
 	{ErrStepTooManyNewPasskeys, http.StatusBadRequest, "step_too_many_new_passkeys"},
+	{ErrStepUnknownSigner, http.StatusBadRequest, "step_unknown_signer"},
+	{ErrStepNewPasskeyNotSigned, http.StatusBadRequest, "step_new_passkey_not_signed"},
 	{ErrPermitTooLarge, http.StatusRequestEntityTooLarge, "permit_too_large"},
 	{ErrPermitUnmarshal, http.StatusBadRequest, "permit_unreadable"},
 	{ErrPermitDataUnmarshal, http.StatusBadRequest, "permit_data_unreadable"},

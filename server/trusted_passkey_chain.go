@@ -168,6 +168,25 @@ func (c *TrustedPasskeyChain) Append(
 			c.logger.Debug("first step has prev")
 			return ErrStepIsFirstWithPrev
 		}
+
+		sigs := coseSign.Signatures
+
+		for _, sig := range sigs {
+			kid, ok := headerValue(sig.Headers.Protected, cose.HeaderLabelKeyID).([]byte)
+			if !ok {
+				return ErrStepUnknownSigner
+			}
+
+			passkey := findPasskey(passkeys, kid)
+			if passkey == nil {
+				return ErrStepUnknownSigner
+			}
+
+			err := verifyStepSignature(&coseSign, sig, passkey.ChainSigningKey)
+			if err != nil {
+				return ErrStepBadSignature
+			}
+		}
 	} else {
 		if parsedBody.Prev == nil {
 			c.logger.Debug("missing prev")
@@ -217,20 +236,15 @@ func (c *TrustedPasskeyChain) Append(
 
 		// at most one passkey may be new
 		newCount := 0
+		var newPasskey *StepPasskey
+
 		for _, k := range passkeys {
-			found := false
-
-			for _, pk := range prevKeys {
-				if bytes.Equal(k.CredentialID, pk.CredentialID) {
-					found = true
-					break
-				}
-			}
-
-			if !found {
+			if findPasskey(prevKeys, k.CredentialID) == nil {
 				newCount++
+				newPasskey = &k
 			}
 		}
+
 		if newCount > 1 {
 			return ErrStepTooManyNewPasskeys
 		}
@@ -239,47 +253,38 @@ func (c *TrustedPasskeyChain) Append(
 		sigs := coseSign.Signatures
 
 		trustedSigners := 0
+		newPasskeySigned := false
 		for _, sig := range sigs {
-			found := false
-
 			kid, ok := headerValue(sig.Headers.Protected, cose.HeaderLabelKeyID).([]byte)
 			if !ok {
-				continue
+				return ErrStepUnknownSigner
 			}
 
-			var passkey StepPasskey
-			for _, key := range prevKeys {
-
-				if bytes.Equal(kid, key.CredentialID) {
-					found = true
-					passkey = key
-					break
+			if newPasskey != nil && bytes.Equal(kid, newPasskey.CredentialID) {
+				if err := verifyStepSignature(&coseSign, sig, newPasskey.ChainSigningKey); err != nil {
+					return ErrStepBadSignature
 				}
+				newPasskeySigned = true
+				continue
 			}
 
-			if !found {
-				c.logger.Debug("sig not from prev key")
-				continue
+			passkey := findPasskey(prevKeys, kid)
+			if passkey == nil {
+				return ErrStepUnknownSigner
 			}
 
 			// also verify the signatures
-			keyVerifier, err := passkey.ChainSigningKey.Verifier()
-			if err != nil {
-				return ErrStepBadSignature
-			}
-
-			err = sig.Verify(
-				keyVerifier,
-				coseSign.Headers.RawProtected,
-				coseSign.Payload,
-				nil,
-			)
-			if err != nil {
+			if err := verifyStepSignature(&coseSign, sig, passkey.ChainSigningKey); err != nil {
 				return ErrStepBadSignature
 			}
 
 			trustedSigners++
 		}
+
+		if newPasskey != nil && !newPasskeySigned {
+			return ErrStepNewPasskeyNotSigned
+		}
+
 		if trustedSigners == 0 {
 			return ErrStepNotSignedByPrev
 		}
@@ -335,6 +340,7 @@ func ParseStepPasskeys(body ParsedStepBody) ([]StepPasskey, error) {
 	return keys, nil
 }
 
+// TODO: remove once session_permits.go no longer uses it
 type Passkey struct {
 	CredentialId          []byte `cbor:"credential_id" json:"credential_id"`
 	ChainSigningPublicKey []byte `cbor:"chain_signing_public_key" json:"chain_signing_public_key"`
@@ -364,11 +370,13 @@ func (p *Passkey) VerifyChainSignature(label, data, sig []byte) error {
 	return nil
 }
 
+// TODO: remove, the old step format
 type PackedStep struct {
 	Body       []byte      `cbor:"body" json:"body"`
 	Signatures []Signature `cbor:"signatures" json:"signatures"`
 }
 
+// TODO: remove, the old step format
 type Signature struct {
 	CredentialId []byte `cbor:"credential_id" json:"credential_id"`
 	Sig          []byte `cbor:"sig" json:"sig"`
@@ -382,4 +390,24 @@ func stepHashInput(msg *cose.SignMessage) ([]byte, error) {
 	}
 
 	return hashEncMode.Marshal([][]byte{protected, msg.Payload})
+}
+
+// verifyStepSignature checks one signature on a step with a passkey's key.
+func verifyStepSignature(msg *cose.SignMessage, sig *cose.Signature, key SigningKey) error {
+	verifier, err := key.Verifier()
+	if err != nil {
+		return err
+	}
+
+	return sig.Verify(verifier, msg.Headers.RawProtected, msg.Payload, nil)
+}
+
+// findPasskey finds the passkey with the given kid in the list
+func findPasskey(list []StepPasskey, kid []byte) *StepPasskey {
+	for _, k := range list {
+		if bytes.Equal(k.CredentialID, kid) {
+			return &k
+		}
+	}
+	return nil
 }
