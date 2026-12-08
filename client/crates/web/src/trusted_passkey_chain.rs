@@ -1,4 +1,5 @@
 use js_sys::Uint8Array;
+use siros_wallet_private_data::cose::keys::Key;
 use siros_wallet_private_data::hash::Hash;
 use siros_wallet_private_data::trusted_passkey_chain::{
 	Chain, ChainSigner, Error, PackedStep, Passkey, Unlocked, create_chain,
@@ -93,7 +94,7 @@ impl TrustedPasskeyChain {
 			&crypto,
 			packed_steps,
 			&credential_id,
-			current_passkey.chain_signing_public_key(),
+			current_passkey.chain_signing_key(),
 			remembered,
 		)
 		.await
@@ -169,7 +170,7 @@ impl TrustedPasskeyChain {
 			.map(|p| TrustedPasskey {
 				credential_id: p.credential_id().to_vec(),
 				prf_input: p.prf_input().to_vec(),
-				ecdh_public_key: p.ecdh_public_key().to_vec(),
+				ecdh_public_key: p.recipient_key().public().bytes().to_vec(),
 			})
 			.collect();
 
@@ -277,24 +278,24 @@ impl TrustedPasskeyChain {
 
 	/// Opens data after a passkey login. A reloaded chain has no passkey key,
 	/// so use the session keys there.
-	#[wasm_bindgen(js_name = unwrapKey)]
-	pub async fn unwrap_key(
+	#[wasm_bindgen(js_name = decrypt)]
+	pub async fn decrypt(
 		&self,
-		#[wasm_bindgen(js_name = ephemeralPublic)] ephemeral_public: Vec<u8>,
-		#[wasm_bindgen(js_name = wrappedKey)] wrapped_key: Vec<u8>,
+		bytes: Vec<u8>,
+		#[wasm_bindgen(js_name = externalAad)] external_aad: Vec<u8>,
 	) -> Result<Vec<u8>, JsValue> {
 		let Some(unlocked) = &self.unlocked else {
 			return Err(js_error(Error::UnlockFailed(
-				"a reloaded chain can't unwrap: use the session keys",
+				"a reloaded chain can't decrypt: use the session keys",
 			)));
 		};
 
-		let unwrapped_key = unlocked
-			.unwrap_key(&self.crypto, &ephemeral_public, &wrapped_key)
+		let decrypted = unlocked
+			.decrypt(&self.crypto, &bytes, &external_aad)
 			.await
 			.map_err(js_error)?;
 
-		Ok(unwrapped_key)
+		Ok(decrypted)
 	}
 }
 
