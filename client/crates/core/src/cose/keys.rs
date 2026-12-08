@@ -127,27 +127,33 @@ impl PublicKey {
 pub fn to_cose_key<K: Key>(key: &K) -> Result<CoseKey> {
 	match key.public() {
 		PublicKey::Ec2(curve, bytes) => {
-			let size = curve.coordinate_size();
-			let Some((&0x04, xy)) = bytes.split_first() else {
-				return Err(CoseError::Invalid("not an uncompressed point"));
-			};
-			if xy.len() != 2 * size {
-				return Err(CoseError::Invalid("bad length"));
-			}
+			let mut cose_key = ec2_to_cose_key(*curve, bytes)?;
+			cose_key.alg = Some(Algorithm::Assigned(key.alg().to_iana()));
 
-			let (x, y) = xy.split_at(size);
-
-			Ok(
-				CoseKeyBuilder::new_ec2_pub_key(
-					curve.to_iana(),
-					x.to_vec(),
-					y.to_vec(),
-				)
-				.algorithm(key.alg().to_iana())
-				.build(),
-			)
-		}
+			Ok(cose_key)
+		},
 	}
+}
+
+pub fn ec2_to_cose_key(curve: Curve, bytes: &[u8]) -> Result<CoseKey> {
+	let size = curve.coordinate_size();
+	let Some((&0x04, xy)) = bytes.split_first() else {
+		return Err(CoseError::Invalid("not an uncompressed point"));
+	};
+	if xy.len() != 2 * size {
+		return Err(CoseError::Invalid("bad length"));
+	}
+
+	let (x, y) = xy.split_at(size);
+
+	Ok(
+		CoseKeyBuilder::new_ec2_pub_key(
+			curve.to_iana(),
+			x.to_vec(),
+			y.to_vec(),
+		)
+		.build(),
+	)
 }
 
 /// Keys come from untrusted objects, so anything but the exact shape of a
@@ -169,7 +175,7 @@ pub fn from_cose_key<K: Key>(key: &CoseKey) -> Result<K> {
 	Ok(key)
 }
 
-fn ec2_from_cose_key(key: &CoseKey) -> Result<PublicKey> {
+pub fn ec2_from_cose_key(key: &CoseKey) -> Result<PublicKey> {
 	if key_param(key, iana::Ec2KeyParameter::D).is_some() {
 		return Err(CoseError::Invalid("public key carries a private key"));
 	}

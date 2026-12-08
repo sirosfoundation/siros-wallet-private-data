@@ -6,16 +6,12 @@ use coset::{
 };
 
 use crate::{
-	algorithms::{EncryptAlg, KeyAgreementAlg},
-	cose::{
-		keys::{PublicKey, from_cose_key, to_cose_key},
-		resources::{CoseError, Result, Typ},
-		utils::{
+	algorithms::{Alg, EncryptAlg, KeyAgreementAlg}, cose::{
+		keys::{PublicKey, ec2_from_cose_key, ec2_to_cose_key}, resources::{CoseError, Result, Typ}, utils::{
 			check_encrypt_alg, check_key_agreement_alg, check_typ, header_value,
 			protected,
 		},
-	},
-	deps::crypto::Crypto,
+	}, deps::crypto::Crypto,
 };
 
 /// One recipient of a `COSE_Encrypt`. `kid` is the credential ID or the
@@ -194,7 +190,7 @@ pub async fn decrypt<C: Crypto>(
 	let cose_key = CoseKey::from_cbor_value(unprotected_header_value.clone())
 		.map_err(|_| CoseError::Invalid("bad cose key"))?;
 
-	let PublicKey::Ec2(curve, public) = from_cose_key(&cose_key)?;
+	let PublicKey::Ec2(curve, public) = ec2_from_cose_key(&cose_key)?;
 
 	let secret = crypto.ecdh(curve, private_key, &public).await?;
 
@@ -231,7 +227,6 @@ pub async fn decrypt<C: Crypto>(
 	let sealed = [iv.as_slice(), ciphertext].concat();
 
 	let decrypted = crypto
-		// TODO: add alg to encrypt method...
 		.decrypt(alg, &cek, &sealed, &aad)
 		.await
 		.map_err(|_| CoseError::DecryptFailed)?;
@@ -275,14 +270,12 @@ async fn recipient_entry<C: Crypto>(
 ) -> Result<CoseRecipient> {
 	let PublicKey::Ec2(curve, public) = recipient.public_key;
 
-	// TODO: pass the curve to Crypto, so the throwaway key is on the
-	// recipient's curve.
 	let ephemeral = crypto.ecdh_generate(curve.clone()).await?;
 	let secret = crypto
 		.ecdh(curve.clone(), &ephemeral.private, public)
 		.await?;
 
-	let ephemeral_key = to_cose_key(&PublicKey::Ec2(*curve, ephemeral.public))?
+	let ephemeral_key = ec2_to_cose_key(*curve, &ephemeral.public)?
 		.to_cbor_value()
 		.map_err(|_| CoseError::Invalid("encode failed"))?;
 
