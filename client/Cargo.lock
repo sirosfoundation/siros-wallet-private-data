@@ -996,6 +996,7 @@ dependencies = [
  "aes-kw",
  "hkdf",
  "p256",
+ "p384",
  "pollster",
  "rand",
  "sha2",

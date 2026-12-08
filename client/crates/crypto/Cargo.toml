@@ -8,6 +8,7 @@ aes-gcm = "0.10"
 aes-kw = "0.2"
 hkdf = "0.12"
 p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
+p384 = { version = "0.13", features = ["ecdh", "pkcs8"] }
 rand = "0.8"
 siros-wallet-private-data = { path = "../core" }
 sha2 = "0.10"

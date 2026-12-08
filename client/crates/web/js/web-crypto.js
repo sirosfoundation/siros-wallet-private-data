@@ -1,7 +1,7 @@
 // @ts-check
 
 /**
- * A P-256 key pair: PKCS#8 private key, uncompressed SEC1 public key.
+ * An EC key pair: PKCS#8 private key, uncompressed SEC1 public key.
  * @typedef {{ private: Uint8Array, public: Uint8Array }} WebCryptoKeyPair
  */
 
@@ -10,19 +10,61 @@
  * @typedef {Uint8Array<ArrayBuffer>} Bytes
  */
 
+/**
+ * An ECDSA signing algorithm.
+ * @typedef {{ curve: Curve, hash: string }} SignAlg
+ */
+
+/**
+ * An EC2 curve, with the size of x and of y in bytes.
+ * @typedef {{ namedCurve: string, size: number }} Curve
+ */
+
+/**
+ * An AES-GCM encryption algorithm, with its key length in bits.
+ * @typedef {{ name: string, length: number }} EncryptAlg
+ */
+
 const KEY_LENGTH = 32;
 const WRAPPED_KEY_LENGTH = KEY_LENGTH + 8;
 const NONCE_LENGTH = 12;
 const TAG_LENGTH = 16;
-const PUBLIC_KEY_LENGTH = 65;
-const SIGNATURE_LENGTH = 64;
 const MAX_RANDOM_CHUNK = 65536;
 
-const ECDH = Object.freeze({ name: 'ECDH', namedCurve: 'P-256' });
-const ECDSA = Object.freeze({ name: 'ECDSA', namedCurve: 'P-256' });
-const ECDSA_SHA256 = Object.freeze({ name: 'ECDSA', hash: 'SHA-256' });
 const AES_GCM = Object.freeze({ name: 'AES-GCM', length: 256 });
 const AES_KW = Object.freeze({ name: 'AES-KW', length: 256 });
+
+/**
+ * @type {Readonly<Curve>}
+ */
+const P256 = Object.freeze({ namedCurve: 'P-256', size: 32 });
+
+/**
+ * @type {Readonly<Curve>}
+ */
+const P384 = Object.freeze({ namedCurve: 'P-384', size: 48 });
+
+/**
+ * Keyed by IANA COSE number. Only what RustCrypto also supports, so both
+ * backends accept the same set.
+ * @type {ReadonlyMap<number, Curve>}
+ */
+const CURVES = new Map([
+	[1, P256],
+	[2, P384],
+]);
+
+/**
+ * @type {ReadonlyMap<number, SignAlg>}
+ */
+const SIGN_ALGS = new Map([
+	[-7, Object.freeze({ curve: P256, hash: 'SHA-256' })],
+]);
+
+/**
+ * @type {ReadonlyMap<number, EncryptAlg>}
+ */
+const ENCRYPT_ALGS = new Map([[3, AES_GCM]]);
 
 /**
  * Web Crypto wrapper, imported by the wasm through crypto.rs; keep the two in sync.
@@ -81,15 +123,17 @@ export class WebCrypto {
 	}
 
 	/**
-	 * AES-256-GCM with a fresh 12-byte nonce.
+	 * AES-GCM with a fresh 12-byte nonce.
 	 *
-	 * @param {Uint8Array} key 32 bytes.
+	 * @param {number} alg IANA COSE encryption algorithm.
+	 * @param {Uint8Array} key As long as the alg's key.
 	 * @param {Uint8Array} plaintext
 	 * @param {Uint8Array} aad
 	 * @returns {Promise<Uint8Array>} nonce || ciphertext || tag.
 	 */
-	async encrypt(key, plaintext, aad) {
-		assertBytesValid(key, 'key', KEY_LENGTH);
+	async encrypt(alg, key, plaintext, aad) {
+		const { length } = lookup(ENCRYPT_ALGS, alg, 'encryption algorithm');
+		assertBytesValid(key, 'key', length / 8);
 		assertBytesValid(plaintext, 'plaintext');
 		assertBytesValid(aad, 'aad');
 
@@ -99,13 +143,15 @@ export class WebCrypto {
 	/**
 	 * Opens what {@link WebCrypto#encrypt} sealed.
 	 *
-	 * @param {Uint8Array} key 32 bytes.
+	 * @param {number} alg IANA COSE encryption algorithm.
+	 * @param {Uint8Array} key As long as the alg's key.
 	 * @param {Uint8Array} sealed nonce || ciphertext || tag.
 	 * @param {Uint8Array} aad
 	 * @returns {Promise<Uint8Array>}
 	 */
-	async decrypt(key, sealed, aad) {
-		assertBytesValid(key, 'key', KEY_LENGTH);
+	async decrypt(alg, key, sealed, aad) {
+		const { length } = lookup(ENCRYPT_ALGS, alg, 'encryption algorithm');
+		assertBytesValid(key, 'key', length / 8);
 		assertBytesValid(sealed, 'sealed');
 		assertBytesValid(aad, 'aad');
 
@@ -113,88 +159,117 @@ export class WebCrypto {
 	}
 
 	/**
-	 * A new P-256 key pair for key agreement.
+	 * A new key pair for key agreement.
 	 *
+	 * @param {number} curve IANA COSE elliptic curve.
 	 * @returns {Promise<WebCryptoKeyPair>}
 	 */
-	async ecdhGenerate() {
+	async ecdhGenerate(curve) {
+		const { namedCurve } = lookup(CURVES, curve, 'curve');
+
 		return exportPair(
-			await crypto.subtle.generateKey(ECDH, true, ['deriveBits']),
+			await crypto.subtle.generateKey({ name: 'ECDH', namedCurve }, true, [
+				'deriveBits',
+			]),
 		);
 	}
 
 	/**
-	 * P-256 key agreement.
+	 * Key agreement.
 	 *
+	 * @param {number} curve IANA COSE elliptic curve.
 	 * @param {Uint8Array} privateKey PKCS#8.
-	 * @param {Uint8Array} publicKey Uncompressed SEC1, 65 bytes.
-	 * @returns {Promise<Uint8Array>} The shared secret's x coordinate, 32 bytes.
+	 * @param {Uint8Array} publicKey Uncompressed SEC1.
+	 * @returns {Promise<Uint8Array>} The shared secret's x coordinate.
 	 */
-	async ecdh(privateKey, publicKey) {
+	async ecdh(curve, privateKey, publicKey) {
+		const found = lookup(CURVES, curve, 'curve');
 		assertBytesValid(privateKey, 'privateKey');
-		checkPublicKey(publicKey);
+		checkPublicKey(publicKey, found);
 
-		const mine = await importPrivate(privateKey, ECDH, ['deriveBits']);
-		const theirs = await importPublic(publicKey, ECDH, []);
+		const algorithm = { name: 'ECDH', namedCurve: found.namedCurve };
+		const mine = await importPrivate(privateKey, algorithm, ['deriveBits']);
+		const theirs = await importPublic(publicKey, algorithm, []);
 
 		return new Uint8Array(
 			await crypto.subtle.deriveBits(
 				{ name: 'ECDH', public: theirs },
 				mine,
-				256,
+				found.size * 8,
 			),
 		);
 	}
 
 	/**
-	 * A new P-256 key pair for signing.
+	 * A new key pair for signing.
 	 *
+	 * @param {number} alg IANA COSE signing algorithm.
 	 * @returns {Promise<WebCryptoKeyPair>}
 	 */
-	async signGenerate() {
+	async signGenerate(alg) {
+		const { curve } = lookup(SIGN_ALGS, alg, 'signing algorithm');
+
 		return exportPair(
-			await crypto.subtle.generateKey(ECDSA, true, ['sign', 'verify']),
+			await crypto.subtle.generateKey(
+				{ name: 'ECDSA', namedCurve: curve.namedCurve },
+				true,
+				['sign', 'verify'],
+			),
 		);
 	}
 
 	/**
-	 * ECDSA P-256 with SHA-256.
+	 * ECDSA.
 	 *
+	 * @param {number} alg IANA COSE signing algorithm.
 	 * @param {Uint8Array} privateKey PKCS#8.
 	 * @param {Uint8Array} data
-	 * @returns {Promise<Uint8Array>} r || s, 64 bytes.
+	 * @returns {Promise<Uint8Array>} r || s.
 	 */
-	async sign(privateKey, data) {
+	async sign(alg, privateKey, data) {
+		const { curve, hash } = lookup(SIGN_ALGS, alg, 'signing algorithm');
 		assertBytesValid(privateKey, 'privateKey');
 		assertBytesValid(data, 'data');
 
-		const key = await importPrivate(privateKey, ECDSA, ['sign']);
+		const key = await importPrivate(
+			privateKey,
+			{ name: 'ECDSA', namedCurve: curve.namedCurve },
+			['sign'],
+		);
 
-		return new Uint8Array(await crypto.subtle.sign(ECDSA_SHA256, key, data));
+		return new Uint8Array(
+			await crypto.subtle.sign({ name: 'ECDSA', hash }, key, data),
+		);
 	}
 
 	/**
-	 * Checks an ECDSA P-256 SHA-256 signature.
+	 * Checks an ECDSA signature.
 	 *
 	 * Resolves false for a wrong or malformed signature; rejects only for a broken key.
 	 *
-	 * @param {Uint8Array} publicKey Uncompressed SEC1, 65 bytes.
+	 * @param {number} alg IANA COSE signing algorithm.
+	 * @param {Uint8Array} publicKey Uncompressed SEC1.
 	 * @param {Uint8Array} data
-	 * @param {Uint8Array} signature r || s, 64 bytes.
+	 * @param {Uint8Array} signature r || s.
 	 * @returns {Promise<boolean>}
 	 */
-	async verify(publicKey, data, signature) {
-		checkPublicKey(publicKey);
+	async verify(alg, publicKey, data, signature) {
+		const { curve, hash } = lookup(SIGN_ALGS, alg, 'signing algorithm');
+		checkPublicKey(publicKey, curve);
 		assertBytesValid(data, 'data');
 		assertBytesValid(signature, 'signature');
 
 		// Import first, so a broken key rejects even when the signature is malformed too.
-		const key = await importPublic(publicKey, ECDSA, ['verify']);
-		if (signature.length !== SIGNATURE_LENGTH) {
+		const key = await importPublic(
+			publicKey,
+			{ name: 'ECDSA', namedCurve: curve.namedCurve },
+			['verify'],
+		);
+		if (signature.length !== 2 * curve.size) {
 			return false;
 		}
 
-		return crypto.subtle.verify(ECDSA_SHA256, key, signature, data);
+		return crypto.subtle.verify({ name: 'ECDSA', hash }, key, signature, data);
 	}
 
 	/**
@@ -356,15 +431,34 @@ function checkCount(value, name) {
 }
 
 /**
+ * @template T
+ * @param {ReadonlyMap<number, T>} table
+ * @param {unknown} id IANA COSE number.
+ * @param {string} name
+ * @returns {T}
+ */
+function lookup(table, id, name) {
+	const found = typeof id === 'number' ? table.get(id) : undefined;
+	if (found === undefined) {
+		throw new RangeError(`unsupported ${name}: ${id}`);
+	}
+
+	return found;
+}
+
+/**
+ * Only the uncompressed form is accepted, the one the core writes.
+ *
  * @param {unknown} publicKey
+ * @param {Curve} curve
  * @returns {asserts publicKey is Bytes}
  */
-function checkPublicKey(publicKey) {
-	assertBytesValid(publicKey, 'publicKey', PUBLIC_KEY_LENGTH);
+function checkPublicKey(publicKey, curve) {
+	assertBytesValid(publicKey, 'publicKey', 1 + 2 * curve.size);
 
 	if (publicKey[0] !== 0x04) {
 		throw new RangeError(
-			'publicKey must be an uncompressed P-256 point, starting with 0x04',
+			`publicKey must be an uncompressed ${curve.namedCurve} point, starting with 0x04`,
 		);
 	}
 }
@@ -396,7 +490,10 @@ async function importPrivate(privateKey, algorithm, usages) {
 			usages,
 		);
 	} catch (error) {
-		throw new Error('privateKey is not a PKCS#8 P-256 key', { cause: error });
+		throw new Error(
+			`privateKey is not a PKCS#8 ${algorithm.namedCurve} key`,
+			{ cause: error },
+		);
 	}
 }
 
@@ -416,7 +513,9 @@ async function importPublic(publicKey, algorithm, usages) {
 			usages,
 		);
 	} catch (error) {
-		throw new Error('publicKey is not a point on P-256', { cause: error });
+		throw new Error(`publicKey is not a point on ${algorithm.namedCurve}`, {
+			cause: error,
+		});
 	}
 }
 

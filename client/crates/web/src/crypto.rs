@@ -1,5 +1,9 @@
 use js_sys::Promise;
 use js_sys::Uint8Array;
+use siros_wallet_private_data::algorithms::Alg;
+use siros_wallet_private_data::algorithms::Curve;
+use siros_wallet_private_data::algorithms::EncryptAlg;
+use siros_wallet_private_data::algorithms::SignAlg;
 use siros_wallet_private_data::deps::crypto::Crypto;
 use siros_wallet_private_data::deps::crypto::CryptoError;
 use siros_wallet_private_data::deps::crypto::RawKeyPair;
@@ -32,6 +36,7 @@ extern "C" {
 	#[wasm_bindgen(method, js_name = encrypt)]
 	fn js_encrypt(
 		this: &WebCrypto,
+		alg: f64,
 		key: Uint8Array,
 		plaintext: Uint8Array,
 		aad: Uint8Array,
@@ -39,6 +44,7 @@ extern "C" {
 	#[wasm_bindgen(method, js_name = decrypt)]
 	fn js_decrypt(
 		this: &WebCrypto,
+		alg: f64,
 		key: Uint8Array,
 		sealed: Uint8Array,
 		aad: Uint8Array,
@@ -53,24 +59,27 @@ extern "C" {
 		wrapped: Uint8Array,
 	) -> Promise;
 	#[wasm_bindgen(method, js_name = ecdhGenerate)]
-	fn js_ecdh_generate(this: &WebCrypto) -> Promise;
+	fn js_ecdh_generate(this: &WebCrypto, curve: f64) -> Promise;
 	#[wasm_bindgen(method, js_name = ecdh)]
 	fn js_ecdh(
 		this: &WebCrypto,
+		curve: f64,
 		private: Uint8Array,
 		public: Uint8Array,
 	) -> Promise;
 	#[wasm_bindgen(method, js_name = signGenerate)]
-	fn js_sign_generate(this: &WebCrypto) -> Promise;
+	fn js_sign_generate(this: &WebCrypto, alg: f64) -> Promise;
 	#[wasm_bindgen(method, js_name = sign)]
 	fn js_sign(
 		this: &WebCrypto,
+		alg: f64,
 		private: Uint8Array,
 		data: Uint8Array,
 	) -> Promise;
 	#[wasm_bindgen(method, js_name = verify)]
 	fn js_verify(
 		this: &WebCrypto,
+		alg: f64,
 		public: Uint8Array,
 		data: Uint8Array,
 		signature: Uint8Array,
@@ -117,20 +126,34 @@ impl Crypto for WebCrypto {
 
 	async fn encrypt(
 		&self,
+		alg: EncryptAlg,
 		key: &[u8],
 		plaintext: &[u8],
 		aad: &[u8],
 	) -> Result<Vec<u8>> {
-		bytes(self.js_encrypt(key.into(), plaintext.into(), aad.into())).await
+		bytes(self.js_encrypt(
+			iana(alg.to_iana() as i64),
+			key.into(),
+			plaintext.into(),
+			aad.into(),
+		))
+		.await
 	}
 
 	async fn decrypt(
 		&self,
+		alg: EncryptAlg,
 		key: &[u8],
 		sealed: &[u8],
 		aad: &[u8],
 	) -> Result<Vec<u8>> {
-		bytes(self.js_decrypt(key.into(), sealed.into(), aad.into())).await
+		bytes(self.js_decrypt(
+			iana(alg.to_iana() as i64),
+			key.into(),
+			sealed.into(),
+			aad.into(),
+		))
+		.await
 	}
 
 	async fn wrap_key(&self, kek: &[u8], key: &[u8]) -> Result<Vec<u8>> {
@@ -141,31 +164,52 @@ impl Crypto for WebCrypto {
 		bytes(self.js_unwrap_key(kek.into(), wrapped.into())).await
 	}
 
-	async fn ecdh_generate(&self) -> Result<RawKeyPair> {
-		key_pair(self.js_ecdh_generate()).await
+	async fn ecdh_generate(&self, curve: Curve) -> Result<RawKeyPair> {
+		key_pair(self.js_ecdh_generate(iana(curve.to_iana() as i64))).await
 	}
 
-	async fn ecdh(&self, private: &[u8], public: &[u8]) -> Result<Vec<u8>> {
-		bytes(self.js_ecdh(private.into(), public.into())).await
+	async fn ecdh(
+		&self,
+		curve: Curve,
+		private: &[u8],
+		public: &[u8],
+	) -> Result<Vec<u8>> {
+		bytes(self.js_ecdh(
+			iana(curve.to_iana() as i64),
+			private.into(),
+			public.into(),
+		))
+		.await
 	}
 
-	async fn sign_generate(&self) -> Result<RawKeyPair> {
-		key_pair(self.js_sign_generate()).await
+	async fn sign_generate(&self, alg: SignAlg) -> Result<RawKeyPair> {
+		key_pair(self.js_sign_generate(iana(alg.to_iana() as i64))).await
 	}
 
-	async fn sign(&self, private: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-		bytes(self.js_sign(private.into(), data.into())).await
+	async fn sign(
+		&self,
+		alg: SignAlg,
+		private: &[u8],
+		data: &[u8],
+	) -> Result<Vec<u8>> {
+		bytes(self.js_sign(iana(alg.to_iana() as i64), private.into(), data.into()))
+			.await
 	}
 
 	async fn verify(
 		&self,
+		alg: SignAlg,
 		public: &[u8],
 		data: &[u8],
 		signature: &[u8],
 	) -> Result<bool> {
-		let value =
-			resolve(self.js_verify(public.into(), data.into(), signature.into()))
-				.await?;
+		let value = resolve(self.js_verify(
+			iana(alg.to_iana() as i64),
+			public.into(),
+			data.into(),
+			signature.into(),
+		))
+		.await?;
 		Ok(value.as_bool().unwrap_or(false))
 	}
 
@@ -188,4 +232,8 @@ impl Crypto for WebCrypto {
 	async fn decompress(&self, data: &[u8], max: usize) -> Result<Vec<u8>> {
 		bytes(self.js_decompress(data.into(), max as f64)).await
 	}
+}
+
+fn iana(id: i64) -> f64 {
+	id as f64
 }

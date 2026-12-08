@@ -6,10 +6,10 @@ use p256::ecdsa::signature::{Signer as _, Verifier as _};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey};
-use p256::{PublicKey, SecretKey};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use sha2::Sha256;
+use siros_wallet_private_data::algorithms::{Curve, EncryptAlg, SignAlg};
 use siros_wallet_private_data::deps::crypto::{
 	Crypto, CryptoError, RawKeyPair,
 };
@@ -20,10 +20,11 @@ const KEY_LENGTH: usize = 32;
 const WRAPPED_KEY_LENGTH: usize = KEY_LENGTH + 8;
 const NONCE_LENGTH: usize = 12;
 const TAG_LENGTH: usize = 16;
-const PUBLIC_KEY_LENGTH: usize = 65;
 const SIGNATURE_LENGTH: usize = 64;
 
-/// The chain's crypto, compiled in, with the same byte formats as the web's WebCrypto.
+/// The chain's crypto, compiled in, with the same byte formats as the web's
+/// WebCrypto. Each algorithm and curve is matched explicitly, so a new one
+/// is a compile error here until it's supported.
 pub struct RustCrypto;
 
 impl Crypto for RustCrypto {
@@ -52,53 +53,26 @@ impl Crypto for RustCrypto {
 
 	async fn encrypt(
 		&self,
+		alg: EncryptAlg,
 		key: &[u8],
 		plaintext: &[u8],
 		aad: &[u8],
 	) -> Result<Vec<u8>> {
-		let cipher = aes_gcm_key(key)?;
-		let mut nonce = [0u8; NONCE_LENGTH];
-		fill_random(&mut nonce)?;
-		let ciphertext = cipher
-			.encrypt(
-				&Nonce::from(nonce),
-				Payload {
-					msg: plaintext,
-					aad,
-				},
-			)
-			.map_err(|_| failed("encryption failed"))?;
-		Ok([nonce.as_slice(), &ciphertext].concat())
+		match alg {
+			EncryptAlg::A256Gcm => aes_gcm_encrypt(key, plaintext, aad),
+		}
 	}
 
 	async fn decrypt(
 		&self,
+		alg: EncryptAlg,
 		key: &[u8],
 		sealed: &[u8],
 		aad: &[u8],
 	) -> Result<Vec<u8>> {
-		let cipher = aes_gcm_key(key)?;
-		if sealed.len() < NONCE_LENGTH + TAG_LENGTH {
-			return Err(failed(format!(
-				"sealed must be at least {} bytes (nonce and tag), got {}",
-				NONCE_LENGTH + TAG_LENGTH,
-				sealed.len()
-			)));
+		match alg {
+			EncryptAlg::A256Gcm => aes_gcm_decrypt(key, sealed, aad),
 		}
-		let (nonce, ciphertext) = sealed.split_at(NONCE_LENGTH);
-		let nonce: [u8; NONCE_LENGTH] =
-			nonce.try_into().map_err(|_| failed("bad nonce"))?;
-		cipher
-			.decrypt(
-				&Nonce::from(nonce),
-				Payload {
-					msg: ciphertext,
-					aad,
-				},
-			)
-			.map_err(|_| {
-				failed("decryption failed: wrong key, wrong aad or tampered data")
-			})
 	}
 
 	async fn wrap_key(&self, kek: &[u8], key: &[u8]) -> Result<Vec<u8>> {
@@ -122,45 +96,54 @@ impl Crypto for RustCrypto {
 		Ok(out.to_vec())
 	}
 
-	async fn ecdh_generate(&self) -> Result<RawKeyPair> {
-		generate()
+	async fn ecdh_generate(&self, curve: Curve) -> Result<RawKeyPair> {
+		match curve {
+			Curve::P256 => p256_generate(),
+			Curve::P384 => p384_generate(),
+			Curve::P521 => Err(CryptoError::NotImplemented),
+		}
 	}
 
-	async fn ecdh(&self, private: &[u8], public: &[u8]) -> Result<Vec<u8>> {
-		let secret = private_key(private)?;
-		let public = public_key(public)?;
-		let shared = p256::ecdh::diffie_hellman(
-			secret.to_nonzero_scalar(),
-			public.as_affine(),
-		);
-		Ok(shared.raw_secret_bytes().to_vec())
+	async fn ecdh(
+		&self,
+		curve: Curve,
+		private: &[u8],
+		public: &[u8],
+	) -> Result<Vec<u8>> {
+		match curve {
+			Curve::P256 => p256_ecdh(private, public),
+			Curve::P384 => p384_ecdh(private, public),
+			Curve::P521 => Err(CryptoError::NotImplemented),
+		}
 	}
 
-	async fn sign_generate(&self) -> Result<RawKeyPair> {
-		generate()
+	async fn sign_generate(&self, alg: SignAlg) -> Result<RawKeyPair> {
+		match alg {
+			SignAlg::Es256 => p256_generate(),
+		}
 	}
 
-	async fn sign(&self, private: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-		let key = SigningKey::from(private_key(private)?);
-		let signature: Signature =
-			key.try_sign(data).map_err(|_| failed("signing failed"))?;
-		Ok(signature.to_bytes().to_vec())
+	async fn sign(
+		&self,
+		alg: SignAlg,
+		private: &[u8],
+		data: &[u8],
+	) -> Result<Vec<u8>> {
+		match alg {
+			SignAlg::Es256 => es256_sign(private, data),
+		}
 	}
 
 	async fn verify(
 		&self,
+		alg: SignAlg,
 		public: &[u8],
 		data: &[u8],
 		signature: &[u8],
 	) -> Result<bool> {
-		let key = VerifyingKey::from(public_key(public)?);
-		if signature.len() != SIGNATURE_LENGTH {
-			return Ok(false);
+		match alg {
+			SignAlg::Es256 => es256_verify(public, data, signature),
 		}
-		let Ok(signature) = Signature::from_slice(signature) else {
-			return Ok(false);
-		};
-		Ok(key.verify(data, &signature).is_ok())
 	}
 
 	async fn local_encrypt(
@@ -188,9 +171,10 @@ impl Crypto for RustCrypto {
 	}
 }
 
-/// A P-256 key pair: PKCS#8 private key, uncompressed SEC1 public key.
-fn generate() -> Result<RawKeyPair> {
-	let secret = SecretKey::random(&mut OsRng);
+/// A P-256 key pair: PKCS#8 private key, uncompressed SEC1 public key. Used
+/// for both ES256 and ECDH on P-256.
+fn p256_generate() -> Result<RawKeyPair> {
+	let secret = p256::SecretKey::random(&mut OsRng);
 	let private = secret
 		.to_pkcs8_der()
 		.map_err(|_| failed("can't encode private key"))?;
@@ -202,6 +186,125 @@ fn generate() -> Result<RawKeyPair> {
 			.as_bytes()
 			.to_vec(),
 	})
+}
+
+/// A P-384 key pair, in the same formats as `p256_generate`.
+fn p384_generate() -> Result<RawKeyPair> {
+	let secret = p384::SecretKey::random(&mut OsRng);
+	let private = secret
+		.to_pkcs8_der()
+		.map_err(|_| failed("can't encode private key"))?;
+	Ok(RawKeyPair {
+		private: private.as_bytes().to_vec(),
+		public: secret
+			.public_key()
+			.to_encoded_point(false)
+			.as_bytes()
+			.to_vec(),
+	})
+}
+
+fn p256_ecdh(private: &[u8], public: &[u8]) -> Result<Vec<u8>> {
+	let secret = p256::SecretKey::from_pkcs8_der(private)
+		.map_err(|_| failed("private key is not a PKCS#8 P-256 key"))?;
+	let public = p256_public_key(public)?;
+	let shared =
+		p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), public.as_affine());
+	Ok(shared.raw_secret_bytes().to_vec())
+}
+
+fn p384_ecdh(private: &[u8], public: &[u8]) -> Result<Vec<u8>> {
+	let secret = p384::SecretKey::from_pkcs8_der(private)
+		.map_err(|_| failed("private key is not a PKCS#8 P-384 key"))?;
+	check_uncompressed(public, Curve::P384)?;
+	let public = p384::PublicKey::from_sec1_bytes(public)
+		.map_err(|_| failed("public key is not a point on P-384"))?;
+	let shared =
+		p384::ecdh::diffie_hellman(secret.to_nonzero_scalar(), public.as_affine());
+	Ok(shared.raw_secret_bytes().to_vec())
+}
+
+fn es256_sign(private: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+	let secret = p256::SecretKey::from_pkcs8_der(private)
+		.map_err(|_| failed("private key is not a PKCS#8 P-256 key"))?;
+	let signature: Signature = SigningKey::from(secret)
+		.try_sign(data)
+		.map_err(|_| failed("signing failed"))?;
+	Ok(signature.to_bytes().to_vec())
+}
+
+/// False for a wrong or malformed signature; an error for a broken key.
+fn es256_verify(public: &[u8], data: &[u8], signature: &[u8]) -> Result<bool> {
+	let key = VerifyingKey::from(p256_public_key(public)?);
+	if signature.len() != SIGNATURE_LENGTH {
+		return Ok(false);
+	}
+	let Ok(signature) = Signature::from_slice(signature) else {
+		return Ok(false);
+	};
+	Ok(key.verify(data, &signature).is_ok())
+}
+
+fn p256_public_key(bytes: &[u8]) -> Result<p256::PublicKey> {
+	check_uncompressed(bytes, Curve::P256)?;
+	p256::PublicKey::from_sec1_bytes(bytes)
+		.map_err(|_| failed("public key is not a point on P-256"))
+}
+
+/// Only the uncompressed form is accepted, the one the core writes.
+fn check_uncompressed(bytes: &[u8], curve: Curve) -> Result<()> {
+	let length = 1 + 2 * curve.coordinate_size();
+	if bytes.len() != length || bytes[0] != 0x04 {
+		return Err(failed(format!(
+			"public key must be an uncompressed {curve:?} point: {length} bytes starting with 0x04"
+		)));
+	}
+	Ok(())
+}
+
+fn aes_gcm_encrypt(
+	key: &[u8],
+	plaintext: &[u8],
+	aad: &[u8],
+) -> Result<Vec<u8>> {
+	let cipher = aes_gcm_key(key)?;
+	let mut nonce = [0u8; NONCE_LENGTH];
+	fill_random(&mut nonce)?;
+	let ciphertext = cipher
+		.encrypt(
+			&Nonce::from(nonce),
+			Payload {
+				msg: plaintext,
+				aad,
+			},
+		)
+		.map_err(|_| failed("encryption failed"))?;
+	Ok([nonce.as_slice(), &ciphertext].concat())
+}
+
+fn aes_gcm_decrypt(key: &[u8], sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+	let cipher = aes_gcm_key(key)?;
+	if sealed.len() < NONCE_LENGTH + TAG_LENGTH {
+		return Err(failed(format!(
+			"sealed must be at least {} bytes (nonce and tag), got {}",
+			NONCE_LENGTH + TAG_LENGTH,
+			sealed.len()
+		)));
+	}
+	let (nonce, ciphertext) = sealed.split_at(NONCE_LENGTH);
+	let nonce: [u8; NONCE_LENGTH] =
+		nonce.try_into().map_err(|_| failed("bad nonce"))?;
+	cipher
+		.decrypt(
+			&Nonce::from(nonce),
+			Payload {
+				msg: ciphertext,
+				aad,
+			},
+		)
+		.map_err(|_| {
+			failed("decryption failed: wrong key, wrong aad or tampered data")
+		})
 }
 
 // try_fill_bytes, so a failing OS source is an error instead of a panic across the FFI.
@@ -219,21 +322,6 @@ fn aes_gcm_key(key: &[u8]) -> Result<Aes256Gcm> {
 		)));
 	}
 	Aes256Gcm::new_from_slice(key).map_err(|_| failed("bad AES-256 key"))
-}
-
-fn private_key(der: &[u8]) -> Result<SecretKey> {
-	SecretKey::from_pkcs8_der(der)
-		.map_err(|_| failed("private key is not a PKCS#8 P-256 key"))
-}
-
-fn public_key(bytes: &[u8]) -> Result<PublicKey> {
-	if bytes.len() != PUBLIC_KEY_LENGTH || bytes[0] != 0x04 {
-		return Err(failed(format!(
-			"public key must be an uncompressed P-256 point: {PUBLIC_KEY_LENGTH} bytes starting with 0x04"
-		)));
-	}
-	PublicKey::from_sec1_bytes(bytes)
-		.map_err(|_| failed("public key is not a point on P-256"))
 }
 
 fn kek_from(kek: &[u8]) -> Result<KekAes256> {
@@ -255,6 +343,10 @@ mod tests {
 
 	const KEY: [u8; 32] = [7; 32];
 	const AAD: &[u8] = b"aad";
+	const ENC: EncryptAlg = EncryptAlg::A256Gcm;
+	const ES256: SignAlg = SignAlg::Es256;
+	/// The curves with ECDH support. P-521 is checked separately.
+	const CURVES: [Curve; 2] = [Curve::P256, Curve::P384];
 
 	#[test]
 	fn random_returns_the_requested_length() {
@@ -293,52 +385,63 @@ mod tests {
 		]
 		.concat();
 		let plaintext =
-			block_on(RustCrypto.decrypt(&[0; 32], &sealed, &[])).unwrap();
+			block_on(RustCrypto.decrypt(ENC, &[0; 32], &sealed, &[])).unwrap();
 		assert_eq!(plaintext, vec![0u8; 16]);
 	}
 
 	#[test]
 	fn encrypt_then_decrypt_round_trips() {
-		let sealed = block_on(RustCrypto.encrypt(&KEY, b"secret", AAD)).unwrap();
-		let plaintext = block_on(RustCrypto.decrypt(&KEY, &sealed, AAD)).unwrap();
+		let sealed =
+			block_on(RustCrypto.encrypt(ENC, &KEY, b"secret", AAD)).unwrap();
+		let plaintext =
+			block_on(RustCrypto.decrypt(ENC, &KEY, &sealed, AAD)).unwrap();
 		assert_eq!(plaintext, b"secret");
 	}
 
 	#[test]
 	fn encrypt_returns_nonce_ciphertext_and_tag() {
-		let sealed = block_on(RustCrypto.encrypt(&KEY, b"secret", AAD)).unwrap();
+		let sealed =
+			block_on(RustCrypto.encrypt(ENC, &KEY, b"secret", AAD)).unwrap();
 		assert_eq!(sealed.len(), NONCE_LENGTH + b"secret".len() + TAG_LENGTH);
 	}
 
 	#[test]
 	fn encrypt_uses_a_fresh_nonce_each_time() {
-		let a = block_on(RustCrypto.encrypt(&KEY, b"secret", AAD)).unwrap();
-		let b = block_on(RustCrypto.encrypt(&KEY, b"secret", AAD)).unwrap();
+		let a = block_on(RustCrypto.encrypt(ENC, &KEY, b"secret", AAD)).unwrap();
+		let b = block_on(RustCrypto.encrypt(ENC, &KEY, b"secret", AAD)).unwrap();
 		assert_ne!(a[..NONCE_LENGTH], b[..NONCE_LENGTH]);
 	}
 
 	#[test]
 	fn encrypt_rejects_a_key_that_is_not_32_bytes() {
-		assert!(block_on(RustCrypto.encrypt(&[7; 16], b"secret", AAD)).is_err());
+		assert!(
+			block_on(RustCrypto.encrypt(ENC, &[7; 16], b"secret", AAD)).is_err()
+		);
 	}
 
 	#[test]
 	fn decrypt_rejects_the_wrong_key() {
-		let sealed = block_on(RustCrypto.encrypt(&KEY, b"secret", AAD)).unwrap();
-		assert!(block_on(RustCrypto.decrypt(&[8; 32], &sealed, AAD)).is_err());
+		let sealed =
+			block_on(RustCrypto.encrypt(ENC, &KEY, b"secret", AAD)).unwrap();
+		assert!(block_on(RustCrypto.decrypt(ENC, &[8; 32], &sealed, AAD)).is_err());
 	}
 
 	#[test]
 	fn decrypt_rejects_the_wrong_aad() {
-		let sealed = block_on(RustCrypto.encrypt(&KEY, b"secret", AAD)).unwrap();
-		assert!(block_on(RustCrypto.decrypt(&KEY, &sealed, b"other")).is_err());
+		let sealed =
+			block_on(RustCrypto.encrypt(ENC, &KEY, b"secret", AAD)).unwrap();
+		assert!(
+			block_on(RustCrypto.decrypt(ENC, &KEY, &sealed, b"other")).is_err()
+		);
 	}
 
 	#[test]
 	fn decrypt_rejects_any_changed_byte() {
-		let sealed = block_on(RustCrypto.encrypt(&KEY, b"secret", AAD)).unwrap();
+		let sealed =
+			block_on(RustCrypto.encrypt(ENC, &KEY, b"secret", AAD)).unwrap();
 		for i in 0..sealed.len() {
-			let result = block_on(RustCrypto.decrypt(&KEY, &flip(&sealed, i), AAD));
+			let result =
+				block_on(RustCrypto.decrypt(ENC, &KEY, &flip(&sealed, i), AAD));
 			assert!(result.is_err(), "accepted a change at byte {i}");
 		}
 	}
@@ -346,100 +449,159 @@ mod tests {
 	#[test]
 	fn decrypt_rejects_input_shorter_than_nonce_and_tag() {
 		let short = [0u8; NONCE_LENGTH + TAG_LENGTH - 1];
-		assert!(block_on(RustCrypto.decrypt(&KEY, &short, AAD)).is_err());
+		assert!(block_on(RustCrypto.decrypt(ENC, &KEY, &short, AAD)).is_err());
 	}
 
 	#[test]
-	fn generated_keys_are_pkcs8_and_uncompressed_sec1() {
-		for keys in [
-			block_on(RustCrypto.sign_generate()).unwrap(),
-			block_on(RustCrypto.ecdh_generate()).unwrap(),
-		] {
-			assert!(SecretKey::from_pkcs8_der(&keys.private).is_ok());
-			assert_eq!(keys.public.len(), PUBLIC_KEY_LENGTH);
+	fn signing_keys_are_pkcs8_p256_and_uncompressed_sec1() {
+		let keys = block_on(RustCrypto.sign_generate(ES256)).unwrap();
+		assert!(is_pkcs8_on(Curve::P256, &keys.private));
+		assert_eq!(keys.public.len(), 65);
+		assert_eq!(keys.public[0], 0x04);
+	}
+
+	#[test]
+	fn ecdh_keys_are_pkcs8_and_uncompressed_sec1_on_the_asked_curve() {
+		for curve in CURVES {
+			let keys = block_on(RustCrypto.ecdh_generate(curve)).unwrap();
+			assert!(is_pkcs8_on(curve, &keys.private), "{curve:?}");
+			for other in CURVES.into_iter().filter(|c| *c != curve) {
+				assert!(!is_pkcs8_on(other, &keys.private), "{curve:?} as {other:?}");
+			}
+			assert_eq!(keys.public.len(), 1 + 2 * curve.coordinate_size());
 			assert_eq!(keys.public[0], 0x04);
 		}
 	}
 
 	#[test]
-	fn ecdh_gives_both_sides_the_same_32_byte_secret() {
-		let alice = block_on(RustCrypto.ecdh_generate()).unwrap();
-		let bob = block_on(RustCrypto.ecdh_generate()).unwrap();
-		let from_alice =
-			block_on(RustCrypto.ecdh(&alice.private, &bob.public)).unwrap();
-		let from_bob =
-			block_on(RustCrypto.ecdh(&bob.private, &alice.public)).unwrap();
-		assert_eq!(from_alice, from_bob);
-		assert_eq!(from_alice.len(), 32);
+	fn ecdh_supports_the_current_curve() {
+		let keys = block_on(RustCrypto.ecdh_generate(Curve::CURRENT)).unwrap();
+		let secret =
+			block_on(RustCrypto.ecdh(Curve::CURRENT, &keys.private, &keys.public));
+		assert!(secret.is_ok());
+	}
+
+	#[test]
+	fn ecdh_gives_both_sides_the_same_coordinate_sized_secret() {
+		for curve in CURVES {
+			let alice = block_on(RustCrypto.ecdh_generate(curve)).unwrap();
+			let bob = block_on(RustCrypto.ecdh_generate(curve)).unwrap();
+			let from_alice =
+				block_on(RustCrypto.ecdh(curve, &alice.private, &bob.public)).unwrap();
+			let from_bob =
+				block_on(RustCrypto.ecdh(curve, &bob.private, &alice.public)).unwrap();
+			assert_eq!(from_alice, from_bob, "{curve:?}");
+			assert_eq!(from_alice.len(), curve.coordinate_size(), "{curve:?}");
+		}
 	}
 
 	#[test]
 	fn ecdh_rejects_a_compressed_public_key() {
-		let alice = block_on(RustCrypto.ecdh_generate()).unwrap();
-		let bob = SecretKey::random(&mut OsRng).public_key();
-		let compressed = bob.to_encoded_point(true);
-		let result =
-			block_on(RustCrypto.ecdh(&alice.private, compressed.as_bytes()));
-		assert!(result.is_err());
+		for curve in CURVES {
+			let alice = block_on(RustCrypto.ecdh_generate(curve)).unwrap();
+			let result =
+				block_on(RustCrypto.ecdh(curve, &alice.private, &compressed(curve)));
+			assert!(result.is_err(), "{curve:?}");
+		}
 	}
 
 	#[test]
 	fn ecdh_rejects_a_point_off_the_curve() {
-		let alice = block_on(RustCrypto.ecdh_generate()).unwrap();
-		assert!(block_on(RustCrypto.ecdh(&alice.private, &off_curve())).is_err());
+		for curve in CURVES {
+			let alice = block_on(RustCrypto.ecdh_generate(curve)).unwrap();
+			let result =
+				block_on(RustCrypto.ecdh(curve, &alice.private, &off_curve(curve)));
+			assert!(result.is_err(), "{curve:?}");
+		}
 	}
 
 	#[test]
 	fn ecdh_rejects_a_private_key_that_is_not_pkcs8() {
-		let bob = block_on(RustCrypto.ecdh_generate()).unwrap();
-		assert!(block_on(RustCrypto.ecdh(b"not a key", &bob.public)).is_err());
+		for curve in CURVES {
+			let bob = block_on(RustCrypto.ecdh_generate(curve)).unwrap();
+			let result = block_on(RustCrypto.ecdh(curve, b"not a key", &bob.public));
+			assert!(result.is_err(), "{curve:?}");
+		}
+	}
+
+	#[test]
+	fn ecdh_rejects_keys_from_another_curve() {
+		for curve in CURVES {
+			let own = block_on(RustCrypto.ecdh_generate(curve)).unwrap();
+			for other in CURVES.into_iter().filter(|c| *c != curve) {
+				let foreign = block_on(RustCrypto.ecdh_generate(other)).unwrap();
+				let foreign_public =
+					block_on(RustCrypto.ecdh(curve, &own.private, &foreign.public));
+				let foreign_private =
+					block_on(RustCrypto.ecdh(curve, &foreign.private, &own.public));
+				assert!(foreign_public.is_err(), "{other:?} public on {curve:?}");
+				assert!(foreign_private.is_err(), "{other:?} private on {curve:?}");
+			}
+		}
+	}
+
+	#[test]
+	fn p521_is_not_implemented() {
+		let generated = block_on(RustCrypto.ecdh_generate(Curve::P521));
+		let agreed = block_on(RustCrypto.ecdh(Curve::P521, &[], &[]));
+		assert!(matches!(generated, Err(CryptoError::NotImplemented)));
+		assert!(matches!(agreed, Err(CryptoError::NotImplemented)));
 	}
 
 	#[test]
 	fn a_signature_is_64_bytes_and_verifies() {
-		let keys = block_on(RustCrypto.sign_generate()).unwrap();
-		let signature = block_on(RustCrypto.sign(&keys.private, b"data")).unwrap();
+		let keys = block_on(RustCrypto.sign_generate(ES256)).unwrap();
+		let signature =
+			block_on(RustCrypto.sign(ES256, &keys.private, b"data")).unwrap();
 		assert_eq!(signature.len(), SIGNATURE_LENGTH);
 		assert!(
-			block_on(RustCrypto.verify(&keys.public, b"data", &signature)).unwrap()
+			block_on(RustCrypto.verify(ES256, &keys.public, b"data", &signature))
+				.unwrap()
 		);
 	}
 
 	#[test]
 	fn verify_is_false_for_other_data() {
-		let keys = block_on(RustCrypto.sign_generate()).unwrap();
-		let signature = block_on(RustCrypto.sign(&keys.private, b"data")).unwrap();
+		let keys = block_on(RustCrypto.sign_generate(ES256)).unwrap();
+		let signature =
+			block_on(RustCrypto.sign(ES256, &keys.private, b"data")).unwrap();
 		assert!(
-			!block_on(RustCrypto.verify(&keys.public, b"other", &signature)).unwrap()
+			!block_on(RustCrypto.verify(ES256, &keys.public, b"other", &signature))
+				.unwrap()
 		);
 	}
 
 	#[test]
 	fn verify_is_false_for_another_key() {
-		let keys = block_on(RustCrypto.sign_generate()).unwrap();
-		let other = block_on(RustCrypto.sign_generate()).unwrap();
-		let signature = block_on(RustCrypto.sign(&keys.private, b"data")).unwrap();
+		let keys = block_on(RustCrypto.sign_generate(ES256)).unwrap();
+		let other = block_on(RustCrypto.sign_generate(ES256)).unwrap();
+		let signature =
+			block_on(RustCrypto.sign(ES256, &keys.private, b"data")).unwrap();
 		assert!(
-			!block_on(RustCrypto.verify(&other.public, b"data", &signature)).unwrap()
+			!block_on(RustCrypto.verify(ES256, &other.public, b"data", &signature))
+				.unwrap()
 		);
 	}
 
 	#[test]
 	fn verify_is_false_for_any_changed_signature_byte() {
-		let keys = block_on(RustCrypto.sign_generate()).unwrap();
-		let signature = block_on(RustCrypto.sign(&keys.private, b"data")).unwrap();
+		let keys = block_on(RustCrypto.sign_generate(ES256)).unwrap();
+		let signature =
+			block_on(RustCrypto.sign(ES256, &keys.private, b"data")).unwrap();
 		for i in 0..signature.len() {
 			let changed = flip(&signature, i);
 			let valid =
-				block_on(RustCrypto.verify(&keys.public, b"data", &changed)).unwrap();
+				block_on(RustCrypto.verify(ES256, &keys.public, b"data", &changed))
+					.unwrap();
 			assert!(!valid, "accepted a change at byte {i}");
 		}
 	}
 
 	#[test]
 	fn verify_is_false_for_a_malformed_signature() {
-		let keys = block_on(RustCrypto.sign_generate()).unwrap();
-		let signature = block_on(RustCrypto.sign(&keys.private, b"data")).unwrap();
+		let keys = block_on(RustCrypto.sign_generate(ES256)).unwrap();
+		let signature =
+			block_on(RustCrypto.sign(ES256, &keys.private, b"data")).unwrap();
 		for malformed in [
 			vec![],
 			signature[..SIGNATURE_LENGTH - 1].to_vec(),
@@ -447,24 +609,40 @@ mod tests {
 			vec![0; SIGNATURE_LENGTH],
 		] {
 			let valid =
-				block_on(RustCrypto.verify(&keys.public, b"data", &malformed)).unwrap();
+				block_on(RustCrypto.verify(ES256, &keys.public, b"data", &malformed))
+					.unwrap();
 			assert!(!valid, "accepted a {}-byte signature", malformed.len());
 		}
 	}
 
 	#[test]
 	fn verify_errors_for_a_broken_public_key() {
-		let keys = block_on(RustCrypto.sign_generate()).unwrap();
-		let signature = block_on(RustCrypto.sign(&keys.private, b"data")).unwrap();
-		for broken in [vec![], keys.public[..64].to_vec(), off_curve()] {
-			let result = block_on(RustCrypto.verify(&broken, b"data", &signature));
+		let keys = block_on(RustCrypto.sign_generate(ES256)).unwrap();
+		let signature =
+			block_on(RustCrypto.sign(ES256, &keys.private, b"data")).unwrap();
+		let p384 = block_on(RustCrypto.ecdh_generate(Curve::P384)).unwrap();
+		for broken in [
+			vec![],
+			keys.public[..64].to_vec(),
+			off_curve(Curve::P256),
+			compressed(Curve::P256),
+			p384.public,
+		] {
+			let result =
+				block_on(RustCrypto.verify(ES256, &broken, b"data", &signature));
 			assert!(result.is_err(), "accepted a {}-byte key", broken.len());
 		}
 	}
 
 	#[test]
 	fn sign_rejects_a_private_key_that_is_not_pkcs8() {
-		assert!(block_on(RustCrypto.sign(b"not a key", b"data")).is_err());
+		assert!(block_on(RustCrypto.sign(ES256, b"not a key", b"data")).is_err());
+	}
+
+	#[test]
+	fn sign_rejects_a_p384_private_key() {
+		let p384 = block_on(RustCrypto.ecdh_generate(Curve::P384)).unwrap();
+		assert!(block_on(RustCrypto.sign(ES256, &p384.private, b"data")).is_err());
 	}
 
 	#[test]
@@ -594,17 +772,21 @@ mod tests {
 	#[test]
 	fn ecdh_secret_unwraps_what_the_other_side_wrapped() {
 		// The flow wallet-frontend uses: a throwaway key wraps for a recipient,
-		// and the recipient unwraps with its own private key.
-		let throwaway = block_on(RustCrypto.ecdh_generate()).unwrap();
-		let recipient = block_on(RustCrypto.ecdh_generate()).unwrap();
+		// and the recipient unwraps with its own private key. Its raw P-256
+		// secret is used as the 32-byte kek directly.
+		let p256 = Curve::P256;
+		let throwaway = block_on(RustCrypto.ecdh_generate(p256)).unwrap();
+		let recipient = block_on(RustCrypto.ecdh_generate(p256)).unwrap();
 		let content_key = block_on(RustCrypto.random(32)).unwrap();
 
 		let sender_kek =
-			block_on(RustCrypto.ecdh(&throwaway.private, &recipient.public)).unwrap();
+			block_on(RustCrypto.ecdh(p256, &throwaway.private, &recipient.public))
+				.unwrap();
 		let wrapped =
 			block_on(RustCrypto.wrap_key(&sender_kek, &content_key)).unwrap();
 		let recipient_kek =
-			block_on(RustCrypto.ecdh(&recipient.private, &throwaway.public)).unwrap();
+			block_on(RustCrypto.ecdh(p256, &recipient.private, &throwaway.public))
+				.unwrap();
 		let unwrapped =
 			block_on(RustCrypto.unwrap_key(&recipient_kek, &wrapped)).unwrap();
 
@@ -613,15 +795,18 @@ mod tests {
 
 	#[test]
 	fn ecdh_secret_of_another_recipient_does_not_unwrap() {
-		let throwaway = block_on(RustCrypto.ecdh_generate()).unwrap();
-		let recipient = block_on(RustCrypto.ecdh_generate()).unwrap();
-		let stranger = block_on(RustCrypto.ecdh_generate()).unwrap();
+		let p256 = Curve::P256;
+		let throwaway = block_on(RustCrypto.ecdh_generate(p256)).unwrap();
+		let recipient = block_on(RustCrypto.ecdh_generate(p256)).unwrap();
+		let stranger = block_on(RustCrypto.ecdh_generate(p256)).unwrap();
 
 		let kek =
-			block_on(RustCrypto.ecdh(&throwaway.private, &recipient.public)).unwrap();
+			block_on(RustCrypto.ecdh(p256, &throwaway.private, &recipient.public))
+				.unwrap();
 		let wrapped = block_on(RustCrypto.wrap_key(&kek, &[9; 32])).unwrap();
 		let stranger_kek =
-			block_on(RustCrypto.ecdh(&stranger.private, &throwaway.public)).unwrap();
+			block_on(RustCrypto.ecdh(p256, &stranger.private, &throwaway.public))
+				.unwrap();
 
 		assert!(block_on(RustCrypto.unwrap_key(&stranger_kek, &wrapped)).is_err());
 	}
@@ -648,8 +833,34 @@ mod tests {
 		changed
 	}
 
-	/// 65 bytes in the uncompressed format, but (0, 0) isn't on P-256.
-	fn off_curve() -> Vec<u8> {
-		[[0x04].as_slice(), &[0; 64]].concat()
+	/// The right length in the uncompressed format, but (0, 0) isn't on the
+	/// curve.
+	fn off_curve(curve: Curve) -> Vec<u8> {
+		[[0x04].as_slice(), &vec![0; 2 * curve.coordinate_size()]].concat()
+	}
+
+	/// A valid point, but in the compressed form the core never writes.
+	fn compressed(curve: Curve) -> Vec<u8> {
+		match curve {
+			Curve::P256 => p256::SecretKey::random(&mut OsRng)
+				.public_key()
+				.to_encoded_point(true)
+				.as_bytes()
+				.to_vec(),
+			Curve::P384 => p384::SecretKey::random(&mut OsRng)
+				.public_key()
+				.to_encoded_point(true)
+				.as_bytes()
+				.to_vec(),
+			Curve::P521 => unimplemented!("no P-521 support"),
+		}
+	}
+
+	fn is_pkcs8_on(curve: Curve, der: &[u8]) -> bool {
+		match curve {
+			Curve::P256 => p256::SecretKey::from_pkcs8_der(der).is_ok(),
+			Curve::P384 => p384::SecretKey::from_pkcs8_der(der).is_ok(),
+			Curve::P521 => unimplemented!("no P-521 support"),
+		}
 	}
 }
