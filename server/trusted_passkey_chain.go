@@ -312,7 +312,7 @@ type rawPasskey struct {
 	ChainSigningKey                 cbor.RawMessage `cbor:"chain_signing_key"`
 	ChainSigningPrivateKeyEncrypted *[]byte         `cbor:"chain_signing_private_key_encrypted"`
 	RecipientKey                    cbor.RawMessage `cbor:"recipient_key"`
-	EcdhPrivateKeyEncrypted         *[]byte         `cbor:"ecdh_private_key_encrypted"`
+	RecipientPrivateKeyEncrypted    *[]byte         `cbor:"recipient_private_key_encrypted"`
 }
 
 // passkeyDecMode refuses a field written twice, as the client does, but
@@ -334,7 +334,7 @@ func ParseStepPasskeys(body ParsedStepBody) ([]StepPasskey, error) {
 		}
 
 		if raw.CredentialID == nil || raw.PrfInput == nil || raw.HkdfInput == nil ||
-			raw.ChainSigningPrivateKeyEncrypted == nil || raw.EcdhPrivateKeyEncrypted == nil {
+			raw.ChainSigningPrivateKeyEncrypted == nil || raw.RecipientPrivateKeyEncrypted == nil {
 			return nil, errMissingField
 		}
 

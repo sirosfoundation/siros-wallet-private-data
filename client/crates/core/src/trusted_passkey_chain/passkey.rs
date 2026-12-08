@@ -40,7 +40,7 @@ pub struct Passkey {
 	pub(super) recipient_key: RecipientKey,
 
 	#[serde(with = "serde_bytes")]
-	pub(super) ecdh_private_key_encrypted: Vec<u8>,
+	pub(super) recipient_private_key_encrypted: Vec<u8>,
 }
 
 pub(super) const HKDF_INFO: &[u8] = b"wallet-passkey-v1";
@@ -76,7 +76,7 @@ impl Passkey {
 		.await?;
 
 		let ecdh_aad = derive_aad(&credential_id, b"ecdh");
-		let ecdh_private_key_encrypted = cose::encryption::encrypt0(
+		let recipient_private_key_encrypted = cose::encryption::encrypt0(
 			crypto,
 			EncryptAlg::CURRENT,
 			Typ::PrivateKeyV1,
@@ -93,7 +93,7 @@ impl Passkey {
 			chain_signing_key: chain_signing.public,
 			chain_signing_private_key_encrypted,
 			recipient_key: ecdh.public,
-			ecdh_private_key_encrypted,
+			recipient_private_key_encrypted,
 		};
 
 		let signer = ChainSigner::new(
@@ -157,7 +157,7 @@ impl Passkey {
 		let ecdh_aad = derive_aad(&self.credential_id, b"ecdh");
 		let private_ecdh_key = decrypt0(
 			crypto,
-			&self.ecdh_private_key_encrypted,
+			&self.recipient_private_key_encrypted,
 			Typ::PrivateKeyV1,
 			&wrapping_key,
 			&ecdh_aad,

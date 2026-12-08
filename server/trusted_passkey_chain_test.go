@@ -530,7 +530,7 @@ func TestAppendRejectsAnIncompletePasskeyEntry(t *testing.T) {
 		"prf_input",
 		"hkdf_input",
 		"chain_signing_private_key_encrypted",
-		"ecdh_private_key_encrypted",
+		"recipient_private_key_encrypted",
 	} {
 		add(field+" missing", p.with(func(e map[string]any) {
 			delete(e, field)
@@ -550,7 +550,7 @@ func TestAppendRejectsAnIncompletePasskeyEntry(t *testing.T) {
 		"chain_signing_key", fields["chain_signing_key"],
 		"chain_signing_private_key_encrypted", fields["chain_signing_private_key_encrypted"],
 		"recipient_key", fields["recipient_key"],
-		"ecdh_private_key_encrypted", fields["ecdh_private_key_encrypted"],
+		"recipient_private_key_encrypted", fields["recipient_private_key_encrypted"],
 	))
 
 	for _, tc := range cases {
@@ -1586,7 +1586,7 @@ func (p *testPasskey) entryFields() map[string]any {
 		"chain_signing_key":                   signingKeyMap(&p.key.PublicKey),
 		"chain_signing_private_key_encrypted": []byte("encrypted"),
 		"recipient_key":                       recipientKeyMap(p.recipient),
-		"ecdh_private_key_encrypted":          []byte("encrypted"),
+		"recipient_private_key_encrypted":     []byte("encrypted"),
 	}
 }
 

@@ -1687,7 +1687,7 @@ mod passkey_new {
 				),
 				(
 					"ecdh",
-					&passkey.ecdh_private_key_encrypted,
+					&passkey.recipient_private_key_encrypted,
 					&b"ecdh"[..],
 					&ecdh_private,
 				),
@@ -1803,9 +1803,9 @@ mod passkey_unlock {
 			let (passkey, _, _) = new_passkey(&crypto).await;
 			let swapped = Passkey {
 				chain_signing_private_key_encrypted: passkey
-					.ecdh_private_key_encrypted
+					.recipient_private_key_encrypted
 					.clone(),
-				ecdh_private_key_encrypted: passkey
+				recipient_private_key_encrypted: passkey
 					.chain_signing_private_key_encrypted
 					.clone(),
 				..passkey
@@ -1948,8 +1948,8 @@ mod passkey_unlock {
 				..passkey.clone()
 			};
 			let newer_ecdh = Passkey {
-				ecdh_private_key_encrypted: with_private_key_version(
-					&passkey.ecdh_private_key_encrypted,
+				recipient_private_key_encrypted: with_private_key_version(
+					&passkey.recipient_private_key_encrypted,
 					2,
 				),
 				..passkey
@@ -2683,7 +2683,7 @@ fn passkey(id: u8) -> Passkey {
 		chain_signing_key: signing_key(point(SignAlg::CURRENT.curve(), id)),
 		chain_signing_private_key_encrypted: vec![id; 60],
 		recipient_key: recipient_key(point(Curve::CURRENT, id)),
-		ecdh_private_key_encrypted: vec![id; 60],
+		recipient_private_key_encrypted: vec![id; 60],
 	}
 }
 
