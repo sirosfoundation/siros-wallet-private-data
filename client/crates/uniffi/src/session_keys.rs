@@ -1,9 +1,9 @@
 use siros_wallet_private_data::{
-	hash::Hash,
 	cose::keys::Key,
+	hash::Hash,
 	session_keys::{
 		Error,
-		keys::{Keys},
+		keys::Keys,
 		permit::{Permit, PermitData},
 		recipients,
 		signature::{sign, verify},
@@ -78,26 +78,12 @@ impl SessionKeys {
 
 	/// The session's signing key.
 	pub fn signing_key(&self) -> Result<Vec<u8>, UniffiError> {
-		Ok(
-			self
-				.inner
-				.signing_key()?
-				.public()
-				.bytes()
-				.to_vec()
-		)
+		Ok(self.inner.signing_key()?.public().bytes().to_vec())
 	}
 
 	/// The session's recipient key.
 	pub fn recipient_key(&self) -> Result<Vec<u8>, UniffiError> {
-		Ok(
-			self
-				.inner
-				.recipient_key()?
-				.public()
-				.bytes()
-				.to_vec()
-		)
+		Ok(self.inner.recipient_key()?.public().bytes().to_vec())
 	}
 
 	/// Serialize the session keys. Useful for storage.
@@ -166,7 +152,10 @@ impl SessionPermit {
 		pollster::block_on(async {
 			let data = self.inner.verify_self(&crypto, &chain, &step_hash).await?;
 
-			Ok(SessionPermitData { inner: data })
+			Ok(SessionPermitData {
+				inner: data,
+				step_hash,
+			})
 		})
 	}
 
@@ -175,28 +164,27 @@ impl SessionPermit {
 	pub fn verify_data(
 		&self,
 		chain: &TrustedPasskeyChain,
-		step_hash: Vec<u8>,
 		data: Vec<u8>,
 		signature: Vec<u8>,
 	) -> Result<SessionPermitData, UniffiError> {
 		let crypto = RustCrypto;
 		let chain = chain.chain()?;
-		let step_hash = Hash::from_bytes(&step_hash)
-			.map_err(|_| Error::InvalidInput("invalid step hash"))?;
 
 		pollster::block_on(async {
-			let result =
-				verify(&crypto, &chain, &self.inner, &step_hash, &data, &signature)
-					.await?;
+			let (permit_data, step_hash) =
+				verify(&crypto, &chain, &self.inner, &signature, &data).await?;
 
-			Ok(SessionPermitData { inner: result })
+			Ok(SessionPermitData {
+				inner: permit_data,
+				step_hash,
+			})
 		})
 	}
 
 	/// The permit's ID. Leaves out the signature, which can change without the
 	/// key.
 	pub fn hash(&self) -> Result<Vec<u8>, UniffiError> {
-		Ok(self.inner.hash().to_bytes().map_err(Error::from)?)
+		Ok(self.inner.hash()?.to_bytes().map_err(Error::from)?)
 	}
 
 	/// Doesn't check the signature: use `verify_self` too.
@@ -205,8 +193,8 @@ impl SessionPermit {
 	}
 
 	/// To CBOR bytes for storage and transport.
-	pub fn to_bytes(&self) -> Result<Vec<u8>, UniffiError> {
-		Ok(self.inner.to_bytes()?)
+	pub fn to_bytes(&self) -> Vec<u8> {
+		self.inner.to_bytes()
 	}
 
 	/// Unpack from CBOR bytes for use.
@@ -223,6 +211,7 @@ impl SessionPermit {
 #[derive(uniffi::Object)]
 pub struct SessionPermitData {
 	inner: PermitData,
+	step_hash: Hash,
 }
 
 #[uniffi::export]
@@ -231,15 +220,18 @@ impl SessionPermitData {
 	pub fn credential_id(&self) -> Vec<u8> {
 		self.inner.credential_id().to_vec()
 	}
-
-	/// The session's public signing key.
-	pub fn signing_public_key(&self) -> Vec<u8> {
-		self.inner.signing_public_key().to_vec()
+	pub fn step_hash(&self) -> Result<Vec<u8>, UniffiError> {
+		Ok(self.step_hash.to_bytes().map_err(Error::from)?.to_vec())
 	}
 
-	/// The session's public ECDH key.
-	pub fn ecdh_public_key(&self) -> Vec<u8> {
-		self.inner.ecdh_public_key().to_vec()
+	/// The session's public signing key.
+	pub fn public_signing_key(&self) -> Vec<u8> {
+		self.inner.signing_key().public().bytes().to_vec()
+	}
+
+	/// The session's public recipient key.
+	pub fn public_recipient_key(&self) -> Vec<u8> {
+		self.inner.recipient_key().public().bytes().to_vec()
 	}
 
 	/// Unix time in seconds after which writers stop using the permit.

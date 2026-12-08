@@ -258,14 +258,14 @@ impl SessionPermitData {
 	}
 
 	/// The session's public signing key.
-	#[wasm_bindgen(getter, js_name = signingKey)]
-	pub fn signing_key(&self) -> Vec<u8> {
+	#[wasm_bindgen(getter, js_name = publicSigningKey)]
+	pub fn public_signing_key(&self) -> Vec<u8> {
 		self.inner.signing_key().public().bytes().to_vec()
 	}
 
 	/// The session's public recipient key.
-	#[wasm_bindgen(getter, js_name = recipientKey)]
-	pub fn recipient_key(&self) -> Vec<u8> {
+	#[wasm_bindgen(getter, js_name = publicRecipientKey)]
+	pub fn public_recipient_key(&self) -> Vec<u8> {
 		self.inner.recipient_key().public().bytes().to_vec()
 	}
 
