@@ -16,12 +16,6 @@ import (
 )
 
 const ChainStepSizeLimit = 64 << 10
-const StepVersion1 = 1
-
-// StepSignLabel is put in front of a step body before signing, so a step
-// signature can't be reused as any other kind of signature. Must match
-// SIGN_STEP_LABEL in the Rust client.
-var StepSignLabel = []byte("wallet-step-v1")
 
 type TrustedPasskeyChainStorage interface {
 	// Steps returns the account's steps, oldest first.
