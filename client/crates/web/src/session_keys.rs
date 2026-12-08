@@ -64,35 +64,38 @@ impl SessionKeys {
 		})
 	}
 
-	/// Lets a reloaded tab open data without a passkey,
-	/// the private key stays here.
-	#[wasm_bindgen(js_name = unwrapKey)]
-	pub async fn unwrap_key(
+	/// Decrypt data that was locked for this session's key.
+	#[wasm_bindgen(js_name = decrypt)]
+	pub async fn decrypt(
 		&self,
-		#[wasm_bindgen(js_name = ephemeralPublic)] ephemeral_public: &[u8],
-		#[wasm_bindgen(js_name = wrappedKey)] wrapped_key: &[u8],
+		bytes: &[u8],
+		kid: &[u8],
+		#[wasm_bindgen(js_name = externalAad)] external_aad: &[u8],
 	) -> Result<Vec<u8>, JsValue> {
 		let crypto = web_crypto()?;
 
-		let unwrapped_key = self
-			.inner
-			.unwrap_key(&crypto, ephemeral_public, wrapped_key)
-			.await
-			.map_err(js_error)?;
+		let res = self.inner.decrypt(
+			&crypto,
+			bytes,
+			kid,
+			external_aad
+		)
+		.await
+		.map_err(js_error)?;
 
-		Ok(unwrapped_key)
+		Ok(res)
 	}
 
 	/// The session's signing key.
 	#[wasm_bindgen(js_name = signingPublicKey)]
 	pub fn signing_public_key(&self) -> Vec<u8> {
-		self.inner.signing_public_key().to_vec()
+		self.inner.signing_public_key().bytes().to_vec()
 	}
 
 	/// The session's ECDH key.
 	#[wasm_bindgen(js_name = ecdhPublicKey)]
 	pub fn ecdh_public_key(&self) -> Vec<u8> {
-		self.inner.ecdh_public_key().to_vec()
+		self.inner.ecdh_public_key().bytes().to_vec()
 	}
 
 	/// Serialize the session keys. Useful for storage.
