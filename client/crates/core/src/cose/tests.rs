@@ -2588,10 +2588,18 @@ mod encrypt {
 				key.params.push((Label::Int(-4), Value::Bytes(vec![3; 32])));
 				key.to_cbor_value().unwrap()
 			};
+			let p384 = crypto.ecdh_generate(Curve::P384).await.unwrap();
+			let on_another_curve = ec2_to_cose_key(Curve::P384, &p384.public)
+				.unwrap()
+				.to_cbor_value()
+				.unwrap();
 			let cases: Vec<(&str, Option<Value>)> = vec![
 				("missing", None),
 				("not a COSE_Key", Some(Value::Bytes(a.public.clone()))),
 				("carries its private part", Some(with_private)),
+				// Comes from the sender, so it's bad input, not an internal error.
+				("off the curve", Some(p256_key().to_cbor_value().unwrap())),
+				("on another curve than mine", Some(on_another_curve)),
 			];
 
 			for (name, value) in cases {

@@ -1926,7 +1926,41 @@ mod passkey_unlock {
 			};
 
 			let result = swapped.unlock(&crypto, &PRF_OUTPUT).await;
-			assert_eq!(code(result), "unlock_failed");
+			assert_eq!(code(result), "invalid_input");
+		});
+	}
+
+	/// Only a failed decryption means the wrong passkey. A key stored by a
+	/// newer version says so, instead of looking like a wrong PRF output.
+	#[test]
+	fn reports_a_newer_private_key_as_an_unsupported_version() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (passkey, _, _) = new_passkey(&crypto).await;
+			let newer_signing = Passkey {
+				chain_signing_private_key_encrypted: with_private_key_version(
+					&passkey.chain_signing_private_key_encrypted,
+					2,
+				),
+				..passkey.clone()
+			};
+			let newer_ecdh = Passkey {
+				ecdh_private_key_encrypted: with_private_key_version(
+					&passkey.ecdh_private_key_encrypted,
+					2,
+				),
+				..passkey
+			};
+
+			for (name, passkey) in
+				[("chain signing key", newer_signing), ("ECDH key", newer_ecdh)]
+			{
+				let result = passkey.unlock(&crypto, &PRF_OUTPUT).await;
+				assert!(
+					matches!(result, Err(Error::UnsupportedVersion(2))),
+					"{name}"
+				);
+			}
 		});
 	}
 }
@@ -2610,6 +2644,27 @@ fn step_protected() -> Header {
 /// The typ a later version of steps might use.
 fn newer_typ() -> Value {
 	Value::Text(Typ::StepV1.as_str().replace("v=1", "v=2"))
+}
+
+/// An encrypted private key as a later version might store it. The typ is
+/// read before decrypting, so the rest is left as it was.
+fn with_private_key_version(bytes: &[u8], version: u8) -> Vec<u8> {
+	let mut encrypt0 = coset::CoseEncrypt0::from_slice(bytes).unwrap();
+	let mut header = encrypt0.protected.header.clone();
+	header.rest.retain(|(label, _)| *label != coset::Label::Int(TYP));
+	header.rest.push((
+		coset::Label::Int(TYP),
+		Value::Text(
+			Typ::PrivateKeyV1
+				.as_str()
+				.replace("v=1", &format!("v={version}")),
+		),
+	));
+	encrypt0.protected = coset::ProtectedHeader {
+		original_data: None,
+		header,
+	};
+	encrypt0.to_vec().unwrap()
 }
 
 /// Every byte field is filled with `id`, so passkeys are easy to tell apart.

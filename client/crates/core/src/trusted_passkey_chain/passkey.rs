@@ -9,7 +9,7 @@ use crate::{
 			Key, PublicKey, RecipientKey, SigningKey, generate_recipient_key,
 			generate_signing_key,
 		},
-		resources::Typ,
+		resources::{CoseError, Typ},
 		signing::Signer,
 	},
 	deps::crypto::Crypto,
@@ -128,7 +128,12 @@ impl Passkey {
 			&chain_signing_aad,
 		)
 		.await
-		.map_err(|_| Error::UnlockFailed("can't decrypt the chain signing key"))?;
+		.map_err(|e| match e {
+			CoseError::DecryptFailed => {
+				Error::UnlockFailed("can't decrypt the chain signing key")
+			}
+			other => other.into(),
+		})?;
 
 		// make sure private chain signing key matches public signing key
 		let chain_signing_alg = self.chain_signing_key.alg();
@@ -158,7 +163,12 @@ impl Passkey {
 			&ecdh_aad,
 		)
 		.await
-		.map_err(|_| Error::UnlockFailed("can't decrypt the ECDH key"))?;
+		.map_err(|e| match e {
+			CoseError::DecryptFailed => {
+				Error::UnlockFailed("can't decrypt the ECDH key")
+			}
+			other => other.into(),
+		})?;
 
 		// make sure private ECDH key matches public ECDH key with a key exchange
 		let PublicKey::Ec2(curve, _) = self.recipient_key.public();

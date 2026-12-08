@@ -221,9 +221,12 @@ impl TrustedPasskeyChain {
 		external_aad: Vec<u8>,
 	) -> Result<Vec<u8>, UniffiError> {
 		let Some(unlocked) = &self.unlocked else {
-			return Err(Error::UnlockFailed(
-				"a reloaded chain can't decrypt: use the session keys",
-			).into());
+			return Err(
+				Error::UnlockFailed(
+					"a reloaded chain can't decrypt: use the session keys",
+				)
+				.into(),
+			);
 		};
 
 		pollster::block_on(async {

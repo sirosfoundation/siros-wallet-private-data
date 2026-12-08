@@ -489,10 +489,16 @@ mod session_permit_create {
 			let keys = Keys::generate(&crypto).await.unwrap();
 			let largest = i64::MAX as u64 - NOW;
 
-			let fits =
-				Permit::create(&crypto, &clock(), &chain, a.unlocked.signer(), &keys, largest)
-					.await
-					.unwrap();
+			let fits = Permit::create(
+				&crypto,
+				&clock(),
+				&chain,
+				a.unlocked.signer(),
+				&keys,
+				largest,
+			)
+			.await
+			.unwrap();
 			assert_eq!(fits.data().unwrap().expires_at(), i64::MAX as u64);
 
 			for valid_for in [largest + 1, u64::MAX] {

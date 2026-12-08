@@ -195,7 +195,10 @@ pub async fn decrypt<C: Crypto>(
 
 	let PublicKey::Ec2(curve, public) = ec2_from_cose_key(&cose_key)?;
 
-	let secret = crypto.ecdh(curve, private_key, &public).await?;
+	let secret = crypto
+		.ecdh(curve, private_key, &public)
+		.await
+		.map_err(|_| CoseError::Invalid("bad ephemeral key"))?;
 
 	let kek = kek(crypto, key_alg, &secret, &recipient.protected).await?;
 

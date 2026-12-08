@@ -260,7 +260,6 @@ pub fn encrypt_for_account_recipients(
 	let crypto = RustCrypto;
 	let clock = UniffiClock;
 
-
 	let permits: Vec<Permit> = permits
 		.iter()
 		.filter_map(|bytes| Permit::from_bytes(bytes).ok())
@@ -778,8 +777,7 @@ mod tests {
 		let bytes = encrypt_now(&chain, vec![permit.to_bytes()]).unwrap();
 		let other = encrypt_now(&chain, vec![permit.to_bytes()]).unwrap();
 
-		let swapped =
-			with_ephemeral_key(&bytes, &kid, ephemeral_key(&other, &kid));
+		let swapped = with_ephemeral_key(&bytes, &kid, ephemeral_key(&other, &kid));
 		let result = keys.decrypt(swapped, kid, AAD.to_vec());
 
 		assert_eq!(error_code(result), "invalid_input");
@@ -805,8 +803,14 @@ mod tests {
 
 		let bytes = encrypt_now(&chain, vec![]).unwrap();
 
-		assert_eq!(recipient_kids(&bytes), sorted(vec![ALICE.to_vec(), BOB.to_vec()]));
-		assert_eq!(chain.decrypt(bytes.clone(), AAD.to_vec()).unwrap(), PLAINTEXT);
+		assert_eq!(
+			recipient_kids(&bytes),
+			sorted(vec![ALICE.to_vec(), BOB.to_vec()])
+		);
+		assert_eq!(
+			chain.decrypt(bytes.clone(), AAD.to_vec()).unwrap(),
+			PLAINTEXT
+		);
 		assert_eq!(bob.decrypt(bytes, AAD.to_vec()).unwrap(), PLAINTEXT);
 	}
 
@@ -915,7 +919,10 @@ mod tests {
 
 		let bytes = encrypt_now(&reloaded, vec![permit.to_bytes()]).unwrap();
 
-		assert_eq!(chain.decrypt(bytes.clone(), AAD.to_vec()).unwrap(), PLAINTEXT);
+		assert_eq!(
+			chain.decrypt(bytes.clone(), AAD.to_vec()).unwrap(),
+			PLAINTEXT
+		);
 		assert_eq!(decrypt_as_session(&bytes, &keys, &permit), PLAINTEXT);
 	}
 
