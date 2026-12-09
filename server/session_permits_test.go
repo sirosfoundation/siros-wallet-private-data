@@ -22,12 +22,6 @@ import (
 	cose "github.com/veraison/go-cose"
 )
 
-// COSE curves the server doesn't allow, for building keys it must refuse.
-const (
-	coseCurveP256 int64 = 1
-	coseCurveP521 int64 = 3
-)
-
 func TestAddPermitStoresAValidPermit(t *testing.T) {
 	alice := newTestPasskey("alice")
 	permits, storage := permitsWith(chainOf(t, alice))

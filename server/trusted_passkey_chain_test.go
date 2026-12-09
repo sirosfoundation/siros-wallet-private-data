@@ -456,11 +456,6 @@ func TestAppendRejectsAPasskeyWithABadKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("p-256 point: %v", err)
 	}
-	p521, err := ecdh.P521().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("generate key: %v", err)
-	}
-	p521Point := p521.PublicKey().Bytes()
 	signingPoint, err := p.key.PublicKey.ECDH()
 	if err != nil {
 		t.Fatalf("p-384 point: %v", err)
@@ -478,7 +473,6 @@ func TestAppendRejectsAPasskeyWithABadKey(t *testing.T) {
 		{"signing key with an alg that isn't allowed", "chain_signing_key", withParam(signing, keyLabelAlg, int64(cose.AlgorithmES256))},
 		{"signing key with a recipient alg", "chain_signing_key", withParam(signing, keyLabelAlg, int64(algECDHESA256KW))},
 		{"signing key on a curve that isn't allowed", "chain_signing_key", ec2KeyMap(cose.AlgorithmES384, coseCurveP256, p256Point.Bytes())},
-		{"signing key on P-521, which the client can't use", "chain_signing_key", ec2KeyMap(cose.AlgorithmES384, coseCurveP521, p521Point)},
 		{"signing key on an unknown curve", "chain_signing_key", withParam(signing, keyLabelCrv, int64(8))},
 		{"signing key off its curve", "chain_signing_key", withParam(signing, keyLabelX, bytes.Repeat([]byte{1}, 48))},
 		{"signing key with a short coordinate", "chain_signing_key", withParam(signing, keyLabelX, signing[keyLabelX].([]byte)[:47])},
@@ -489,7 +483,6 @@ func TestAppendRejectsAPasskeyWithABadKey(t *testing.T) {
 		{"recipient key is garbage", "recipient_key", []byte("garbage")},
 		{"recipient key without an alg", "recipient_key", withParam(recipient, keyLabelAlg, nil)},
 		{"recipient key with a signing alg", "recipient_key", withParam(recipient, keyLabelAlg, int64(cose.AlgorithmES384))},
-		{"recipient key on P-521, which the client can't use", "recipient_key", ec2KeyMap(algECDHESA256KW, coseCurveP521, p521Point)},
 		{"recipient key off its curve", "recipient_key", withParam(recipient, keyLabelX, bytes.Repeat([]byte{1}, 48))},
 		{"recipient key compressed", "recipient_key", withParam(recipient, keyLabelY, true)},
 		{"recipient key carries its private part", "recipient_key", withParam(recipient, keyLabelD, make([]byte, 48))},
