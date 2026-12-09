@@ -9,25 +9,25 @@ pub trait Alg: Copy + 'static {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SignAlg {
-	Es256,
+	Es384,
 }
 
 impl SignAlg {
 	pub fn curve(&self) -> Curve {
 		match self {
-			SignAlg::Es256 => Curve::P256,
+			SignAlg::Es384 => Curve::P384,
 		}
 	}
 }
 
 impl Alg for SignAlg {
-	const ALLOWED: &'static [SignAlg] = &[SignAlg::Es256];
+	const ALLOWED: &'static [SignAlg] = &[SignAlg::Es384];
 
-	const CURRENT: SignAlg = SignAlg::Es256;
+	const CURRENT: SignAlg = SignAlg::Es384;
 
 	fn to_iana(&self) -> iana::Algorithm {
 		match self {
-			SignAlg::Es256 => iana::Algorithm::ES256,
+			SignAlg::Es384 => iana::Algorithm::ES384,
 		}
 	}
 }
@@ -98,19 +98,17 @@ impl Alg for KeyAgreementAlg {
 /// The EC2 curves readers accept. A new curve only needs a variant here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Curve {
-	P256,
 	P384,
 	P521,
 }
 
 impl Curve {
-	pub const ALLOWED: [Curve; 3] = [Curve::P256, Curve::P384, Curve::P521];
+	pub const ALLOWED: [Curve; 1] = [Curve::P384];
 
 	pub const CURRENT: Curve = Curve::P384;
 
 	pub fn to_iana(&self) -> iana::EllipticCurve {
 		match self {
-			Curve::P256 => iana::EllipticCurve::P_256,
 			Curve::P384 => iana::EllipticCurve::P_384,
 			Curve::P521 => iana::EllipticCurve::P_521,
 		}
@@ -119,7 +117,6 @@ impl Curve {
 	/// The size of x and of y.
 	pub fn coordinate_size(&self) -> usize {
 		match self {
-			Curve::P256 => 32,
 			Curve::P384 => 48,
 			Curve::P521 => 66,
 		}
