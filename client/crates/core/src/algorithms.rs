@@ -131,3 +131,12 @@ pub enum HkdfHash {
 	Sha256,
 	Sha384,
 }
+
+impl HkdfHash {
+	pub fn to_iana(&self) -> iana::Algorithm {
+		match self {
+			HkdfHash::Sha256 => iana::Algorithm::SHA_256,
+			HkdfHash::Sha384 => iana::Algorithm::SHA_384,
+		}
+	}
+}

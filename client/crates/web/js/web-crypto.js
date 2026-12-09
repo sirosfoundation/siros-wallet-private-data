@@ -25,6 +25,11 @@
  * @typedef {{ name: string, length: number }} EncryptAlg
  */
 
+/**
+ * HKDF hash algorithm.
+ * @typedef {string} HkdfHash
+ */
+
 const KEY_LENGTH = 32;
 const WRAPPED_KEY_LENGTH = KEY_LENGTH + 8;
 const NONCE_LENGTH = 12;
@@ -37,11 +42,6 @@ const AES_KW = Object.freeze({ name: 'AES-KW', length: 256 });
 /**
  * @type {Readonly<Curve>}
  */
-const P256 = Object.freeze({ namedCurve: 'P-256', size: 32 });
-
-/**
- * @type {Readonly<Curve>}
- */
 const P384 = Object.freeze({ namedCurve: 'P-384', size: 48 });
 
 /**
@@ -50,7 +50,6 @@ const P384 = Object.freeze({ namedCurve: 'P-384', size: 48 });
  * @type {ReadonlyMap<number, Curve>}
  */
 const CURVES = new Map([
-	[1, P256],
 	[2, P384],
 ]);
 
@@ -58,13 +57,21 @@ const CURVES = new Map([
  * @type {ReadonlyMap<number, SignAlg>}
  */
 const SIGN_ALGS = new Map([
-	[-7, Object.freeze({ curve: P256, hash: 'SHA-256' })],
+	[-35, Object.freeze({ curve: P384, hash: 'SHA-384' })],
 ]);
 
 /**
  * @type {ReadonlyMap<number, EncryptAlg>}
  */
 const ENCRYPT_ALGS = new Map([[3, AES_GCM]]);
+
+/**
+ * @type {ReadonlyMap<number, HkdfHash>}
+ */
+const HKDF_HASHES = new Map([
+	[-16, 'SHA-256'],
+	[-43, 'SHA-384'],
+]);
 
 /**
  * Web Crypto wrapper, imported by the wasm through crypto.rs; keep the two in sync.
@@ -97,14 +104,16 @@ export class WebCrypto {
 	}
 
 	/**
-	 * HKDF-SHA-256 with 32 bytes of output.
+	 * HKDF with hash, 32 bytes of output.
 	 *
+	 * @param {number} hash - COSE hash id
 	 * @param {Uint8Array} ikm
 	 * @param {Uint8Array} salt
 	 * @param {Uint8Array} info
 	 * @returns {Promise<Uint8Array>}
 	 */
-	async hkdf(ikm, salt, info) {
+	async hkdf(hash, ikm, salt, info) {
+		const hkdfHash = lookup(HKDF_HASHES, hash, 'hkdf hash algorithm');
 		assertBytesValid(ikm, 'ikm');
 		assertBytesValid(salt, 'salt');
 		assertBytesValid(info, 'info');
@@ -115,7 +124,7 @@ export class WebCrypto {
 
 		return new Uint8Array(
 			await crypto.subtle.deriveBits(
-				{ name: 'HKDF', hash: 'SHA-256', salt, info },
+				{ name: 'HKDF', hash: hkdfHash, salt, info },
 				key,
 				256,
 			),
@@ -270,16 +279,6 @@ export class WebCrypto {
 		}
 
 		return crypto.subtle.verify({ name: 'ECDSA', hash }, key, signature, data);
-	}
-
-	/**
-	 * SHA-256 digest, 32 bytes.
-	 *
-	 * @param {Uint8Array} _data
-	 * @returns {Promise<Uint8Array>}
-	 */
-	async sha256(_data) {
-		throw new Error('not implemented');
 	}
 
 	/**

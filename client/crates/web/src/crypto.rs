@@ -3,6 +3,7 @@ use js_sys::Uint8Array;
 use siros_wallet_private_data::algorithms::Alg;
 use siros_wallet_private_data::algorithms::Curve;
 use siros_wallet_private_data::algorithms::EncryptAlg;
+use siros_wallet_private_data::algorithms::HkdfHash;
 use siros_wallet_private_data::algorithms::SignAlg;
 use siros_wallet_private_data::deps::crypto::Crypto;
 use siros_wallet_private_data::deps::crypto::CryptoError;
@@ -24,11 +25,10 @@ extern "C" {
 
 	#[wasm_bindgen(method, js_name = random)]
 	fn js_random(this: &WebCrypto, length: f64) -> Promise;
-	#[wasm_bindgen(method, js_name = sha256)]
-	fn js_sha256(this: &WebCrypto, data: Uint8Array) -> Promise;
 	#[wasm_bindgen(method, js_name = hkdf)]
 	fn js_hkdf(
 		this: &WebCrypto,
+		hash: f64,
 		ikm: Uint8Array,
 		salt: Uint8Array,
 		info: Uint8Array,
@@ -111,17 +111,20 @@ impl Crypto for WebCrypto {
 		bytes(self.js_random(len as f64)).await
 	}
 
-	async fn sha256(&self, data: &[u8]) -> Result<Vec<u8>> {
-		bytes(self.js_sha256(data.into())).await
-	}
-
 	async fn hkdf(
 		&self,
+		hash: HkdfHash,
 		ikm: &[u8],
 		salt: &[u8],
 		info: &[u8],
 	) -> Result<Vec<u8>> {
-		bytes(self.js_hkdf(ikm.into(), salt.into(), info.into())).await
+		bytes(self.js_hkdf(
+			iana(hash.to_iana() as i64),
+			ikm.into(),
+			salt.into(),
+			info.into(),
+		))
+		.await
 	}
 
 	async fn encrypt(
