@@ -53,7 +53,7 @@ mod sign1 {
 				.unwrap();
 
 				let sign1 = parse_sign1(&bytes, typ).unwrap();
-				verify_sign1(&crypto, &sign1, &es256_public(&key))
+				verify_sign1(&crypto, &sign1, &es384_public(&key))
 					.await
 					.unwrap();
 				assert_eq!(sign1.payload.as_deref(), Some(&b"payload"[..]), "{typ:?}");
@@ -419,7 +419,7 @@ mod sign1 {
 			let mut sign1 = CoseSign1::from_tagged_slice(&bytes).unwrap();
 			sign1.payload = Some(b"payloae".to_vec());
 
-			let result = verify_sign1(&crypto, &sign1, &es256_public(&key)).await;
+			let result = verify_sign1(&crypto, &sign1, &es384_public(&key)).await;
 
 			assert!(matches!(result, Err(CoseError::BadSignature)));
 		});
@@ -454,7 +454,7 @@ mod sign1 {
 			let reparsed =
 				parse_sign1(&sign1.to_tagged_vec().unwrap(), Typ::DataV1).unwrap();
 
-			let result = verify_sign1(&crypto, &reparsed, &es256_public(&key)).await;
+			let result = verify_sign1(&crypto, &reparsed, &es384_public(&key)).await;
 
 			assert!(matches!(result, Err(CoseError::BadSignature)));
 		});
@@ -478,7 +478,7 @@ mod sign1 {
 			let mut sign1 = CoseSign1::from_tagged_slice(&bytes).unwrap();
 			sign1.signature[0] ^= 1;
 
-			let result = verify_sign1(&crypto, &sign1, &es256_public(&key)).await;
+			let result = verify_sign1(&crypto, &sign1, &es384_public(&key)).await;
 
 			assert!(matches!(result, Err(CoseError::BadSignature)));
 		});
@@ -502,7 +502,7 @@ mod sign1 {
 			let mut sign1 = CoseSign1::from_tagged_slice(&bytes).unwrap();
 			sign1.signature.truncate(63);
 
-			let result = verify_sign1(&crypto, &sign1, &es256_public(&key)).await;
+			let result = verify_sign1(&crypto, &sign1, &es384_public(&key)).await;
 
 			assert!(matches!(result, Err(CoseError::BadSignature)));
 		});
@@ -526,7 +526,7 @@ mod sign1 {
 			.unwrap();
 			let sign1 = parse_sign1(&bytes, Typ::DataV1).unwrap();
 
-			let result = verify_sign1(&crypto, &sign1, &es256_public(&other)).await;
+			let result = verify_sign1(&crypto, &sign1, &es384_public(&other)).await;
 
 			assert!(matches!(result, Err(CoseError::BadSignature)));
 		});
@@ -654,7 +654,7 @@ mod sign {
 				sign.signatures.iter().zip([(b"a", &a), (b"b", &b)])
 			{
 				assert_eq!(signature.protected.header.key_id, kid.to_vec());
-				verify_sign_signature(&crypto, &sign, signature, &es256_public(k))
+				verify_sign_signature(&crypto, &sign, signature, &es384_public(k))
 					.await
 					.unwrap();
 			}
@@ -742,7 +742,7 @@ mod sign {
 				&crypto,
 				&sign,
 				&sign.signatures[0],
-				&es256_public(&b),
+				&es384_public(&b),
 			)
 			.await;
 
@@ -770,7 +770,7 @@ mod sign {
 
 			for (signature, k) in sign.signatures.iter().zip([&a, &b]) {
 				let result =
-					verify_sign_signature(&crypto, &sign, signature, &es256_public(k))
+					verify_sign_signature(&crypto, &sign, signature, &es384_public(k))
 						.await;
 				assert!(matches!(result, Err(CoseError::BadSignature)));
 			}
@@ -802,7 +802,7 @@ mod sign {
 				&crypto,
 				&reparsed,
 				&reparsed.signatures[0],
-				&es256_public(&a),
+				&es384_public(&a),
 			)
 			.await;
 
@@ -909,7 +909,7 @@ mod hash_envelope {
 
 				let sign1 = parse_sign1(&bytes, Typ::DataV1).unwrap();
 
-				verify_sign1(&crypto, &sign1, &es256_public(&key))
+				verify_sign1(&crypto, &sign1, &es384_public(&key))
 					.await
 					.unwrap();
 				assert_eq!(sign1.payload.as_deref(), Some(hash.digest()));
@@ -1131,7 +1131,7 @@ mod cose_key {
 	fn round_trips_a_signing_key() {
 		pollster::block_on(async {
 			let crypto = crypto();
-			let key = es256_public(&key(&crypto).await);
+			let key = es384_public(&key(&crypto).await);
 
 			let decoded: SigningKey =
 				from_cose_key(&to_cose_key(&key).unwrap()).unwrap();
@@ -1164,7 +1164,7 @@ mod cose_key {
 	fn round_trips_through_bytes() {
 		pollster::block_on(async {
 			let crypto = crypto();
-			let key = es256_public(&key(&crypto).await);
+			let key = es384_public(&key(&crypto).await);
 			let bytes = to_cose_key(&key).unwrap().to_vec().unwrap();
 
 			let decoded: SigningKey =
@@ -1557,7 +1557,7 @@ mod typed_keys {
 	#[test]
 	fn a_signing_key_serializes_as_its_cose_key() {
 		pollster::block_on(async {
-			let key = es256_public(&key(&crypto()).await);
+			let key = es384_public(&key(&crypto()).await);
 
 			let bytes = cbor_of(&key);
 
@@ -2793,7 +2793,7 @@ async fn key(crypto: &TestCrypto) -> RawKeyPair {
 	crypto.sign_generate(SignAlg::Es384).await.unwrap()
 }
 
-fn es256_public(key: &RawKeyPair) -> SigningKey {
+fn es384_public(key: &RawKeyPair) -> SigningKey {
 	SigningKey::new(
 		PublicKey::Ec2(Curve::P384, key.public.clone()),
 		SignAlg::Es384,
