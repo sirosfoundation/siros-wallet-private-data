@@ -1,3 +1,20 @@
+/// ============================================================================
+/// Author notes:
+///
+/// SESSION KEYS
+/// --------------
+///
+/// Session keys are created at chain load and used to delegate signing and
+/// encryption to a short-lived set of keypairs, rather than keeping
+/// the passkey's keys in memory or storage.
+///
+/// They are meant to only live for a day, and are intended to be stored in the
+/// client after the passkey's keys have been forgotten.
+///
+/// This is the private part of the session, the permit is public
+/// and uploaded to the backend.
+/// ============================================================================
+
 use crate::{
 	algorithms::{Alg, Curve, KeyAgreementAlg, SignAlg},
 	cose::{

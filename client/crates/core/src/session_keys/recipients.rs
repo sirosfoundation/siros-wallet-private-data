@@ -1,3 +1,17 @@
+/// ============================================================================
+/// Author notes:
+///
+/// RECIPIENTS
+/// ----------
+///
+/// A recipient is a reciever of encrypted data. In our case, we identify
+/// recipients as the public encryption keys of passkeys in the trusted chain,
+/// and as the public encryption keys of session permits.
+///
+/// When encrypting, the "writer" creates a CEK and encrypts the content
+/// with it, after which it locks the CEK for each recipient.
+/// ============================================================================
+
 use crate::{
 	algorithms::{Alg, EncryptAlg},
 	cose::{self, encryption::Recipient, resources::Typ},

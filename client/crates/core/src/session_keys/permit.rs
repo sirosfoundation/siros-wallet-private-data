@@ -1,3 +1,20 @@
+/// ============================================================================
+/// Author notes:
+///
+/// SESSION PERMIT
+/// --------------
+///
+/// A session permit is a public document signed by a trusted passkey.
+/// It is derived from a session keys, containing its public signing and
+/// recipient keys. It is uploaded to the server, and used by other clients as
+/// a recipient, meaning it can decrypt data locked for it's public
+/// recipient key.
+///
+/// A session permit is created as a CWT (COSE Web Token) and is signed by
+/// the passkey that owns the session keys, which makes it easy for other
+/// clients to verify it.
+/// ============================================================================
+
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use coset::{
 	AsCborValue, CborSerializable, CoseKey,
