@@ -340,19 +340,19 @@ mod session_keys_from_bytes {
 					"signing key labelled with another curve",
 					Box::new(|k| {
 						k.signing_public_key =
-							PublicKey::Ec2(Curve::P384, k.signing_public_key.bytes().to_vec())
+							PublicKey::Ec2(Curve::P521, k.signing_public_key.bytes().to_vec())
 					}),
 				),
 				(
 					"ecdh key labelled with another curve than stored",
 					Box::new(|k| {
 						k.ecdh_public_key =
-							PublicKey::Ec2(Curve::P256, k.ecdh_public_key.bytes().to_vec())
+							PublicKey::Ec2(Curve::P521, k.ecdh_public_key.bytes().to_vec())
 					}),
 				),
 				(
 					"stored curve isn't the ecdh key's",
-					Box::new(|k| k.curve = Curve::P256),
+					Box::new(|k| k.curve = Curve::P521),
 				),
 			];
 
