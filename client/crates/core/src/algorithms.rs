@@ -95,7 +95,7 @@ impl Alg for KeyAgreementAlg {
 	}
 }
 
-/// The EC2 curves readers accept. A new curve only needs a variant here.
+/// The EC2 curves we know. Readers accept only ALLOWED
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Curve {
 	P384,
@@ -121,4 +121,13 @@ impl Curve {
 			Curve::P521 => 66,
 		}
 	}
+}
+
+/// Supported HKDF hashes.
+/// Sha256 is still here because EcdhEsA256Kw uses it, once we upgrade
+/// that it should be removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HkdfHash {
+	Sha256,
+	Sha384,
 }

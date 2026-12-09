@@ -1,4 +1,4 @@
-use crate::algorithms::{Curve, EncryptAlg, SignAlg};
+use crate::algorithms::{Curve, EncryptAlg, HkdfHash, SignAlg};
 
 type Result<T> = std::result::Result<T, CryptoError>;
 
@@ -14,11 +14,14 @@ pub struct RawKeyPair {
 pub trait Crypto {
 	async fn random(&self, len: usize) -> Result<Vec<u8>>;
 
-	async fn sha256(&self, data: &[u8]) -> Result<Vec<u8>>;
-
-	/// HKDF-SHA-256 with 32 bytes of output.
-	async fn hkdf(&self, ikm: &[u8], salt: &[u8], info: &[u8])
-	-> Result<Vec<u8>>;
+	/// HKDF with hash, 32 bytes of output.
+	async fn hkdf(
+		&self,
+		hash: HkdfHash,
+		ikm: &[u8],
+		salt: &[u8],
+		info: &[u8],
+	) -> Result<Vec<u8>>;
 
 	/// With a fresh nonce of `alg.nonce_len()` bytes. Returns nonce ||
 	/// ciphertext.
