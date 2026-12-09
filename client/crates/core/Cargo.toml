@@ -17,7 +17,6 @@ aes-gcm = "0.10"
 aes-kw = "0.2"
 flate2 = "1.1.11"
 hkdf = "0.12"
-p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
 p384 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
 pollster = "0.4"
 rand = "0.8"

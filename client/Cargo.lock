@@ -978,7 +978,6 @@ dependencies = [
  "coset",
  "flate2",
  "hkdf",
- "p256",
  "p384",
  "pollster",
  "rand",
