@@ -11,7 +11,6 @@
 /// When encrypting, the "writer" creates a CEK and encrypts the content
 /// with it, after which it locks the CEK for each recipient.
 /// ============================================================================
-
 use crate::{
 	algorithms::{Alg, EncryptAlg},
 	cose::{self, encryption::Recipient, resources::Typ},

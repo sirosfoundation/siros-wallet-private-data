@@ -7,7 +7,7 @@ use coset::{
 };
 
 use crate::{
-	algorithms::{Alg, EncryptAlg, KeyAgreementAlg},
+	algorithms::{Alg, EncryptAlg, HkdfHash, KeyAgreementAlg},
 	cose::{
 		keys::{Key, PublicKey, RecipientKey, ec2_from_cose_key, ec2_to_cose_key},
 		resources::{CoseError, Result, Typ},
@@ -260,7 +260,9 @@ pub(super) async fn kek<C: Crypto>(
 		.to_vec()
 		.map_err(|_| CoseError::Invalid("encode failed"))?;
 
-	let kek = crypto.hkdf(ecdh_secret, &[], &context).await?;
+	let kek = crypto
+		.hkdf(HkdfHash::Sha256, ecdh_secret, &[], &context)
+		.await?;
 
 	if kek.len() != alg.kek_len() {
 		return Err(CoseError::Invalid("wrong kek length"));

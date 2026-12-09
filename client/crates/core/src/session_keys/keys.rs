@@ -14,7 +14,6 @@
 /// This is the private part of the session, the permit is public
 /// and uploaded to the backend.
 /// ============================================================================
-
 use crate::{
 	algorithms::{Alg, Curve, KeyAgreementAlg, SignAlg},
 	cose::{

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-	algorithms::{Alg, Curve, EncryptAlg, KeyAgreementAlg, SignAlg},
+	algorithms::{Alg, Curve, EncryptAlg, HkdfHash, KeyAgreementAlg, SignAlg},
 	cose::{
 		self,
 		encryption::decrypt0,
@@ -62,7 +62,9 @@ impl Passkey {
 
 		// fresh salt for HKDF, stored so we can derive the same key later
 		let hkdf_input = crypto.random(32).await?;
-		let wrapping_key = crypto.hkdf(prf_output, &hkdf_input, HKDF_INFO).await?;
+		let wrapping_key = crypto
+			.hkdf(HkdfHash::Sha384, prf_output, &hkdf_input, HKDF_INFO)
+			.await?;
 
 		let chain_signing_aad = derive_aad(&credential_id, b"chain-sign");
 		let chain_signing_private_key_encrypted = cose::encryption::encrypt0(
@@ -115,8 +117,9 @@ impl Passkey {
 		crypto: &C,
 		prf_output: &[u8],
 	) -> Result<Unlocked> {
-		let wrapping_key =
-			crypto.hkdf(prf_output, &self.hkdf_input, HKDF_INFO).await?;
+		let wrapping_key = crypto
+			.hkdf(HkdfHash::Sha384, prf_output, &self.hkdf_input, HKDF_INFO)
+			.await?;
 
 		// decrypt chain signing key
 		let chain_signing_aad = derive_aad(&self.credential_id, b"chain-sign");

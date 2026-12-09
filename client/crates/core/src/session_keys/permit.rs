@@ -14,7 +14,6 @@
 /// the passkey that owns the session keys, which makes it easy for other
 /// clients to verify it.
 /// ============================================================================
-
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use coset::{
 	AsCborValue, CborSerializable, CoseKey,

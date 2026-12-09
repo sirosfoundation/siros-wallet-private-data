@@ -1604,6 +1604,8 @@ mod chain_signer_sign_permit {
 }
 
 mod passkey_new {
+	use crate::algorithms::HkdfHash;
+
 	use super::*;
 
 	#[test]
@@ -1674,7 +1676,12 @@ mod passkey_new {
 			let crypto = crypto();
 			let (passkey, signer, ecdh_private) = new_passkey(&crypto).await;
 			let wrapping_key = crypto
-				.hkdf(&PRF_OUTPUT, &passkey.hkdf_input, HKDF_INFO)
+				.hkdf(
+					HkdfHash::Sha384,
+					&PRF_OUTPUT,
+					&passkey.hkdf_input,
+					HKDF_INFO,
+				)
 				.await
 				.unwrap();
 
@@ -1741,7 +1748,12 @@ mod passkey_new {
 			let crypto = crypto();
 			let (passkey, _, _) = new_passkey(&crypto).await;
 			let wrapping_key = crypto
-				.hkdf(&PRF_OUTPUT, &passkey.hkdf_input, HKDF_INFO)
+				.hkdf(
+					HkdfHash::Sha384,
+					&PRF_OUTPUT,
+					&passkey.hkdf_input,
+					HKDF_INFO,
+				)
 				.await
 				.unwrap();
 
@@ -1766,6 +1778,8 @@ mod passkey_new {
 }
 
 mod passkey_unlock {
+	use crate::algorithms::HkdfHash;
+
 	use super::*;
 
 	#[test]
@@ -1909,7 +1923,12 @@ mod passkey_unlock {
 			let crypto = crypto();
 			let (passkey, signer, _) = new_passkey(&crypto).await;
 			let wrapping_key = crypto
-				.hkdf(&PRF_OUTPUT, &passkey.hkdf_input, HKDF_INFO)
+				.hkdf(
+					HkdfHash::Sha384,
+					&PRF_OUTPUT,
+					&passkey.hkdf_input,
+					HKDF_INFO,
+				)
 				.await
 				.unwrap();
 			let aad = [CREDENTIAL_ID.as_slice(), b"chain-sign"].concat();
