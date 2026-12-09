@@ -116,7 +116,7 @@ func mediaTypeAndVersion(text string) (string, string, bool) {
 
 // Must match SignAlg::ALLOWED in the Rust client.
 var signAlgs = map[cose.Algorithm]int64{
-	cose.AlgorithmES256: coseCurveP256,
+	cose.AlgorithmES384: coseCurveP384,
 }
 
 // Must match KeyAgreementAlg::ALLOWED in the Rust client.
@@ -129,23 +129,17 @@ const algECDHESA256KW cose.Algorithm = -31
 
 // Must match Curve::ALLOWED in the Rust client.
 const (
-	coseCurveP256 int64 = 1
 	coseCurveP384 int64 = 2
-	coseCurveP521 int64 = 3
 )
 
 // ecdsaCurves maps a COSE curve to the curve Go checks signing keys on.
 var ecdsaCurves = map[int64]elliptic.Curve{
-	coseCurveP256: elliptic.P256(),
 	coseCurveP384: elliptic.P384(),
-	coseCurveP521: elliptic.P521(),
 }
 
 // ecdhCurves maps a COSE curve to the curve Go checks recipient keys on.
 var ecdhCurves = map[int64]ecdh.Curve{
-	coseCurveP256: ecdh.P256(),
 	coseCurveP384: ecdh.P384(),
-	coseCurveP521: ecdh.P521(),
 }
 
 // SigningKey is a public signing key bound to the one alg it's for.
@@ -286,12 +280,8 @@ func decodeParam(params map[int64]cbor.RawMessage, label int64, out any) bool {
 // for a curve that isn't allowed.
 func coordinateSize(curve int64) (int, bool) {
 	switch curve {
-	case coseCurveP256:
-		return 32, true
 	case coseCurveP384:
 		return 48, true
-	case coseCurveP521:
-		return 66, true
 	default:
 		return 0, false
 	}

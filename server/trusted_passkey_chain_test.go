@@ -126,10 +126,10 @@ func TestAppendRejectsInvalidSteps(t *testing.T) {
 	second := nextStep(t, first)
 	body := bodyBytes(t, nil, owner())
 	ownerSig := map[int64]any{
-		cose.HeaderLabelAlgorithm: int64(cose.AlgorithmES256),
+		cose.HeaderLabelAlgorithm: int64(cose.AlgorithmES384),
 		cose.HeaderLabelKeyID:     owner().id,
 	}
-	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	p256, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("generate key: %v", err)
 	}
@@ -197,14 +197,14 @@ func TestAppendRejectsInvalidSteps(t *testing.T) {
 		},
 		{
 			name: "detached body",
-			step: rawStep(t, nil, rawSignature{ownerSig, make([]byte, 64)}),
+			step: rawStep(t, nil, rawSignature{ownerSig, make([]byte, 96)}),
 			want: ErrStepUnmarshal,
 		},
 		{
 			name: "signature without an alg",
 			step: rawStep(t, body, rawSignature{
 				map[int64]any{cose.HeaderLabelKeyID: owner().id},
-				make([]byte, 64),
+				make([]byte, 96),
 			}),
 			want: ErrStepUnmarshal,
 		},
@@ -212,8 +212,8 @@ func TestAppendRejectsInvalidSteps(t *testing.T) {
 			name: "signature with an alg that isn't allowed",
 			step: signedStep(t, body, stepSigner{
 				kid: owner().id,
-				key: p384,
-				alg: cose.AlgorithmES384,
+				key: p256,
+				alg: cose.AlgorithmES256,
 			}),
 			want: ErrStepUnmarshal,
 		},
@@ -448,17 +448,22 @@ func TestAppendRejectsAPasskeyWithABadKey(t *testing.T) {
 	p := owner()
 	signing := signingKeyMap(&p.key.PublicKey)
 	recipient := recipientKeyMap(p.recipient)
-	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	p256, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("generate key: %v", err)
 	}
-	p384Point, err := p384.PublicKey.ECDH()
-	if err != nil {
-		t.Fatalf("p-384 point: %v", err)
-	}
-	signingPoint, err := p.key.PublicKey.ECDH()
+	p256Point, err := p256.PublicKey.ECDH()
 	if err != nil {
 		t.Fatalf("p-256 point: %v", err)
+	}
+	p521, err := ecdh.P521().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	p521Point := p521.PublicKey().Bytes()
+	signingPoint, err := p.key.PublicKey.ECDH()
+	if err != nil {
+		t.Fatalf("p-384 point: %v", err)
 	}
 
 	cases := []struct {
@@ -470,19 +475,21 @@ func TestAppendRejectsAPasskeyWithABadKey(t *testing.T) {
 		{"signing key is a bare point", "chain_signing_key", signingPoint.Bytes()},
 		{"signing key is garbage", "chain_signing_key", []byte("garbage")},
 		{"signing key without an alg", "chain_signing_key", withParam(signing, keyLabelAlg, nil)},
-		{"signing key with an alg that isn't allowed", "chain_signing_key", withParam(signing, keyLabelAlg, int64(cose.AlgorithmES384))},
+		{"signing key with an alg that isn't allowed", "chain_signing_key", withParam(signing, keyLabelAlg, int64(cose.AlgorithmES256))},
 		{"signing key with a recipient alg", "chain_signing_key", withParam(signing, keyLabelAlg, int64(algECDHESA256KW))},
-		{"signing key on another curve than its alg's", "chain_signing_key", ec2KeyMap(cose.AlgorithmES256, coseCurveP384, p384Point.Bytes())},
+		{"signing key on a curve that isn't allowed", "chain_signing_key", ec2KeyMap(cose.AlgorithmES384, coseCurveP256, p256Point.Bytes())},
+		{"signing key on P-521, which the client can't use", "chain_signing_key", ec2KeyMap(cose.AlgorithmES384, coseCurveP521, p521Point)},
 		{"signing key on an unknown curve", "chain_signing_key", withParam(signing, keyLabelCrv, int64(8))},
-		{"signing key off its curve", "chain_signing_key", withParam(signing, keyLabelX, bytes.Repeat([]byte{1}, 32))},
-		{"signing key with a short coordinate", "chain_signing_key", withParam(signing, keyLabelX, signing[keyLabelX].([]byte)[:31])},
+		{"signing key off its curve", "chain_signing_key", withParam(signing, keyLabelX, bytes.Repeat([]byte{1}, 48))},
+		{"signing key with a short coordinate", "chain_signing_key", withParam(signing, keyLabelX, signing[keyLabelX].([]byte)[:47])},
 		{"signing key compressed", "chain_signing_key", withParam(signing, keyLabelY, true)},
-		{"signing key carries its private part", "chain_signing_key", withParam(signing, keyLabelD, make([]byte, 32))},
+		{"signing key carries its private part", "chain_signing_key", withParam(signing, keyLabelD, make([]byte, 48))},
 		{"signing key that isn't EC2", "chain_signing_key", withParam(signing, keyLabelKty, int64(1))},
 		{"recipient key missing", "recipient_key", nil},
 		{"recipient key is garbage", "recipient_key", []byte("garbage")},
 		{"recipient key without an alg", "recipient_key", withParam(recipient, keyLabelAlg, nil)},
-		{"recipient key with a signing alg", "recipient_key", withParam(recipient, keyLabelAlg, int64(cose.AlgorithmES256))},
+		{"recipient key with a signing alg", "recipient_key", withParam(recipient, keyLabelAlg, int64(cose.AlgorithmES384))},
+		{"recipient key on P-521, which the client can't use", "recipient_key", ec2KeyMap(algECDHESA256KW, coseCurveP521, p521Point)},
 		{"recipient key off its curve", "recipient_key", withParam(recipient, keyLabelX, bytes.Repeat([]byte{1}, 48))},
 		{"recipient key compressed", "recipient_key", withParam(recipient, keyLabelY, true)},
 		{"recipient key carries its private part", "recipient_key", withParam(recipient, keyLabelD, make([]byte, 48))},
@@ -605,7 +612,7 @@ func TestAppendChecksStepSignatures(t *testing.T) {
 	copiedSig := editStep(t, signedStep(t, otherBody, alice.signer()), func(m *cose.SignMessage) {
 		m.Signatures[0].Signature = signatureOf(t, signedStep(t, toAlice, alice.signer()), 0)
 	})
-	der, err := ecdsa.SignASN1(rand.Reader, alice.key, make([]byte, 32))
+	der, err := ecdsa.SignASN1(rand.Reader, alice.key, make([]byte, 48))
 	if err != nil {
 		t.Fatalf("sign: %v", err)
 	}
@@ -761,13 +768,13 @@ func TestAppendChecksStepSignatures(t *testing.T) {
 			name: "signature one byte short",
 			prev: aliceOnly,
 			step: withSignature(t, signedStep(t, toAlice, alice.signer()), 0,
-				signatureOf(t, signedStep(t, toAlice, alice.signer()), 0)[:63]),
+				signatureOf(t, signedStep(t, toAlice, alice.signer()), 0)[:95]),
 			want: ErrStepBadSignature,
 		},
 		{
 			name: "one good and one bad signature from trusted passkeys",
 			prev: aliceAndBob,
-			step: withSignature(t, signedStep(t, fromBoth, alice.signer(), bob.signer()), 1, make([]byte, 64)),
+			step: withSignature(t, signedStep(t, fromBoth, alice.signer(), bob.signer()), 1, make([]byte, 96)),
 			want: ErrStepBadSignature,
 		},
 	}
@@ -1564,7 +1571,7 @@ var owner = sync.OnceValue(func() *testPasskey { return newTestPasskey("owner") 
 
 // Panics instead of taking a testing.TB, so goroutines can use it too.
 func newTestPasskey(name string) *testPasskey {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		panic(err)
 	}
@@ -1605,7 +1612,7 @@ func (p *testPasskey) signer() stepSigner {
 
 // signerAs signs with p's key under another ID, or none for nil.
 func (p *testPasskey) signerAs(id []byte) stepSigner {
-	return stepSigner{kid: id, key: p.key, alg: cose.AlgorithmES256}
+	return stepSigner{kid: id, key: p.key, alg: cose.AlgorithmES384}
 }
 
 func signingKeyMap(public *ecdsa.PublicKey) map[int64]any {
@@ -1613,7 +1620,7 @@ func signingKeyMap(public *ecdsa.PublicKey) map[int64]any {
 	if err != nil {
 		panic(err)
 	}
-	return ec2KeyMap(cose.AlgorithmES256, coseCurveP256, point.Bytes())
+	return ec2KeyMap(cose.AlgorithmES384, coseCurveP384, point.Bytes())
 }
 
 func recipientKeyMap(public *ecdh.PublicKey) map[int64]any {

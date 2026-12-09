@@ -22,6 +22,12 @@ import (
 	cose "github.com/veraison/go-cose"
 )
 
+// COSE curves the server doesn't allow, for building keys it must refuse.
+const (
+	coseCurveP256 int64 = 1
+	coseCurveP521 int64 = 3
+)
+
 func TestAddPermitStoresAValidPermit(t *testing.T) {
 	alice := newTestPasskey("alice")
 	permits, storage := permitsWith(chainOf(t, alice))
@@ -174,19 +180,19 @@ func TestAddPermitRejectsInvalidPermits(t *testing.T) {
 	valid := permitFrom(t, alice, nil)
 	validClaims := marshal(t, permitClaimsFor(alice.id, keys, inAnHour()))
 	header := map[int64]any{
-		cose.HeaderLabelAlgorithm: int64(cose.AlgorithmES256),
+		cose.HeaderLabelAlgorithm: int64(cose.AlgorithmES384),
 		cose.HeaderLabelType:      TypPermitV1,
 	}
 
-	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	p256, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("generate key: %v", err)
 	}
-	p384Point, err := p384.PublicKey.ECDH()
+	p256Point, err := p256.PublicKey.ECDH()
 	if err != nil {
-		t.Fatalf("p-384 point: %v", err)
+		t.Fatalf("p-256 point: %v", err)
 	}
-	der, err := ecdsa.SignASN1(rand.Reader, alice.key, make([]byte, 32))
+	der, err := ecdsa.SignASN1(rand.Reader, alice.key, make([]byte, 48))
 	if err != nil {
 		t.Fatalf("sign: %v", err)
 	}
@@ -239,12 +245,12 @@ func TestAddPermitRejectsInvalidPermits(t *testing.T) {
 		{"same version, written differently", withTyp("application/wallet-session-permit+cwt;v=1"), ErrPermitUnmarshal},
 		{"version 0", withTyp("application/wallet-session-permit+cwt; v=0"), ErrPermitUnsupportedVersion},
 		{"version 2", withTyp("application/wallet-session-permit+cwt; v=2"), ErrPermitUnsupportedVersion},
-		{"no alg", rawPermit(t, withParam(header, cose.HeaderLabelAlgorithm, nil), validClaims, make([]byte, 64)), ErrPermitUnmarshal},
-		{"alg isn't allowed", signedPermit(t, p384, cose.ProtectedHeader{
-			cose.HeaderLabelAlgorithm: cose.AlgorithmES384,
+		{"no alg", rawPermit(t, withParam(header, cose.HeaderLabelAlgorithm, nil), validClaims, make([]byte, 96)), ErrPermitUnmarshal},
+		{"alg isn't allowed", signedPermit(t, p256, cose.ProtectedHeader{
+			cose.HeaderLabelAlgorithm: cose.AlgorithmES256,
 			cose.HeaderLabelType:      TypPermitV1,
 		}, validClaims), ErrPermitUnmarshal},
-		{"detached claims", rawPermit(t, header, nil, make([]byte, 64)), ErrPermitUnmarshal},
+		{"detached claims", rawPermit(t, header, nil, make([]byte, 96)), ErrPermitUnmarshal},
 		{"empty signature", rawPermit(t, header, validClaims, []byte{}), ErrPermitUnmarshal},
 		{"claims aren't cbor", signedPermit(t, alice.key, permitProtected(), []byte{0xff}), ErrPermitDataUnmarshal},
 		{"claims aren't a map", signedPermit(t, alice.key, permitProtected(), marshal(t, 42)), ErrPermitDataUnmarshal},
@@ -315,15 +321,15 @@ func TestAddPermitRejectsInvalidPermits(t *testing.T) {
 		}), ErrPermitTooLongLived},
 		{"signing key isn't a COSE_Key", withSigningKey([]byte("garbage")), ErrPermitBadKey},
 		{"signing key without an alg", withSigningKey(withParam(keys.signing, keyLabelAlg, nil)), ErrPermitBadKey},
-		{"signing key with an alg that isn't allowed", withSigningKey(withParam(keys.signing, keyLabelAlg, int64(cose.AlgorithmES384))), ErrPermitBadKey},
+		{"signing key with an alg that isn't allowed", withSigningKey(withParam(keys.signing, keyLabelAlg, int64(cose.AlgorithmES256))), ErrPermitBadKey},
 		{"signing key with a recipient alg", withSigningKey(withParam(keys.signing, keyLabelAlg, int64(algECDHESA256KW))), ErrPermitBadKey},
-		{"signing key on another curve than its alg's", withSigningKey(ec2KeyMap(cose.AlgorithmES256, coseCurveP384, p384Point.Bytes())), ErrPermitBadKey},
-		{"signing key off its curve", withSigningKey(withParam(keys.signing, keyLabelX, bytes.Repeat([]byte{1}, 32))), ErrPermitBadKey},
+		{"signing key on a curve that isn't allowed", withSigningKey(ec2KeyMap(cose.AlgorithmES384, coseCurveP256, p256Point.Bytes())), ErrPermitBadKey},
+		{"signing key off its curve", withSigningKey(withParam(keys.signing, keyLabelX, bytes.Repeat([]byte{1}, 48))), ErrPermitBadKey},
 		{"signing key compressed", withSigningKey(withParam(keys.signing, keyLabelY, true)), ErrPermitBadKey},
-		{"signing key carries its private part", withSigningKey(withParam(keys.signing, keyLabelD, make([]byte, 32))), ErrPermitBadKey},
+		{"signing key carries its private part", withSigningKey(withParam(keys.signing, keyLabelD, make([]byte, 48))), ErrPermitBadKey},
 		{"recipient key isn't a COSE_Key", withRecipientKey([]byte("garbage")), ErrPermitBadKey},
 		{"recipient key without an alg", withRecipientKey(withParam(keys.recipient, keyLabelAlg, nil)), ErrPermitBadKey},
-		{"recipient key with a signing alg", withRecipientKey(withParam(keys.recipient, keyLabelAlg, int64(cose.AlgorithmES256))), ErrPermitBadKey},
+		{"recipient key with a signing alg", withRecipientKey(withParam(keys.recipient, keyLabelAlg, int64(cose.AlgorithmES384))), ErrPermitBadKey},
 		{"recipient key off its curve", withRecipientKey(withParam(keys.recipient, keyLabelX, bytes.Repeat([]byte{1}, 48))), ErrPermitBadKey},
 		{"recipient key compressed", withRecipientKey(withParam(keys.recipient, keyLabelY, true)), ErrPermitBadKey},
 		{"recipient key carries its private part", withRecipientKey(withParam(keys.recipient, keyLabelD, make([]byte, 48))), ErrPermitBadKey},
@@ -339,8 +345,8 @@ func TestAddPermitRejectsInvalidPermits(t *testing.T) {
 			m.Headers.RawProtected = nil
 		}), ErrPermitBadSignature},
 		{"signature changed", withSig(changedSig), ErrPermitBadSignature},
-		{"signature is all zeros", withSig(make([]byte, 64)), ErrPermitBadSignature},
-		{"signature one byte short", withSig(changedSig[:63]), ErrPermitBadSignature},
+		{"signature is all zeros", withSig(make([]byte, 96)), ErrPermitBadSignature},
+		{"signature one byte short", withSig(changedSig[:95]), ErrPermitBadSignature},
 		{"signature one byte long", withSig(append(bytes.Clone(changedSig), 0)), ErrPermitBadSignature},
 		{"signature is DER", withSig(der), ErrPermitBadSignature},
 	}
@@ -839,7 +845,7 @@ func FuzzAddPermit(f *testing.F) {
 		if typ, _ := headerValue(msg.Headers.Protected, typLabel).(string); typ != TypPermitV1 {
 			t.Fatalf("accepted a permit with typ %q", typ)
 		}
-		verifier, err := cose.NewVerifier(cose.AlgorithmES256, &alice.key.PublicKey)
+		verifier, err := cose.NewVerifier(cose.AlgorithmES384, &alice.key.PublicKey)
 		if err != nil {
 			t.Fatalf("verifier: %v", err)
 		}
@@ -1000,7 +1006,7 @@ type sessionKeys struct {
 
 func newSessionKeys(t testing.TB) sessionKeys {
 	t.Helper()
-	signing, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	signing, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		t.Fatalf("generate signing key: %v", err)
 	}
@@ -1039,7 +1045,7 @@ func permitFrom(t testing.TB, p *testPasskey, change func(map[int64]any)) []byte
 // permitProtected is the protected header the client writes on a permit.
 func permitProtected() cose.ProtectedHeader {
 	return cose.ProtectedHeader{
-		cose.HeaderLabelAlgorithm: cose.AlgorithmES256,
+		cose.HeaderLabelAlgorithm: cose.AlgorithmES384,
 		cose.HeaderLabelType:      TypPermitV1,
 	}
 }
