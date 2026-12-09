@@ -53,8 +53,12 @@ impl Crypto for TestCrypto {
 	) -> Result<Vec<u8>> {
 		let mut okm = vec![0u8; 32];
 		let result = match hash {
-			HkdfHash::Sha256 => Hkdf::<Sha256>::new(Some(salt), ikm).expand(info, &mut okm),
-			HkdfHash::Sha384 => Hkdf::<Sha384>::new(Some(salt), ikm).expand(info, &mut okm),
+			HkdfHash::Sha256 => {
+				Hkdf::<Sha256>::new(Some(salt), ikm).expand(info, &mut okm)
+			}
+			HkdfHash::Sha384 => {
+				Hkdf::<Sha384>::new(Some(salt), ikm).expand(info, &mut okm)
+			}
 		};
 		result.map_err(|_| failed("hkdf failed"))?;
 		Ok(okm)

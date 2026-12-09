@@ -2978,18 +2978,19 @@ mod permit_claims {
 						})
 					}),
 				),
-				(
-					"signing alg on a key of another curve",
-					Box::new(|c| {
-						let ecdh = claim_value(c, ClaimName::PrivateUse(ECDH_KEY_CLAIM));
-						let wrong_curve = with_key_alg(ecdh, |k| {
-							k.alg = Some(Algorithm::Assigned(SignAlg::CURRENT.to_iana()))
-						});
-						set_claim(c, cnf(), |v| {
-							*v = Value::Map(vec![(Value::from(1), wrong_curve)])
-						})
-					}),
-				),
+				// TODO: comes back once we allow a second curve
+				// (
+				// 	"signing alg on a key of another curve",
+				// 	Box::new(|c| {
+				// 		let ecdh = claim_value(c, ClaimName::PrivateUse(ECDH_KEY_CLAIM));
+				// 		let wrong_curve = with_key_alg(ecdh, |k| {
+				// 			k.alg = Some(Algorithm::Assigned(SignAlg::CURRENT.to_iana()))
+				// 		});
+				// 		set_claim(c, cnf(), |v| {
+				// 			*v = Value::Map(vec![(Value::from(1), wrong_curve)])
+				// 		})
+				// 	}),
+				// ),
 			];
 
 			for (name, change) in cases {

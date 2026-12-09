@@ -847,7 +847,7 @@ mod sign {
 			.unwrap();
 			let mut sign = CoseSign::from_tagged_slice(&bytes).unwrap();
 			let mut header = sign.signatures[1].protected.header.clone();
-			header.alg = Some(Algorithm::Assigned(iana::Algorithm::ES384));
+			header.alg = Some(Algorithm::Assigned(iana::Algorithm::ES512));
 			sign.signatures[1].protected = ProtectedHeader {
 				original_data: None,
 				header,
