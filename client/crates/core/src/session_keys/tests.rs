@@ -73,7 +73,7 @@ mod session_keys_generate {
 	}
 
 	#[test]
-	fn ecdh_private_key_matches_the_public_key() {
+	fn recipient_private_key_matches_the_public_key() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let keys = Keys::generate(&crypto).await.unwrap();
@@ -81,7 +81,7 @@ mod session_keys_generate {
 			let other = crypto.ecdh_generate(curve).await.unwrap();
 
 			let mine = crypto
-				.ecdh(curve, keys.ecdh_private_key(), &other.public)
+				.ecdh(curve, keys.recipient_private_key(), &other.public)
 				.await
 				.unwrap();
 			let theirs = crypto
@@ -101,7 +101,7 @@ mod session_keys_generate {
 			let second = Keys::generate(&crypto).await.unwrap();
 
 			assert_ne!(first.signing_private_key(), second.signing_private_key());
-			assert_ne!(first.ecdh_private_key(), second.ecdh_private_key());
+			assert_ne!(first.recipient_private_key(), second.recipient_private_key());
 		});
 	}
 
@@ -111,7 +111,7 @@ mod session_keys_generate {
 			let keys = Keys::generate(&crypto()).await.unwrap();
 
 			assert_ne!(signing_public(&keys), recipient_public(&keys));
-			assert_ne!(keys.signing_private_key(), keys.ecdh_private_key());
+			assert_ne!(keys.signing_private_key(), keys.recipient_private_key());
 		});
 	}
 }
@@ -132,7 +132,7 @@ mod session_keys_to_bytes {
 			assert_eq!(signing_public(&loaded), signing_public(&keys));
 			assert_eq!(loaded.signing_private_key(), keys.signing_private_key());
 			assert_eq!(recipient_public(&loaded), recipient_public(&keys));
-			assert_eq!(loaded.ecdh_private_key(), keys.ecdh_private_key());
+			assert_eq!(loaded.recipient_private_key(), keys.recipient_private_key());
 		});
 	}
 
@@ -152,7 +152,7 @@ mod session_keys_to_bytes {
 				.await
 				.unwrap();
 			let mine = crypto
-				.ecdh(curve, loaded.ecdh_private_key(), &other.public)
+				.ecdh(curve, loaded.recipient_private_key(), &other.public)
 				.await
 				.unwrap();
 			let theirs = crypto
@@ -182,8 +182,27 @@ mod session_keys_to_bytes {
 
 			let value = cbor_value(&keys.to_bytes().unwrap());
 
-			for name in ["signing_private_key", "ecdh_private_key"] {
+			for name in ["signing_private_key", "recipient_private_key"] {
 				assert!(matches!(field(&value, name), Value::Bytes(_)), "{name}");
+			}
+		});
+	}
+
+	/// The keys may be a hybrid KEM's later, so no stored name says ECDH.
+	#[test]
+	fn writes_no_ecdh_field() {
+		pollster::block_on(async {
+			let keys = Keys::generate(&crypto()).await.unwrap();
+
+			let Value::Map(entries) = cbor_value(&keys.to_bytes().unwrap()) else {
+				unreachable!()
+			};
+
+			for (key, _) in entries {
+				let Value::Text(name) = key else {
+					unreachable!()
+				};
+				assert!(!name.starts_with("ecdh"), "{name}");
 			}
 		});
 	}
@@ -280,8 +299,8 @@ mod session_keys_from_bytes {
 				"recipient_alg",
 				"signing_public_key",
 				"signing_private_key",
-				"ecdh_public_key",
-				"ecdh_private_key",
+				"recipient_public_key",
+				"recipient_private_key",
 			] {
 				let Value::Map(mut entries) = cbor_value(&keys.to_bytes().unwrap())
 				else {
@@ -317,23 +336,33 @@ mod session_keys_from_bytes {
 					Box::new(|k| k.signing_public_key = other.signing_public_key.clone()),
 				),
 				(
-					"ecdh private key from another pair",
-					Box::new(|k| k.ecdh_private_key = other.ecdh_private_key.clone()),
+					"recipient private key from another pair",
+					Box::new(|k| {
+						k.recipient_private_key = other.recipient_private_key.clone()
+					}),
 				),
 				(
-					"ecdh public key from another pair",
-					Box::new(|k| k.ecdh_public_key = other.ecdh_public_key.clone()),
+					"recipient public key from another pair",
+					Box::new(|k| {
+						k.recipient_public_key = other.recipient_public_key.clone()
+					}),
 				),
 				(
 					"public keys swapped",
 					Box::new(|k| {
-						std::mem::swap(&mut k.signing_public_key, &mut k.ecdh_public_key)
+						std::mem::swap(
+							&mut k.signing_public_key,
+							&mut k.recipient_public_key,
+						)
 					}),
 				),
 				(
 					"private keys swapped",
 					Box::new(|k| {
-						std::mem::swap(&mut k.signing_private_key, &mut k.ecdh_private_key)
+						std::mem::swap(
+							&mut k.signing_private_key,
+							&mut k.recipient_private_key,
+						)
 					}),
 				),
 				(
@@ -344,14 +373,16 @@ mod session_keys_from_bytes {
 					}),
 				),
 				(
-					"ecdh key labelled with another curve than stored",
+					"recipient key labelled with another curve than stored",
 					Box::new(|k| {
-						k.ecdh_public_key =
-							PublicKey::Ec2(Curve::P521, k.ecdh_public_key.bytes().to_vec())
+						k.recipient_public_key = PublicKey::Ec2(
+							Curve::P521,
+							k.recipient_public_key.bytes().to_vec(),
+						)
 					}),
 				),
 				(
-					"stored curve isn't the ecdh key's",
+					"stored curve isn't the recipient key's",
 					Box::new(|k| k.curve = Curve::P521),
 				),
 			];
@@ -372,11 +403,11 @@ mod session_keys_from_bytes {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let keys = Keys::generate(&crypto).await.unwrap();
-			let signing_off_curve = [&[0x04][..], &[0x01; 64][..]].concat();
-			let ecdh_off_curve = [&[0x04][..], &[0x01; 96][..]].concat();
+			let signing_off_curve = [&[0x04][..], &[0x01; 96][..]].concat();
+			let recipient_off_curve = [&[0x04][..], &[0x01; 96][..]].concat();
 			let signing =
 				|bytes: Vec<u8>| PublicKey::Ec2(SignAlg::CURRENT.curve(), bytes);
-			let ecdh = |bytes: Vec<u8>| PublicKey::Ec2(Curve::CURRENT, bytes);
+			let recipient = |bytes: Vec<u8>| PublicKey::Ec2(Curve::CURRENT, bytes);
 
 			let cases: Vec<(&str, Box<dyn Fn(&mut RawKeys) + '_>)> = vec![
 				(
@@ -402,24 +433,26 @@ mod session_keys_from_bytes {
 					}),
 				),
 				(
-					"ecdh private key is garbage",
-					Box::new(|k| k.ecdh_private_key = b"garbage".to_vec()),
+					"recipient private key is garbage",
+					Box::new(|k| k.recipient_private_key = b"garbage".to_vec()),
 				),
 				(
-					"ecdh private key is empty",
-					Box::new(|k| k.ecdh_private_key = vec![]),
+					"recipient private key is empty",
+					Box::new(|k| k.recipient_private_key = vec![]),
 				),
 				(
-					"ecdh public key is garbage",
-					Box::new(|k| k.ecdh_public_key = ecdh(b"garbage".to_vec())),
+					"recipient public key is garbage",
+					Box::new(|k| k.recipient_public_key = recipient(b"garbage".to_vec())),
 				),
 				(
-					"ecdh public key is empty",
-					Box::new(|k| k.ecdh_public_key = ecdh(vec![])),
+					"recipient public key is empty",
+					Box::new(|k| k.recipient_public_key = recipient(vec![])),
 				),
 				(
-					"ecdh public key is off the curve",
-					Box::new(|k| k.ecdh_public_key = ecdh(ecdh_off_curve.clone())),
+					"recipient public key is off the curve",
+					Box::new(|k| {
+						k.recipient_public_key = recipient(recipient_off_curve.clone())
+					}),
 				),
 			];
 
@@ -528,7 +561,7 @@ mod session_permit_create {
 			let bytes = create(&crypto, &chain, &a, &keys).await.unwrap().to_bytes();
 
 			assert!(!contains(&bytes, keys.signing_private_key()));
-			assert!(!contains(&bytes, keys.ecdh_private_key()));
+			assert!(!contains(&bytes, keys.recipient_private_key()));
 		});
 	}
 
@@ -3240,9 +3273,9 @@ struct RawKeys {
 	signing_public_key: PublicKey,
 	#[serde(with = "serde_bytes")]
 	signing_private_key: Vec<u8>,
-	ecdh_public_key: PublicKey,
+	recipient_public_key: PublicKey,
 	#[serde(with = "serde_bytes")]
-	ecdh_private_key: Vec<u8>,
+	recipient_private_key: Vec<u8>,
 }
 
 fn raw_keys(keys: &Keys) -> RawKeys {

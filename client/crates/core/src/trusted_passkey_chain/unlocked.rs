@@ -2,17 +2,17 @@ use crate::cose;
 use crate::trusted_passkey_chain::resources::Result;
 use crate::{deps::crypto::Crypto, trusted_passkey_chain::ChainSigner};
 
-/// The unlocked chain data, containing the ECDH private key and signer.
+/// The unlocked chain data, containing the recipient private key and signer.
 pub struct Unlocked {
 	pub(super) signer: ChainSigner,
-	pub(super) ecdh_private_key: Vec<u8>,
+	pub(super) recipient_private_key: Vec<u8>,
 }
 
 impl Unlocked {
-	pub(crate) fn new(signer: ChainSigner, ecdh_private_key: Vec<u8>) -> Self {
+	pub(crate) fn new(signer: ChainSigner, recipient_private_key: Vec<u8>) -> Self {
 		Self {
 			signer,
-			ecdh_private_key,
+			recipient_private_key,
 		}
 	}
 
@@ -33,7 +33,7 @@ impl Unlocked {
 			bytes,
 			cose::resources::Typ::EncryptedV1,
 			kid,
-			&self.ecdh_private_key,
+			&self.recipient_private_key,
 			external_aad,
 		)
 		.await?;

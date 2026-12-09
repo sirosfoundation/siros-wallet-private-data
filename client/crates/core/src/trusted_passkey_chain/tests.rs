@@ -1793,7 +1793,7 @@ mod passkey_unlock {
 			assert_eq!(unlocked.signer.id, signer.id);
 			assert_eq!(unlocked.signer.key, signer.key);
 			assert_eq!(unlocked.signer.alg, passkey.chain_signing_key.alg());
-			assert_eq!(unlocked.ecdh_private_key, ecdh_private);
+			assert_eq!(unlocked.recipient_private_key, ecdh_private);
 		});
 	}
 
@@ -3000,7 +3000,7 @@ async fn new_passkey(crypto: &TestCrypto) -> (Passkey, ChainSigner, Vec<u8>) {
 	)
 	.await
 	.unwrap();
-	(passkey, unlocked.signer, unlocked.ecdh_private_key)
+	(passkey, unlocked.signer, unlocked.recipient_private_key)
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {

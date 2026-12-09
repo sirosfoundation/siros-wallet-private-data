@@ -104,9 +104,7 @@ impl Passkey {
 			chain_signing.private,
 		);
 
-		let ecdh_private_key = ecdh.private;
-
-		let unlocked = Unlocked::new(signer, ecdh_private_key);
+		let unlocked = Unlocked::new(signer, ecdh.private);
 
 		Ok((passkey, unlocked))
 	}

@@ -41,10 +41,10 @@ pub struct Keys {
 	#[serde(with = "serde_bytes")]
 	signing_private_key: Vec<u8>,
 
-	ecdh_public_key: PublicKey,
+	recipient_public_key: PublicKey,
 
 	#[serde(with = "serde_bytes")]
-	ecdh_private_key: Vec<u8>,
+	recipient_private_key: Vec<u8>,
 }
 
 impl Keys {
@@ -63,8 +63,8 @@ impl Keys {
 			recipient_alg,
 			signing_public_key: signing.public.public().clone(),
 			signing_private_key: signing.private,
-			ecdh_public_key: ecdh.public.public().clone(),
-			ecdh_private_key: ecdh.private,
+			recipient_public_key: ecdh.public.public().clone(),
+			recipient_private_key: ecdh.private,
 		})
 	}
 
@@ -80,7 +80,7 @@ impl Keys {
 			bytes,
 			cose::resources::Typ::EncryptedV1,
 			kid,
-			&self.ecdh_private_key,
+			&self.recipient_private_key,
 			external_aad,
 		)
 		.await?;
@@ -104,7 +104,7 @@ impl Keys {
 	/// as permits carry it.
 	pub fn recipient_key(&self) -> Result<RecipientKey> {
 		Ok(RecipientKey::new(
-			self.ecdh_public_key.clone(),
+			self.recipient_public_key.clone(),
 			self.recipient_alg,
 		)?)
 	}
@@ -114,9 +114,9 @@ impl Keys {
 		&self.signing_private_key
 	}
 
-	/// The session's private ECDH key. Secret: kept only for this session.
-	pub fn ecdh_private_key(&self) -> &Vec<u8> {
-		&self.ecdh_private_key
+	/// The session's private recipient key. Secret: kept only for this session.
+	pub fn recipient_private_key(&self) -> &Vec<u8> {
+		&self.recipient_private_key
 	}
 
 	/// To CBOR bytes for storage.
@@ -150,9 +150,9 @@ impl Keys {
 			.recipient_key()
 			.map_err(|_| Error::InvalidKeys("recipient alg doesn't fit the key"))?;
 
-		let PublicKey::Ec2(ecdh_curve, _) = &self.ecdh_public_key;
+		let PublicKey::Ec2(ecdh_curve, _) = &self.recipient_public_key;
 		if *ecdh_curve != self.curve {
-			return Err(Error::InvalidKeys("ECDH key isn't on the stored curve"));
+			return Err(Error::InvalidKeys("recipient key isn't on the stored curve"));
 		}
 
 		let signing_input = self.to_bytes()?;
@@ -178,7 +178,7 @@ impl Keys {
 		let a = crypto
 			.ecdh(
 				self.curve,
-				&self.ecdh_private_key,
+				&self.recipient_private_key,
 				&throwaway_keypair.public,
 			)
 			.await
@@ -187,7 +187,7 @@ impl Keys {
 			.ecdh(
 				self.curve,
 				&throwaway_keypair.private,
-				&self.ecdh_public_key.bytes(),
+				&self.recipient_public_key.bytes(),
 			)
 			.await
 			.map_err(|_| Error::InvalidKeys("can't use ECDH public key"))?;
