@@ -2295,7 +2295,6 @@ mod encrypt {
 		});
 	}
 
-
 	#[test]
 	fn all_recipients_share_one_content_key() {
 		pollster::block_on(async {

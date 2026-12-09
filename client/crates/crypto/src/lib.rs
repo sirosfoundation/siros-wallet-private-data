@@ -2,14 +2,16 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use aes_kw::KekAes256;
 use hkdf::Hkdf;
-use p256::ecdsa::signature::{Signer as _, Verifier as _};
-use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
-use p256::elliptic_curve::sec1::ToEncodedPoint;
-use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey};
+use p384::ecdsa::signature::{Signer as _, Verifier as _};
+use p384::ecdsa::{Signature, SigningKey, VerifyingKey};
+use p384::elliptic_curve::sec1::ToEncodedPoint;
+use p384::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use rand::RngCore;
 use rand::rngs::OsRng;
-use sha2::Sha256;
-use siros_wallet_private_data::algorithms::{Curve, EncryptAlg, SignAlg};
+use sha2::{Sha256, Sha384};
+use siros_wallet_private_data::algorithms::{
+	Curve, EncryptAlg, HkdfHash, SignAlg,
+};
 use siros_wallet_private_data::deps::crypto::{
 	Crypto, CryptoError, RawKeyPair,
 };
@@ -20,7 +22,7 @@ const KEY_LENGTH: usize = 32;
 const WRAPPED_KEY_LENGTH: usize = KEY_LENGTH + 8;
 const NONCE_LENGTH: usize = 12;
 const TAG_LENGTH: usize = 16;
-const SIGNATURE_LENGTH: usize = 64;
+const SIGNATURE_LENGTH: usize = 96;
 
 /// The chain's crypto, compiled in, with the same byte formats as the web's
 /// WebCrypto. Each algorithm and curve is matched explicitly, so a new one
@@ -34,20 +36,25 @@ impl Crypto for RustCrypto {
 		Ok(bytes)
 	}
 
-	async fn sha256(&self, _data: &[u8]) -> Result<Vec<u8>> {
-		Err(CryptoError::NotImplemented)
-	}
-
 	async fn hkdf(
 		&self,
+		hash: HkdfHash,
 		ikm: &[u8],
 		salt: &[u8],
 		info: &[u8],
 	) -> Result<Vec<u8>> {
 		let mut okm = vec![0u8; KEY_LENGTH];
-		Hkdf::<Sha256>::new(Some(salt), ikm)
-			.expand(info, &mut okm)
-			.map_err(|_| failed("hkdf failed"))?;
+
+		let result = match hash {
+			HkdfHash::Sha256 => {
+				Hkdf::<Sha256>::new(Some(salt), ikm).expand(info, &mut okm)
+			}
+			HkdfHash::Sha384 => {
+				Hkdf::<Sha384>::new(Some(salt), ikm).expand(info, &mut okm)
+			}
+		};
+		result.map_err(|_| failed("hkdf failed"))?;
+
 		Ok(okm)
 	}
 
@@ -98,7 +105,6 @@ impl Crypto for RustCrypto {
 
 	async fn ecdh_generate(&self, curve: Curve) -> Result<RawKeyPair> {
 		match curve {
-			Curve::P256 => p256_generate(),
 			Curve::P384 => p384_generate(),
 			Curve::P521 => Err(CryptoError::NotImplemented),
 		}
@@ -111,7 +117,6 @@ impl Crypto for RustCrypto {
 		public: &[u8],
 	) -> Result<Vec<u8>> {
 		match curve {
-			Curve::P256 => p256_ecdh(private, public),
 			Curve::P384 => p384_ecdh(private, public),
 			Curve::P521 => Err(CryptoError::NotImplemented),
 		}
@@ -119,7 +124,7 @@ impl Crypto for RustCrypto {
 
 	async fn sign_generate(&self, alg: SignAlg) -> Result<RawKeyPair> {
 		match alg {
-			SignAlg::Es256 => p256_generate(),
+			SignAlg::Es384 => p384_generate(),
 		}
 	}
 
@@ -130,7 +135,7 @@ impl Crypto for RustCrypto {
 		data: &[u8],
 	) -> Result<Vec<u8>> {
 		match alg {
-			SignAlg::Es256 => es256_sign(private, data),
+			SignAlg::Es384 => es384_sign(private, data),
 		}
 	}
 
@@ -142,7 +147,7 @@ impl Crypto for RustCrypto {
 		signature: &[u8],
 	) -> Result<bool> {
 		match alg {
-			SignAlg::Es256 => es256_verify(public, data, signature),
+			SignAlg::Es384 => es384_verify(public, data, signature),
 		}
 	}
 
@@ -171,24 +176,8 @@ impl Crypto for RustCrypto {
 	}
 }
 
-/// A P-256 key pair: PKCS#8 private key, uncompressed SEC1 public key. Used
-/// for both ES256 and ECDH on P-256.
-fn p256_generate() -> Result<RawKeyPair> {
-	let secret = p256::SecretKey::random(&mut OsRng);
-	let private = secret
-		.to_pkcs8_der()
-		.map_err(|_| failed("can't encode private key"))?;
-	Ok(RawKeyPair {
-		private: private.as_bytes().to_vec(),
-		public: secret
-			.public_key()
-			.to_encoded_point(false)
-			.as_bytes()
-			.to_vec(),
-	})
-}
-
-/// A P-384 key pair, in the same formats as `p256_generate`.
+/// A P-384 key pair: PKCS#8 private key, uncompressed SEC1 public key. The
+/// same format serves ES384 and ECDH, but each use gets its own key.
 fn p384_generate() -> Result<RawKeyPair> {
 	let secret = p384::SecretKey::random(&mut OsRng);
 	let private = secret
@@ -204,29 +193,18 @@ fn p384_generate() -> Result<RawKeyPair> {
 	})
 }
 
-fn p256_ecdh(private: &[u8], public: &[u8]) -> Result<Vec<u8>> {
-	let secret = p256::SecretKey::from_pkcs8_der(private)
-		.map_err(|_| failed("private key is not a PKCS#8 P-256 key"))?;
-	let public = p256_public_key(public)?;
-	let shared =
-		p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), public.as_affine());
-	Ok(shared.raw_secret_bytes().to_vec())
-}
-
 fn p384_ecdh(private: &[u8], public: &[u8]) -> Result<Vec<u8>> {
 	let secret = p384::SecretKey::from_pkcs8_der(private)
 		.map_err(|_| failed("private key is not a PKCS#8 P-384 key"))?;
-	check_uncompressed(public, Curve::P384)?;
-	let public = p384::PublicKey::from_sec1_bytes(public)
-		.map_err(|_| failed("public key is not a point on P-384"))?;
+	let public = p384_public_key(public)?;
 	let shared =
 		p384::ecdh::diffie_hellman(secret.to_nonzero_scalar(), public.as_affine());
 	Ok(shared.raw_secret_bytes().to_vec())
 }
 
-fn es256_sign(private: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-	let secret = p256::SecretKey::from_pkcs8_der(private)
-		.map_err(|_| failed("private key is not a PKCS#8 P-256 key"))?;
+fn es384_sign(private: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+	let secret = p384::SecretKey::from_pkcs8_der(private)
+		.map_err(|_| failed("private key is not a PKCS#8 P-384 key"))?;
 	let signature: Signature = SigningKey::from(secret)
 		.try_sign(data)
 		.map_err(|_| failed("signing failed"))?;
@@ -234,8 +212,8 @@ fn es256_sign(private: &[u8], data: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// False for a wrong or malformed signature; an error for a broken key.
-fn es256_verify(public: &[u8], data: &[u8], signature: &[u8]) -> Result<bool> {
-	let key = VerifyingKey::from(p256_public_key(public)?);
+fn es384_verify(public: &[u8], data: &[u8], signature: &[u8]) -> Result<bool> {
+	let key = VerifyingKey::from(p384_public_key(public)?);
 	if signature.len() != SIGNATURE_LENGTH {
 		return Ok(false);
 	}
@@ -245,10 +223,10 @@ fn es256_verify(public: &[u8], data: &[u8], signature: &[u8]) -> Result<bool> {
 	Ok(key.verify(data, &signature).is_ok())
 }
 
-fn p256_public_key(bytes: &[u8]) -> Result<p256::PublicKey> {
-	check_uncompressed(bytes, Curve::P256)?;
-	p256::PublicKey::from_sec1_bytes(bytes)
-		.map_err(|_| failed("public key is not a point on P-256"))
+fn p384_public_key(bytes: &[u8]) -> Result<p384::PublicKey> {
+	check_uncompressed(bytes, Curve::P384)?;
+	p384::PublicKey::from_sec1_bytes(bytes)
+		.map_err(|_| failed("public key is not a point on P-384"))
 }
 
 /// Only the uncompressed form is accepted, the one the core writes.
@@ -344,9 +322,10 @@ mod tests {
 	const KEY: [u8; 32] = [7; 32];
 	const AAD: &[u8] = b"aad";
 	const ENC: EncryptAlg = EncryptAlg::A256Gcm;
-	const ES256: SignAlg = SignAlg::Es256;
-	/// The curves with ECDH support. P-521 is checked separately.
-	const CURVES: [Curve; 2] = [Curve::P256, Curve::P384];
+	const ES384: SignAlg = SignAlg::Es384;
+	/// The curves with ECDH support. P-521 is checked separately, and P-256
+	/// keys come from `p256_key_pair` as a curve that isn't supported.
+	const CURVES: [Curve; 1] = [Curve::P384];
 
 	#[test]
 	fn random_returns_the_requested_length() {
@@ -362,8 +341,9 @@ mod tests {
 	}
 
 	#[test]
-	fn hkdf_matches_rfc_5869_test_case_1() {
+	fn hkdf_sha256_matches_rfc_5869_test_case_1() {
 		let okm = block_on(RustCrypto.hkdf(
+			HkdfHash::Sha256,
 			&[0x0b; 22],
 			&hex("000102030405060708090a0b0c"),
 			&hex("f0f1f2f3f4f5f6f7f8f9"),
@@ -372,6 +352,25 @@ mod tests {
 		assert_eq!(
 			okm,
 			hex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf")
+		);
+	}
+
+	/// Wycheproof hkdf_sha384_test.json, tcId 20. Its output is 42 bytes;
+	/// HKDF-Expand doesn't depend on the length, so ours is its first 32.
+	#[test]
+	fn hkdf_sha384_matches_wycheproof() {
+		let okm = block_on(RustCrypto.hkdf(
+			HkdfHash::Sha384,
+			&hex("24a37db03dbcffbe9e28d582d0d8c60a"),
+			&hex(
+				"4c3d3b4f5436418713fbe2fbc4d647095ce5d5392dcfffd20327187e14fb68360b94c5122203292d8b648a754ab70f6d3d61e0650f06d55c4b5762cba0231e27",
+			),
+			&hex("8cd9e7b786a74bd370bae434e31a559bdf75d65f"),
+		))
+		.unwrap();
+		assert_eq!(
+			okm,
+			hex("f96e579b4f583cce512cc410132c5b89054d952b0b6964ce8fb1d37808f43f8a")
 		);
 	}
 
@@ -453,10 +452,10 @@ mod tests {
 	}
 
 	#[test]
-	fn signing_keys_are_pkcs8_p256_and_uncompressed_sec1() {
-		let keys = block_on(RustCrypto.sign_generate(ES256)).unwrap();
-		assert!(is_pkcs8_on(Curve::P256, &keys.private));
-		assert_eq!(keys.public.len(), 65);
+	fn signing_keys_are_pkcs8_p384_and_uncompressed_sec1() {
+		let keys = block_on(RustCrypto.sign_generate(ES384)).unwrap();
+		assert!(is_pkcs8_on(Curve::P384, &keys.private));
+		assert_eq!(keys.public.len(), 97);
 		assert_eq!(keys.public[0], 0x04);
 	}
 
@@ -465,9 +464,10 @@ mod tests {
 		for curve in CURVES {
 			let keys = block_on(RustCrypto.ecdh_generate(curve)).unwrap();
 			assert!(is_pkcs8_on(curve, &keys.private), "{curve:?}");
-			for other in CURVES.into_iter().filter(|c| *c != curve) {
-				assert!(!is_pkcs8_on(other, &keys.private), "{curve:?} as {other:?}");
-			}
+			assert!(
+				p256::SecretKey::from_pkcs8_der(&keys.private).is_err(),
+				"{curve:?} as P-256"
+			);
 			assert_eq!(keys.public.len(), 1 + 2 * curve.coordinate_size());
 			assert_eq!(keys.public[0], 0x04);
 		}
@@ -526,17 +526,15 @@ mod tests {
 
 	#[test]
 	fn ecdh_rejects_keys_from_another_curve() {
+		let foreign = p256_key_pair();
 		for curve in CURVES {
 			let own = block_on(RustCrypto.ecdh_generate(curve)).unwrap();
-			for other in CURVES.into_iter().filter(|c| *c != curve) {
-				let foreign = block_on(RustCrypto.ecdh_generate(other)).unwrap();
-				let foreign_public =
-					block_on(RustCrypto.ecdh(curve, &own.private, &foreign.public));
-				let foreign_private =
-					block_on(RustCrypto.ecdh(curve, &foreign.private, &own.public));
-				assert!(foreign_public.is_err(), "{other:?} public on {curve:?}");
-				assert!(foreign_private.is_err(), "{other:?} private on {curve:?}");
-			}
+			let foreign_public =
+				block_on(RustCrypto.ecdh(curve, &own.private, &foreign.public));
+			let foreign_private =
+				block_on(RustCrypto.ecdh(curve, &foreign.private, &own.public));
+			assert!(foreign_public.is_err(), "P-256 public on {curve:?}");
+			assert!(foreign_private.is_err(), "P-256 private on {curve:?}");
 		}
 	}
 
@@ -549,49 +547,49 @@ mod tests {
 	}
 
 	#[test]
-	fn a_signature_is_64_bytes_and_verifies() {
-		let keys = block_on(RustCrypto.sign_generate(ES256)).unwrap();
+	fn a_signature_is_96_bytes_and_verifies() {
+		let keys = block_on(RustCrypto.sign_generate(ES384)).unwrap();
 		let signature =
-			block_on(RustCrypto.sign(ES256, &keys.private, b"data")).unwrap();
+			block_on(RustCrypto.sign(ES384, &keys.private, b"data")).unwrap();
 		assert_eq!(signature.len(), SIGNATURE_LENGTH);
 		assert!(
-			block_on(RustCrypto.verify(ES256, &keys.public, b"data", &signature))
+			block_on(RustCrypto.verify(ES384, &keys.public, b"data", &signature))
 				.unwrap()
 		);
 	}
 
 	#[test]
 	fn verify_is_false_for_other_data() {
-		let keys = block_on(RustCrypto.sign_generate(ES256)).unwrap();
+		let keys = block_on(RustCrypto.sign_generate(ES384)).unwrap();
 		let signature =
-			block_on(RustCrypto.sign(ES256, &keys.private, b"data")).unwrap();
+			block_on(RustCrypto.sign(ES384, &keys.private, b"data")).unwrap();
 		assert!(
-			!block_on(RustCrypto.verify(ES256, &keys.public, b"other", &signature))
+			!block_on(RustCrypto.verify(ES384, &keys.public, b"other", &signature))
 				.unwrap()
 		);
 	}
 
 	#[test]
 	fn verify_is_false_for_another_key() {
-		let keys = block_on(RustCrypto.sign_generate(ES256)).unwrap();
-		let other = block_on(RustCrypto.sign_generate(ES256)).unwrap();
+		let keys = block_on(RustCrypto.sign_generate(ES384)).unwrap();
+		let other = block_on(RustCrypto.sign_generate(ES384)).unwrap();
 		let signature =
-			block_on(RustCrypto.sign(ES256, &keys.private, b"data")).unwrap();
+			block_on(RustCrypto.sign(ES384, &keys.private, b"data")).unwrap();
 		assert!(
-			!block_on(RustCrypto.verify(ES256, &other.public, b"data", &signature))
+			!block_on(RustCrypto.verify(ES384, &other.public, b"data", &signature))
 				.unwrap()
 		);
 	}
 
 	#[test]
 	fn verify_is_false_for_any_changed_signature_byte() {
-		let keys = block_on(RustCrypto.sign_generate(ES256)).unwrap();
+		let keys = block_on(RustCrypto.sign_generate(ES384)).unwrap();
 		let signature =
-			block_on(RustCrypto.sign(ES256, &keys.private, b"data")).unwrap();
+			block_on(RustCrypto.sign(ES384, &keys.private, b"data")).unwrap();
 		for i in 0..signature.len() {
 			let changed = flip(&signature, i);
 			let valid =
-				block_on(RustCrypto.verify(ES256, &keys.public, b"data", &changed))
+				block_on(RustCrypto.verify(ES384, &keys.public, b"data", &changed))
 					.unwrap();
 			assert!(!valid, "accepted a change at byte {i}");
 		}
@@ -599,9 +597,9 @@ mod tests {
 
 	#[test]
 	fn verify_is_false_for_a_malformed_signature() {
-		let keys = block_on(RustCrypto.sign_generate(ES256)).unwrap();
+		let keys = block_on(RustCrypto.sign_generate(ES384)).unwrap();
 		let signature =
-			block_on(RustCrypto.sign(ES256, &keys.private, b"data")).unwrap();
+			block_on(RustCrypto.sign(ES384, &keys.private, b"data")).unwrap();
 		for malformed in [
 			vec![],
 			signature[..SIGNATURE_LENGTH - 1].to_vec(),
@@ -609,7 +607,7 @@ mod tests {
 			vec![0; SIGNATURE_LENGTH],
 		] {
 			let valid =
-				block_on(RustCrypto.verify(ES256, &keys.public, b"data", &malformed))
+				block_on(RustCrypto.verify(ES384, &keys.public, b"data", &malformed))
 					.unwrap();
 			assert!(!valid, "accepted a {}-byte signature", malformed.len());
 		}
@@ -617,32 +615,31 @@ mod tests {
 
 	#[test]
 	fn verify_errors_for_a_broken_public_key() {
-		let keys = block_on(RustCrypto.sign_generate(ES256)).unwrap();
+		let keys = block_on(RustCrypto.sign_generate(ES384)).unwrap();
 		let signature =
-			block_on(RustCrypto.sign(ES256, &keys.private, b"data")).unwrap();
-		let p384 = block_on(RustCrypto.ecdh_generate(Curve::P384)).unwrap();
+			block_on(RustCrypto.sign(ES384, &keys.private, b"data")).unwrap();
 		for broken in [
 			vec![],
-			keys.public[..64].to_vec(),
-			off_curve(Curve::P256),
-			compressed(Curve::P256),
-			p384.public,
+			keys.public[..96].to_vec(),
+			off_curve(Curve::P384),
+			compressed(Curve::P384),
+			p256_key_pair().public,
 		] {
 			let result =
-				block_on(RustCrypto.verify(ES256, &broken, b"data", &signature));
+				block_on(RustCrypto.verify(ES384, &broken, b"data", &signature));
 			assert!(result.is_err(), "accepted a {}-byte key", broken.len());
 		}
 	}
 
 	#[test]
 	fn sign_rejects_a_private_key_that_is_not_pkcs8() {
-		assert!(block_on(RustCrypto.sign(ES256, b"not a key", b"data")).is_err());
+		assert!(block_on(RustCrypto.sign(ES384, b"not a key", b"data")).is_err());
 	}
 
 	#[test]
-	fn sign_rejects_a_p384_private_key() {
-		let p384 = block_on(RustCrypto.ecdh_generate(Curve::P384)).unwrap();
-		assert!(block_on(RustCrypto.sign(ES256, &p384.private, b"data")).is_err());
+	fn sign_rejects_a_p256_private_key() {
+		let p256 = p256_key_pair();
+		assert!(block_on(RustCrypto.sign(ES384, &p256.private, b"data")).is_err());
 	}
 
 	#[test]
@@ -771,49 +768,54 @@ mod tests {
 
 	#[test]
 	fn ecdh_secret_unwraps_what_the_other_side_wrapped() {
-		// The flow wallet-frontend uses: a throwaway key wraps for a recipient,
-		// and the recipient unwraps with its own private key. Its raw P-256
-		// secret is used as the 32-byte kek directly.
-		let p256 = Curve::P256;
-		let throwaway = block_on(RustCrypto.ecdh_generate(p256)).unwrap();
-		let recipient = block_on(RustCrypto.ecdh_generate(p256)).unwrap();
+		// What ECDH-ES + A256KW does: a throwaway key wraps for a recipient,
+		// and the recipient unwraps with its own private key, both deriving the
+		// kek from their shared secret with HKDF.
+		let curve = Curve::P384;
+		let throwaway = block_on(RustCrypto.ecdh_generate(curve)).unwrap();
+		let recipient = block_on(RustCrypto.ecdh_generate(curve)).unwrap();
 		let content_key = block_on(RustCrypto.random(32)).unwrap();
 
-		let sender_kek =
-			block_on(RustCrypto.ecdh(p256, &throwaway.private, &recipient.public))
+		let sender_secret =
+			block_on(RustCrypto.ecdh(curve, &throwaway.private, &recipient.public))
 				.unwrap();
 		let wrapped =
-			block_on(RustCrypto.wrap_key(&sender_kek, &content_key)).unwrap();
-		let recipient_kek =
-			block_on(RustCrypto.ecdh(p256, &recipient.private, &throwaway.public))
+			block_on(RustCrypto.wrap_key(&kek_of(&sender_secret), &content_key))
+				.unwrap();
+		let recipient_secret =
+			block_on(RustCrypto.ecdh(curve, &recipient.private, &throwaway.public))
 				.unwrap();
 		let unwrapped =
-			block_on(RustCrypto.unwrap_key(&recipient_kek, &wrapped)).unwrap();
+			block_on(RustCrypto.unwrap_key(&kek_of(&recipient_secret), &wrapped))
+				.unwrap();
 
 		assert_eq!(unwrapped, content_key);
 	}
 
 	#[test]
 	fn ecdh_secret_of_another_recipient_does_not_unwrap() {
-		let p256 = Curve::P256;
-		let throwaway = block_on(RustCrypto.ecdh_generate(p256)).unwrap();
-		let recipient = block_on(RustCrypto.ecdh_generate(p256)).unwrap();
-		let stranger = block_on(RustCrypto.ecdh_generate(p256)).unwrap();
+		let curve = Curve::P384;
+		let throwaway = block_on(RustCrypto.ecdh_generate(curve)).unwrap();
+		let recipient = block_on(RustCrypto.ecdh_generate(curve)).unwrap();
+		let stranger = block_on(RustCrypto.ecdh_generate(curve)).unwrap();
 
-		let kek =
-			block_on(RustCrypto.ecdh(p256, &throwaway.private, &recipient.public))
+		let secret =
+			block_on(RustCrypto.ecdh(curve, &throwaway.private, &recipient.public))
 				.unwrap();
-		let wrapped = block_on(RustCrypto.wrap_key(&kek, &[9; 32])).unwrap();
-		let stranger_kek =
-			block_on(RustCrypto.ecdh(p256, &stranger.private, &throwaway.public))
+		let wrapped =
+			block_on(RustCrypto.wrap_key(&kek_of(&secret), &[9; 32])).unwrap();
+		let stranger_secret =
+			block_on(RustCrypto.ecdh(curve, &stranger.private, &throwaway.public))
 				.unwrap();
 
-		assert!(block_on(RustCrypto.unwrap_key(&stranger_kek, &wrapped)).is_err());
+		assert!(
+			block_on(RustCrypto.unwrap_key(&kek_of(&stranger_secret), &wrapped))
+				.is_err()
+		);
 	}
 
 	#[test]
 	fn unused_methods_are_not_implemented() {
-		assert!(block_on(RustCrypto.sha256(b"data")).is_err());
 		assert!(block_on(RustCrypto.local_encrypt(b"data", AAD)).is_err());
 		assert!(block_on(RustCrypto.local_decrypt(b"data", AAD)).is_err());
 		assert!(block_on(RustCrypto.compress(b"data")).is_err());
@@ -833,6 +835,11 @@ mod tests {
 		changed
 	}
 
+	fn kek_of(secret: &[u8]) -> Vec<u8> {
+		block_on(RustCrypto.hkdf(HkdfHash::Sha256, secret, &[], b"context"))
+			.unwrap()
+	}
+
 	/// The right length in the uncompressed format, but (0, 0) isn't on the
 	/// curve.
 	fn off_curve(curve: Curve) -> Vec<u8> {
@@ -842,11 +849,6 @@ mod tests {
 	/// A valid point, but in the compressed form the core never writes.
 	fn compressed(curve: Curve) -> Vec<u8> {
 		match curve {
-			Curve::P256 => p256::SecretKey::random(&mut OsRng)
-				.public_key()
-				.to_encoded_point(true)
-				.as_bytes()
-				.to_vec(),
 			Curve::P384 => p384::SecretKey::random(&mut OsRng)
 				.public_key()
 				.to_encoded_point(true)
@@ -858,9 +860,25 @@ mod tests {
 
 	fn is_pkcs8_on(curve: Curve, der: &[u8]) -> bool {
 		match curve {
-			Curve::P256 => p256::SecretKey::from_pkcs8_der(der).is_ok(),
 			Curve::P384 => p384::SecretKey::from_pkcs8_der(der).is_ok(),
 			Curve::P521 => unimplemented!("no P-521 support"),
+		}
+	}
+
+	/// A key pair on P-256, a real curve this backend doesn't support.
+	fn p256_key_pair() -> RawKeyPair {
+		let secret = p256::SecretKey::random(&mut OsRng);
+		RawKeyPair {
+			private: p256::pkcs8::EncodePrivateKey::to_pkcs8_der(&secret)
+				.unwrap()
+				.as_bytes()
+				.to_vec(),
+			public: p256::elliptic_curve::sec1::ToEncodedPoint::to_encoded_point(
+				&secret.public_key(),
+				false,
+			)
+			.as_bytes()
+			.to_vec(),
 		}
 	}
 }
