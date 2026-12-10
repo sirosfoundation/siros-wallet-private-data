@@ -152,7 +152,9 @@ impl Keys {
 
 		let PublicKey::Ec2(ecdh_curve, _) = &self.recipient_public_key;
 		if *ecdh_curve != self.curve {
-			return Err(Error::InvalidKeys("recipient key isn't on the stored curve"));
+			return Err(Error::InvalidKeys(
+				"recipient key isn't on the stored curve",
+			));
 		}
 
 		let signing_input = self.to_bytes()?;

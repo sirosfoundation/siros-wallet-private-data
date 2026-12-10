@@ -101,7 +101,10 @@ mod session_keys_generate {
 			let second = Keys::generate(&crypto).await.unwrap();
 
 			assert_ne!(first.signing_private_key(), second.signing_private_key());
-			assert_ne!(first.recipient_private_key(), second.recipient_private_key());
+			assert_ne!(
+				first.recipient_private_key(),
+				second.recipient_private_key()
+			);
 		});
 	}
 

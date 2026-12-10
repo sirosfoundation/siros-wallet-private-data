@@ -9,7 +9,10 @@ pub struct Unlocked {
 }
 
 impl Unlocked {
-	pub(crate) fn new(signer: ChainSigner, recipient_private_key: Vec<u8>) -> Self {
+	pub(crate) fn new(
+		signer: ChainSigner,
+		recipient_private_key: Vec<u8>,
+	) -> Self {
 		Self {
 			signer,
 			recipient_private_key,

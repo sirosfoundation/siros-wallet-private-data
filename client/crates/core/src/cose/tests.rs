@@ -9,6 +9,7 @@ use p384::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 
 use super::{
 	encryption::{Recipient, decrypt, decrypt0, encrypt, encrypt0, kek},
+	hpke::{open_cek, seal_cek},
 	keys::{
 		Key, PublicKey, RecipientKey, SigningKey, ec2_from_cose_key,
 		ec2_to_cose_key, from_cose_key, generate_recipient_key,
@@ -2759,6 +2760,235 @@ mod encrypt {
 	}
 }
 
+/// HPKE (RFC 9180), base mode, with DHKEM(P-384, HKDF-SHA384), HKDF-SHA384
+/// and AES-256-GCM, as COSE-HPKE's HPKE-1-KE uses it to seal a CEK.
+mod hpke_cek {
+	use p256::pkcs8::EncodePrivateKey;
+	use p384::elliptic_curve::sec1::ToEncodedPoint;
+	use p384::pkcs8::DecodePrivateKey;
+
+	use super::*;
+
+	/// RFC 9180 §7.1, DHKEM(P-384, HKDF-SHA384): Nenc.
+	const N_ENC: usize = 97;
+	/// RFC 9180 §7.3, AES-256-GCM: Nk and Nt.
+	const N_K: usize = 32;
+	const N_T: usize = 16;
+
+	#[test]
+	fn opens_what_it_sealed() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let key = ecdh_key(&crypto).await;
+			let cek = [7; N_K];
+
+			let (enc, sealed) =
+				seal_cek(&hpke_recipient(&key), b"info", &cek).unwrap();
+			let opened = open_cek(&key.private, &enc, b"info", &sealed).unwrap();
+
+			assert_eq!(opened, cek);
+		});
+	}
+
+	/// SerializePublicKey (RFC 9180 §7.1.1) is the uncompressed SEC1 point.
+	#[test]
+	fn enc_is_an_uncompressed_p384_point() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let key = ecdh_key(&crypto).await;
+
+			let (enc, _) =
+				seal_cek(&hpke_recipient(&key), b"info", &[7; N_K]).unwrap();
+
+			assert_eq!(enc.len(), N_ENC);
+			assert_eq!(enc[0], 0x04);
+			assert!(p384::PublicKey::from_sec1_bytes(&enc).is_ok());
+		});
+	}
+
+	/// The AEAD adds its Nt-byte tag and nothing else.
+	#[test]
+	fn the_sealed_cek_is_the_cek_plus_the_tag() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let key = ecdh_key(&crypto).await;
+
+			let (_, sealed) =
+				seal_cek(&hpke_recipient(&key), b"info", &[7; N_K]).unwrap();
+
+			assert_eq!(sealed.len(), N_K + N_T);
+			assert!(!contains(&sealed, &[7; N_K]));
+		});
+	}
+
+	/// Encap makes a fresh ephemeral key each time (RFC 9180 §4.1).
+	#[test]
+	fn seals_with_a_fresh_ephemeral_key_each_time() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let key = ecdh_key(&crypto).await;
+			let recipient = hpke_recipient(&key);
+
+			let (enc_a, sealed_a) = seal_cek(&recipient, b"info", &[7; N_K]).unwrap();
+			let (enc_b, sealed_b) = seal_cek(&recipient, b"info", &[7; N_K]).unwrap();
+
+			assert_ne!(enc_a, enc_b);
+			assert_ne!(sealed_a, sealed_b);
+		});
+	}
+
+	/// `info` goes into the key schedule (RFC 9180 §5.1), which is how
+	/// COSE-HPKE binds the Recipient_structure.
+	#[test]
+	fn refuses_another_info() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let key = ecdh_key(&crypto).await;
+			let (enc, sealed) =
+				seal_cek(&hpke_recipient(&key), b"info", &[7; N_K]).unwrap();
+
+			for info in [&b""[..], b"inf", b"info!", b"INFO"] {
+				let result = open_cek(&key.private, &enc, info, &sealed);
+				assert!(matches!(result, Err(CoseError::DecryptFailed)), "{info:?}");
+			}
+		});
+	}
+
+	#[test]
+	fn refuses_another_recipients_private_key() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let key = ecdh_key(&crypto).await;
+			let other = ecdh_key(&crypto).await;
+			let (enc, sealed) =
+				seal_cek(&hpke_recipient(&key), b"info", &[7; N_K]).unwrap();
+
+			let result = open_cek(&other.private, &enc, b"info", &sealed);
+
+			assert!(matches!(result, Err(CoseError::DecryptFailed)));
+		});
+	}
+
+	#[test]
+	fn refuses_any_changed_byte_of_the_sealed_cek() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let key = ecdh_key(&crypto).await;
+			let (enc, sealed) =
+				seal_cek(&hpke_recipient(&key), b"info", &[7; N_K]).unwrap();
+
+			for i in 0..sealed.len() {
+				let mut changed = sealed.clone();
+				changed[i] ^= 1;
+				let result = open_cek(&key.private, &enc, b"info", &changed);
+				assert!(matches!(result, Err(CoseError::DecryptFailed)), "byte {i}");
+			}
+		});
+	}
+
+	#[test]
+	fn refuses_a_truncated_or_extended_sealed_cek() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let key = ecdh_key(&crypto).await;
+			let (enc, sealed) =
+				seal_cek(&hpke_recipient(&key), b"info", &[7; N_K]).unwrap();
+
+			for changed in [
+				vec![],
+				sealed[..N_T].to_vec(),
+				sealed[..sealed.len() - 1].to_vec(),
+				[sealed.as_slice(), &[0]].concat(),
+			] {
+				let result = open_cek(&key.private, &enc, b"info", &changed);
+				assert!(
+					matches!(result, Err(CoseError::DecryptFailed)),
+					"{} bytes",
+					changed.len()
+				);
+			}
+		});
+	}
+
+	/// The enc comes from the sender, so a bad one is bad input. P-384 enc
+	/// must pass public key validation (RFC 9180 §7.1.4).
+	#[test]
+	fn refuses_a_bad_enc() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let key = ecdh_key(&crypto).await;
+			let (enc, sealed) =
+				seal_cek(&hpke_recipient(&key), b"info", &[7; N_K]).unwrap();
+			let compressed = p384::PublicKey::from_sec1_bytes(&enc)
+				.unwrap()
+				.to_encoded_point(true)
+				.as_bytes()
+				.to_vec();
+
+			let cases: [(&str, Vec<u8>); 6] = [
+				("empty", vec![]),
+				("the point at infinity", vec![0x00]),
+				("one byte short", enc[..N_ENC - 1].to_vec()),
+				("one byte long", [enc.as_slice(), &[0]].concat()),
+				("compressed", compressed),
+				("off the curve", [vec![0x04], vec![1; N_ENC - 1]].concat()),
+			];
+
+			for (name, bad) in cases {
+				let result = open_cek(&key.private, &bad, b"info", &sealed);
+				assert!(matches!(result, Err(CoseError::Invalid(_))), "{name}");
+			}
+		});
+	}
+
+	/// Our own stored key, so a bad one is an internal error, not bad input.
+	#[test]
+	fn refuses_a_private_key_that_isnt_pkcs8_p384() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let key = ecdh_key(&crypto).await;
+			let (enc, sealed) =
+				seal_cek(&hpke_recipient(&key), b"info", &[7; N_K]).unwrap();
+			let p256 = p256::SecretKey::random(&mut rand::rngs::OsRng)
+				.to_pkcs8_der()
+				.unwrap()
+				.as_bytes()
+				.to_vec();
+			let raw_scalar = p384::SecretKey::from_pkcs8_der(&key.private)
+				.unwrap()
+				.to_bytes()
+				.to_vec();
+
+			let cases: [(&str, Vec<u8>); 4] = [
+				("empty", vec![]),
+				("garbage", b"not a key".to_vec()),
+				("a raw scalar", raw_scalar),
+				("PKCS#8 on P-256", p256),
+			];
+
+			for (name, private) in cases {
+				let result = open_cek(&private, &enc, b"info", &sealed);
+				assert!(matches!(result, Err(CoseError::Crypto(_))), "{name}");
+			}
+		});
+	}
+
+	/// The recipient key comes from a step or permit, so a bad one is bad
+	/// input. P-384 keys must pass public key validation (RFC 9180 §7.1.4).
+	#[test]
+	fn refuses_a_recipient_key_off_the_curve() {
+		let off_curve = RecipientKey::new(
+			PublicKey::Ec2(Curve::P384, [vec![0x04], vec![1; N_ENC - 1]].concat()),
+			KeyAgreementAlg::EcdhEsA256Kw,
+		)
+		.unwrap();
+
+		let result = seal_cek(&off_curve, b"info", &[7; N_K]);
+
+		assert!(matches!(result, Err(CoseError::Invalid(_))));
+	}
+}
+
 /// From cose-wg/Examples, ecdh-wrap-examples/p256-wrap-256-01.json. Only the
 /// KEK step is checked, which doesn't depend on the curve, and cose-wg has no
 /// P-384 wrap example.
@@ -2973,6 +3203,19 @@ const EPHEMERAL_KEY: i64 = iana::HeaderAlgorithmParameter::EphemeralKey as i64;
 
 async fn ecdh_key(crypto: &TestCrypto) -> RawKeyPair {
 	crypto.ecdh_generate(Curve::P384).await.unwrap()
+}
+
+/// `key`'s public half as a recipient key, for sealing a CEK to.
+fn hpke_recipient(key: &RawKeyPair) -> RecipientKey {
+	RecipientKey::new(
+		PublicKey::Ec2(Curve::P384, key.public.clone()),
+		KeyAgreementAlg::EcdhEsA256Kw,
+	)
+	.unwrap()
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+	haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 async fn seal_for(
