@@ -1,6 +1,5 @@
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
-use aes_kw::KekAes256;
 use hkdf::Hkdf;
 use p384::ecdsa::signature::{Signer as _, Verifier as _};
 use p384::ecdsa::{Signature, SigningKey, VerifyingKey};
@@ -8,7 +7,7 @@ use p384::elliptic_curve::sec1::ToEncodedPoint;
 use p384::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use rand::RngCore;
 use rand::rngs::OsRng;
-use sha2::{Sha256, Sha384};
+use sha2::Sha384;
 use siros_wallet_private_data::algorithms::{
 	Curve, EncryptAlg, HkdfHash, SignAlg,
 };
@@ -19,7 +18,6 @@ use siros_wallet_private_data::deps::crypto::{
 type Result<T> = std::result::Result<T, CryptoError>;
 
 const KEY_LENGTH: usize = 32;
-const WRAPPED_KEY_LENGTH: usize = KEY_LENGTH + 8;
 const NONCE_LENGTH: usize = 12;
 const TAG_LENGTH: usize = 16;
 const SIGNATURE_LENGTH: usize = 96;
@@ -45,15 +43,11 @@ impl Crypto for RustCrypto {
 	) -> Result<Vec<u8>> {
 		let mut okm = vec![0u8; KEY_LENGTH];
 
-		let result = match hash {
-			HkdfHash::Sha256 => {
-				Hkdf::<Sha256>::new(Some(salt), ikm).expand(info, &mut okm)
-			}
-			HkdfHash::Sha384 => {
-				Hkdf::<Sha384>::new(Some(salt), ikm).expand(info, &mut okm)
-			}
+		match hash {
+			HkdfHash::Sha384 => Hkdf::<Sha384>::new(Some(salt), ikm)
+				.expand(info, &mut okm)
+				.map_err(|_| failed("hkdf failed"))?,
 		};
-		result.map_err(|_| failed("hkdf failed"))?;
 
 		Ok(okm)
 	}
@@ -80,27 +74,6 @@ impl Crypto for RustCrypto {
 		match alg {
 			EncryptAlg::A256Gcm => aes_gcm_decrypt(key, sealed, aad),
 		}
-	}
-
-	async fn wrap_key(&self, kek: &[u8], key: &[u8]) -> Result<Vec<u8>> {
-		let mut out = [0u8; WRAPPED_KEY_LENGTH];
-		kek_from(kek)?
-			.wrap(key, &mut out)
-			.map_err(|_| failed("key wrapping failed"))?;
-		Ok(out.to_vec())
-	}
-
-	async fn unwrap_key(&self, kek: &[u8], wrapped: &[u8]) -> Result<Vec<u8>> {
-		if wrapped.len() != WRAPPED_KEY_LENGTH {
-			return Err(failed(format!(
-				"wrapped key must be {WRAPPED_KEY_LENGTH} bytes"
-			)));
-		}
-		let mut out = [0u8; KEY_LENGTH];
-		kek_from(kek)?
-			.unwrap(wrapped, &mut out)
-			.map_err(|_| failed("key unwrapping failed"))?;
-		Ok(out.to_vec())
 	}
 
 	async fn ecdh_generate(&self, curve: Curve) -> Result<RawKeyPair> {
@@ -302,13 +275,6 @@ fn aes_gcm_key(key: &[u8]) -> Result<Aes256Gcm> {
 	Aes256Gcm::new_from_slice(key).map_err(|_| failed("bad AES-256 key"))
 }
 
-fn kek_from(kek: &[u8]) -> Result<KekAes256> {
-	let kek: [u8; 32] = kek
-		.try_into()
-		.map_err(|_| failed("key-encryption key must be 32 bytes"))?;
-	Ok(KekAes256::from(kek))
-}
-
 fn failed(message: impl Into<String>) -> CryptoError {
 	CryptoError::Failed(message.into())
 }
@@ -338,21 +304,6 @@ mod tests {
 		let a = block_on(RustCrypto.random(32)).unwrap();
 		let b = block_on(RustCrypto.random(32)).unwrap();
 		assert_ne!(a, b);
-	}
-
-	#[test]
-	fn hkdf_sha256_matches_rfc_5869_test_case_1() {
-		let okm = block_on(RustCrypto.hkdf(
-			HkdfHash::Sha256,
-			&[0x0b; 22],
-			&hex("000102030405060708090a0b0c"),
-			&hex("f0f1f2f3f4f5f6f7f8f9"),
-		))
-		.unwrap();
-		assert_eq!(
-			okm,
-			hex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf")
-		);
 	}
 
 	/// Wycheproof hkdf_sha384_test.json, tcId 20. Its output is 42 bytes;
@@ -643,178 +594,6 @@ mod tests {
 	}
 
 	#[test]
-	fn wrap_key_matches_rfc_3394_section_4_6() {
-		let kek =
-			hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
-		let key =
-			hex("00112233445566778899aabbccddeeff000102030405060708090a0b0c0d0e0f");
-
-		let wrapped = block_on(RustCrypto.wrap_key(&kek, &key)).unwrap();
-
-		assert_eq!(
-			wrapped,
-			hex(
-				"28c9f404c4b810f4cbccb35cfb87f8263f5786e2d80ed326cbc7f0e71a99f43bfb988b9b7a02dd21"
-			)
-		);
-	}
-
-	#[test]
-	fn unwrap_key_matches_rfc_3394_section_4_6() {
-		let kek =
-			hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
-		let wrapped = hex(
-			"28c9f404c4b810f4cbccb35cfb87f8263f5786e2d80ed326cbc7f0e71a99f43bfb988b9b7a02dd21",
-		);
-
-		let key = block_on(RustCrypto.unwrap_key(&kek, &wrapped)).unwrap();
-
-		assert_eq!(
-			key,
-			hex("00112233445566778899aabbccddeeff000102030405060708090a0b0c0d0e0f")
-		);
-	}
-
-	#[test]
-	fn wrap_then_unwrap_round_trips() {
-		let key = block_on(RustCrypto.random(32)).unwrap();
-
-		let wrapped = block_on(RustCrypto.wrap_key(&KEY, &key)).unwrap();
-		let unwrapped = block_on(RustCrypto.unwrap_key(&KEY, &wrapped)).unwrap();
-
-		assert_eq!(wrapped.len(), 40);
-		assert_eq!(unwrapped, key);
-	}
-
-	#[test]
-	fn wrapped_key_does_not_contain_the_key() {
-		let key = [9u8; 32];
-
-		let wrapped = block_on(RustCrypto.wrap_key(&KEY, &key)).unwrap();
-
-		assert!(!wrapped.windows(8).any(|w| w == &key[..8]));
-	}
-
-	#[test]
-	fn unwrap_key_rejects_the_wrong_kek() {
-		let wrapped = block_on(RustCrypto.wrap_key(&KEY, &[9; 32])).unwrap();
-
-		assert!(block_on(RustCrypto.unwrap_key(&[8; 32], &wrapped)).is_err());
-	}
-
-	#[test]
-	fn unwrap_key_rejects_every_changed_byte() {
-		let wrapped = block_on(RustCrypto.wrap_key(&KEY, &[9; 32])).unwrap();
-
-		for index in 0..wrapped.len() {
-			let changed = flip(&wrapped, index);
-			assert!(
-				block_on(RustCrypto.unwrap_key(&KEY, &changed)).is_err(),
-				"accepted a change at byte {index}"
-			);
-		}
-	}
-
-	#[test]
-	fn unwrap_key_rejects_all_zeros() {
-		assert!(block_on(RustCrypto.unwrap_key(&KEY, &[0; 40])).is_err());
-	}
-
-	#[test]
-	fn wrap_key_rejects_a_kek_that_is_not_32_bytes() {
-		for length in [0, 16, 31, 33, 64] {
-			assert!(
-				block_on(RustCrypto.wrap_key(&vec![7; length], &[9; 32])).is_err(),
-				"accepted a {length}-byte kek"
-			);
-		}
-	}
-
-	#[test]
-	fn wrap_key_rejects_a_key_that_is_not_32_bytes() {
-		for length in [0, 8, 16, 24, 31, 33, 40] {
-			assert!(
-				block_on(RustCrypto.wrap_key(&KEY, &vec![9; length])).is_err(),
-				"wrapped a {length}-byte key"
-			);
-		}
-	}
-
-	#[test]
-	fn unwrap_key_rejects_a_kek_that_is_not_32_bytes() {
-		let wrapped = block_on(RustCrypto.wrap_key(&KEY, &[9; 32])).unwrap();
-
-		for length in [0, 16, 31, 33] {
-			assert!(
-				block_on(RustCrypto.unwrap_key(&vec![7; length], &wrapped)).is_err(),
-				"accepted a {length}-byte kek"
-			);
-		}
-	}
-
-	#[test]
-	fn unwrap_key_rejects_a_wrapped_key_that_is_not_40_bytes() {
-		let wrapped = block_on(RustCrypto.wrap_key(&KEY, &[9; 32])).unwrap();
-
-		for length in [0, 8, 24, 32, 39] {
-			assert!(
-				block_on(RustCrypto.unwrap_key(&KEY, &wrapped[..length])).is_err(),
-				"accepted {length} bytes"
-			);
-		}
-		let longer = [wrapped.as_slice(), &[0; 8]].concat();
-		assert!(block_on(RustCrypto.unwrap_key(&KEY, &longer)).is_err());
-	}
-
-	#[test]
-	fn ecdh_secret_unwraps_what_the_other_side_wrapped() {
-		// What ECDH-ES + A256KW does: a throwaway key wraps for a recipient,
-		// and the recipient unwraps with its own private key, both deriving the
-		// kek from their shared secret with HKDF.
-		let curve = Curve::P384;
-		let throwaway = block_on(RustCrypto.ecdh_generate(curve)).unwrap();
-		let recipient = block_on(RustCrypto.ecdh_generate(curve)).unwrap();
-		let content_key = block_on(RustCrypto.random(32)).unwrap();
-
-		let sender_secret =
-			block_on(RustCrypto.ecdh(curve, &throwaway.private, &recipient.public))
-				.unwrap();
-		let wrapped =
-			block_on(RustCrypto.wrap_key(&kek_of(&sender_secret), &content_key))
-				.unwrap();
-		let recipient_secret =
-			block_on(RustCrypto.ecdh(curve, &recipient.private, &throwaway.public))
-				.unwrap();
-		let unwrapped =
-			block_on(RustCrypto.unwrap_key(&kek_of(&recipient_secret), &wrapped))
-				.unwrap();
-
-		assert_eq!(unwrapped, content_key);
-	}
-
-	#[test]
-	fn ecdh_secret_of_another_recipient_does_not_unwrap() {
-		let curve = Curve::P384;
-		let throwaway = block_on(RustCrypto.ecdh_generate(curve)).unwrap();
-		let recipient = block_on(RustCrypto.ecdh_generate(curve)).unwrap();
-		let stranger = block_on(RustCrypto.ecdh_generate(curve)).unwrap();
-
-		let secret =
-			block_on(RustCrypto.ecdh(curve, &throwaway.private, &recipient.public))
-				.unwrap();
-		let wrapped =
-			block_on(RustCrypto.wrap_key(&kek_of(&secret), &[9; 32])).unwrap();
-		let stranger_secret =
-			block_on(RustCrypto.ecdh(curve, &stranger.private, &throwaway.public))
-				.unwrap();
-
-		assert!(
-			block_on(RustCrypto.unwrap_key(&kek_of(&stranger_secret), &wrapped))
-				.is_err()
-		);
-	}
-
-	#[test]
 	fn unused_methods_are_not_implemented() {
 		assert!(block_on(RustCrypto.local_encrypt(b"data", AAD)).is_err());
 		assert!(block_on(RustCrypto.local_decrypt(b"data", AAD)).is_err());
@@ -833,11 +612,6 @@ mod tests {
 		let mut changed = bytes.to_vec();
 		changed[index] ^= 1;
 		changed
-	}
-
-	fn kek_of(secret: &[u8]) -> Vec<u8> {
-		block_on(RustCrypto.hkdf(HkdfHash::Sha256, secret, &[], b"context"))
-			.unwrap()
 	}
 
 	/// The right length in the uncompressed format, but (0, 0) isn't on the

@@ -79,15 +79,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aes-kw"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69fa2b352dcefb5f7f3a5fb840e02665d311d878955380515e4fd50095dd3d8c"
-dependencies = [
- "aes 0.8.4",
-]
-
-[[package]]
 name = "anyhow"
 version = "1.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -659,9 +650,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi",
  "rand_core 0.10.1",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1351,7 +1344,6 @@ name = "siros-wallet-private-data"
 version = "0.0.0"
 dependencies = [
  "aes-gcm 0.10.3",
- "aes-kw",
  "base64",
  "ciborium",
  "coset",
@@ -1373,7 +1365,6 @@ name = "siros-wallet-private-data-crypto"
 version = "0.0.0"
 dependencies = [
  "aes-gcm 0.10.3",
- "aes-kw",
  "hkdf 0.12.4",
  "p256 0.13.2",
  "p384 0.13.1",
@@ -1399,6 +1390,7 @@ dependencies = [
 name = "siros-wallet-private-data-web"
 version = "0.0.0"
 dependencies = [
+ "getrandom 0.4.3",
  "js-sys",
  "siros-wallet-private-data",
  "wasm-bindgen",

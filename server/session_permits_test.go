@@ -316,7 +316,7 @@ func TestAddPermitRejectsInvalidPermits(t *testing.T) {
 		{"signing key isn't a COSE_Key", withSigningKey([]byte("garbage")), ErrPermitBadKey},
 		{"signing key without an alg", withSigningKey(withParam(keys.signing, keyLabelAlg, nil)), ErrPermitBadKey},
 		{"signing key with an alg that isn't allowed", withSigningKey(withParam(keys.signing, keyLabelAlg, int64(cose.AlgorithmES256))), ErrPermitBadKey},
-		{"signing key with a recipient alg", withSigningKey(withParam(keys.signing, keyLabelAlg, int64(algECDHESA256KW))), ErrPermitBadKey},
+		{"signing key with a recipient alg", withSigningKey(withParam(keys.signing, keyLabelAlg, int64(algHPKE1KE))), ErrPermitBadKey},
 		{"signing key on a curve that isn't allowed", withSigningKey(ec2KeyMap(cose.AlgorithmES384, coseCurveP256, p256Point.Bytes())), ErrPermitBadKey},
 		{"signing key off its curve", withSigningKey(withParam(keys.signing, keyLabelX, bytes.Repeat([]byte{1}, 48))), ErrPermitBadKey},
 		{"signing key compressed", withSigningKey(withParam(keys.signing, keyLabelY, true)), ErrPermitBadKey},

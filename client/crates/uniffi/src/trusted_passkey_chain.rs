@@ -622,9 +622,9 @@ mod tests {
 	}
 
 	#[test]
-	fn decrypt_refuses_a_changed_wrapped_key() {
+	fn decrypt_refuses_a_changed_sealed_cek() {
 		let chain = alice_chain();
-		let bytes = with_changed_wrapped_key(&encrypt_now(&chain), ALICE);
+		let bytes = with_changed_sealed_cek(&encrypt_now(&chain), ALICE);
 
 		assert_eq!(
 			error_code(chain.decrypt(bytes, AAD.to_vec())),
@@ -711,12 +711,12 @@ mod tests {
 		.unwrap()
 	}
 
-	fn with_changed_wrapped_key(bytes: &[u8], kid: &[u8]) -> Vec<u8> {
+	fn with_changed_sealed_cek(bytes: &[u8], kid: &[u8]) -> Vec<u8> {
 		let mut encrypt = CoseEncrypt::from_tagged_slice(bytes).unwrap();
 		let recipient = encrypt
 			.recipients
 			.iter_mut()
-			.find(|r| r.unprotected.key_id == kid)
+			.find(|r| r.protected.header.key_id == kid)
 			.expect("no recipient for this kid");
 		recipient.ciphertext.as_mut().unwrap()[0] ^= 1;
 		encrypt.to_tagged_vec().unwrap()

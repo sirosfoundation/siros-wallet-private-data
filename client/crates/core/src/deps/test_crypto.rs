@@ -1,6 +1,5 @@
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
-use aes_kw::KekAes256;
 use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
@@ -11,7 +10,7 @@ use p384::elliptic_curve::sec1::ToEncodedPoint;
 use p384::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use rand::RngCore;
 use rand::rngs::OsRng;
-use sha2::{Sha256, Sha384};
+use sha2::Sha384;
 use std::io::{Read, Write};
 
 use crate::algorithms::{Curve, EncryptAlg, HkdfHash, SignAlg};
@@ -21,8 +20,6 @@ use super::crypto::{Crypto, CryptoError, RawKeyPair};
 type Result<T> = std::result::Result<T, CryptoError>;
 
 const NONCE_LEN: usize = 12;
-const CEK_LEN: usize = 32;
-const WRAPPED_LEN: usize = CEK_LEN + 8;
 
 pub struct TestCrypto {
 	/// Encrypts what the device keeps for itself.
@@ -52,15 +49,11 @@ impl Crypto for TestCrypto {
 		info: &[u8],
 	) -> Result<Vec<u8>> {
 		let mut okm = vec![0u8; 32];
-		let result = match hash {
-			HkdfHash::Sha256 => {
-				Hkdf::<Sha256>::new(Some(salt), ikm).expand(info, &mut okm)
-			}
-			HkdfHash::Sha384 => {
-				Hkdf::<Sha384>::new(Some(salt), ikm).expand(info, &mut okm)
-			}
+		match hash {
+			HkdfHash::Sha384 => Hkdf::<Sha384>::new(Some(salt), ikm)
+				.expand(info, &mut okm)
+				.map_err(|_| failed("hkdf failed"))?,
 		};
-		result.map_err(|_| failed("hkdf failed"))?;
 		Ok(okm)
 	}
 
@@ -86,25 +79,6 @@ impl Crypto for TestCrypto {
 		match alg {
 			EncryptAlg::A256Gcm => aes_gcm_decrypt(key, sealed, aad),
 		}
-	}
-
-	async fn wrap_key(&self, kek: &[u8], key: &[u8]) -> Result<Vec<u8>> {
-		let mut out = [0u8; WRAPPED_LEN];
-		kek_from(kek)?
-			.wrap(key, &mut out)
-			.map_err(|_| failed("key wrapping failed"))?;
-		Ok(out.to_vec())
-	}
-
-	async fn unwrap_key(&self, kek: &[u8], wrapped: &[u8]) -> Result<Vec<u8>> {
-		if wrapped.len() != WRAPPED_LEN {
-			return Err(failed(format!("wrapped key must be {WRAPPED_LEN} bytes")));
-		}
-		let mut out = [0u8; CEK_LEN];
-		kek_from(kek)?
-			.unwrap(wrapped, &mut out)
-			.map_err(|_| failed("key unwrapping failed"))?;
-		Ok(out.to_vec())
 	}
 
 	async fn ecdh_generate(&self, curve: Curve) -> Result<RawKeyPair> {
@@ -231,13 +205,6 @@ fn es384_verify(public: &[u8], data: &[u8], signature: &[u8]) -> bool {
 		return false;
 	};
 	key.verify(data, &signature).is_ok()
-}
-
-fn kek_from(kek: &[u8]) -> Result<KekAes256> {
-	let kek: [u8; 32] = kek
-		.try_into()
-		.map_err(|_| failed("key-encryption key must be 32 bytes"))?;
-	Ok(KekAes256::from(kek))
 }
 
 fn aes_gcm_encrypt(

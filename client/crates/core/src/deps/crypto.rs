@@ -42,11 +42,6 @@ pub trait Crypto {
 		aad: &[u8],
 	) -> Result<Vec<u8>>;
 
-	/// AES-KW (RFC 3394) with a 256-bit key-encryption key.
-	async fn wrap_key(&self, kek: &[u8], key: &[u8]) -> Result<Vec<u8>>;
-
-	async fn unwrap_key(&self, kek: &[u8], wrapped: &[u8]) -> Result<Vec<u8>>;
-
 	async fn ecdh_generate(&self, curve: Curve) -> Result<RawKeyPair>;
 
 	/// The shared secret: the x coordinate.

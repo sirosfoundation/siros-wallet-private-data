@@ -1,6 +1,6 @@
 use ciborium::value::Value;
 use coset::{
-	CborSerializable, CoseSign, CoseSignBuilder, CoseSignatureBuilder, Header,
+	CoseSign, CoseSignBuilder, CoseSignatureBuilder, Header,
 	HeaderBuilder, TaggedCborSerializable,
 };
 use serde::Serialize;
@@ -10,7 +10,9 @@ use super::passkey::*;
 use super::resources::Error;
 use super::step::*;
 use super::unlocked::Unlocked;
-use crate::algorithms::{Alg, Curve, EncryptAlg, KeyAgreementAlg, SignAlg};
+use crate::algorithms::{
+	Alg, Curve, EncryptAlg, HPKE_1_KE, KeyAgreementAlg, SignAlg,
+};
 use crate::cose::encryption::{Recipient, decrypt0, encrypt};
 use crate::cose::keys::{
 	Key, KeyPair, PublicKey, RecipientKey, SigningKey, generate_recipient_key,
@@ -167,7 +169,7 @@ mod create_chain {
 
 			for (name, alg) in [
 				("chain_signing_key", SignAlg::CURRENT.to_iana() as i64),
-				("recipient_key", KeyAgreementAlg::CURRENT.to_iana() as i64),
+				("recipient_key", HPKE_1_KE),
 			] {
 				let key = field(&entries[0], name);
 				assert_eq!(field_int(key, 3), Some(alg), "{name}");

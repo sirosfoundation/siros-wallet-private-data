@@ -1,16 +1,16 @@
+use ciborium::Value;
 use coset::{
-	AsCborValue, CborSerializable, CoseEncrypt, CoseEncrypt0,
-	CoseEncrypt0Builder, CoseEncryptBuilder, CoseKdfContextBuilder, CoseKey,
-	CoseRecipient, CoseRecipientBuilder, EncryptionContext, HeaderBuilder,
-	ProtectedHeader, SuppPubInfo, TaggedCborSerializable, enc_structure_data,
-	iana,
+	CborSerializable, CoseEncrypt, CoseEncrypt0, CoseEncrypt0Builder,
+	CoseEncryptBuilder, CoseRecipient, EncryptionContext, HeaderBuilder,
+	ProtectedHeader, TaggedCborSerializable, enc_structure_data,
 };
 
 use crate::{
-	algorithms::{Alg, EncryptAlg, HkdfHash, KeyAgreementAlg},
+	algorithms::{Alg, EncryptAlg, KeyAgreementAlg},
 	cose::{
-		keys::{Key, PublicKey, RecipientKey, ec2_from_cose_key, ec2_to_cose_key},
-		resources::{CoseError, Result, Typ},
+		hpke::{open_cek, seal_cek},
+		keys::{Key, RecipientKey},
+		resources::{CoseError, ENCAPSULATED_KEY, Result, Typ},
 		utils::{
 			check_encrypt_alg, check_key_agreement_alg, check_typ, header_value,
 			protected,
@@ -112,7 +112,7 @@ pub async fn decrypt0<C: Crypto>(
 	Ok(decrypted)
 }
 
-/// Each recipient gets its own throwaway key, so a KEM can replace ECDH later.
+/// Each recipient gets the CEK sealed with HPKE (COSE-HPKE Key Encryption mode)
 pub async fn encrypt<C: Crypto>(
 	crypto: &C,
 	alg: EncryptAlg,
@@ -152,7 +152,7 @@ pub async fn encrypt<C: Crypto>(
 		.ciphertext(ciphertext.to_vec());
 
 	for recipient in recipients {
-		let recip = recipient_entry(crypto, recipient, &cek).await?;
+		let recip = recipient_entry(alg, recipient, &cek)?;
 
 		builder = builder.add_recipient(recip);
 	}
@@ -180,37 +180,34 @@ pub async fn decrypt<C: Crypto>(
 	let recipient = cose_encrypt
 		.recipients
 		.iter()
-		.find(|r| r.unprotected.key_id == kid)
+		.find(|r| r.protected.header.key_id == kid)
 		.ok_or(CoseError::NoRecipient)?;
 
 	let key_alg = check_key_agreement_alg(&recipient.protected.header)?;
+	if key_alg != KeyAgreementAlg::Hpke1Ke {
+		return Err(CoseError::UnsupportedAlgorithm);
+	}
 
-	let unprotected_header_value = header_value(
-		&recipient.unprotected,
-		iana::HeaderAlgorithmParameter::EphemeralKey as i64,
-	)
-	.ok_or(CoseError::Invalid("missing ephemeral key"))?;
-
-	let cose_key = CoseKey::from_cbor_value(unprotected_header_value.clone())
-		.map_err(|_| CoseError::Invalid("bad cose key"))?;
-
-	let PublicKey::Ec2(curve, public) = ec2_from_cose_key(&cose_key)?;
-
-	let secret = crypto
-		.ecdh(curve, private_key, &public)
-		.await
-		.map_err(|_| CoseError::Invalid("bad ephemeral key"))?;
-
-	let kek = kek(crypto, key_alg, &secret, &recipient.protected).await?;
-
-	let Some(wrapped_key) = &recipient.ciphertext else {
-		return Err(CoseError::Invalid("missing wrapped key"));
+	let Some(Value::Bytes(enc)) =
+		header_value(&recipient.unprotected, ENCAPSULATED_KEY)
+	else {
+		return Err(CoseError::Invalid("missing encapsulated key"));
 	};
 
-	let cek = crypto
-		.unwrap_key(&kek, wrapped_key)
-		.await
-		.map_err(|_| CoseError::DecryptFailed)?;
+	let protected_bytes = recipient
+		.protected
+		.original_data
+		.as_deref()
+		.unwrap_or_default();
+
+	let info = recipient_structure(alg, protected_bytes)?;
+
+	let sealed_cek = recipient
+		.ciphertext
+		.as_ref()
+		.ok_or(CoseError::Invalid("missing sealed cek"))?;
+
+	let cek = open_cek(private_key, enc, &info, sealed_cek)?;
 
 	if cek.len() != alg.key_len() {
 		return Err(CoseError::Invalid("wrong cek length"));
@@ -241,85 +238,62 @@ pub async fn decrypt<C: Crypto>(
 	Ok(decrypted)
 }
 
-/// ECDH-ES + A256KW (RFC 9053 §5): HKDF-SHA-256 over the shared secret, with
-/// a `COSE_KDF_Context` that binds the recipient's protected header.
-pub(super) async fn kek<C: Crypto>(
-	crypto: &C,
-	alg: KeyAgreementAlg,
-	ecdh_secret: &[u8],
-	recipient_protected: &ProtectedHeader,
-) -> Result<Vec<u8>> {
-	let context = CoseKdfContextBuilder::new()
-		.algorithm(alg.wrap_alg())
-		.supp_pub_info(SuppPubInfo {
-			key_data_length: (alg.kek_len() * 8) as u64,
-			protected: recipient_protected.clone(),
-			other: None,
-		})
-		.build()
-		.to_vec()
-		.map_err(|_| CoseError::Invalid("encode failed"))?;
-
-	let kek = crypto
-		.hkdf(HkdfHash::Sha256, ecdh_secret, &[], &context)
-		.await?;
-
-	if kek.len() != alg.kek_len() {
-		return Err(CoseError::Invalid("wrong kek length"));
-	}
-
-	Ok(kek)
-}
-
-async fn recipient_entry<C: Crypto>(
-	crypto: &C,
+fn recipient_entry(
+	alg: EncryptAlg,
 	recipient: &Recipient<'_>,
 	cek: &[u8],
 ) -> Result<CoseRecipient> {
 	let key_alg = recipient.key.alg();
-	let (curve, public) = match recipient.key.public() {
-		PublicKey::Ec2(c, p) => (c, p),
-		_ => return Err(CoseError::Invalid("unsupported key")),
-	};
+	if key_alg != KeyAgreementAlg::Hpke1Ke {
+		return Err(CoseError::UnsupportedAlgorithm);
+	}
 
-	let ephemeral = crypto.ecdh_generate(*curve).await?;
-	let secret = crypto
-		.ecdh(curve.clone(), &ephemeral.private, public)
-		.await?;
+	let mut protected_header =
+		HeaderBuilder::new().key_id(recipient.kid.to_vec()).build();
+	protected_header.alg = Some(key_alg.to_cose());
 
-	let ephemeral_key = ec2_to_cose_key(*curve, &ephemeral.public)?
-		.to_cbor_value()
+	let protected_header_bytes = protected_header
+		.clone()
+		.to_vec()
 		.map_err(|_| CoseError::Invalid("encode failed"))?;
 
+	let info = recipient_structure(alg, &protected_header_bytes)?;
+
+	let (enc, sealed_cek) = seal_cek(recipient.key, &info, cek)?;
+
 	let unprotected_header = HeaderBuilder::new()
-		.key_id(recipient.kid.to_vec())
-		.value(
-			iana::HeaderAlgorithmParameter::EphemeralKey as i64,
-			ephemeral_key,
-		)
+		.value(ENCAPSULATED_KEY, Value::Bytes(enc))
 		.build();
 
-	let protected_header =
-		HeaderBuilder::new().algorithm(key_alg.to_iana()).build();
-
-	let wrapping_key = kek(
-		crypto,
-		key_alg,
-		&secret,
-		&ProtectedHeader {
-			original_data: None,
-			header: protected_header.clone(),
+	let result = CoseRecipient {
+		protected: ProtectedHeader {
+			original_data: Some(protected_header_bytes),
+			header: protected_header,
 		},
-	)
-	.await?;
-
-	let wrapped_cek = crypto.wrap_key(&wrapping_key, cek).await?;
-
-	let result = CoseRecipientBuilder::new()
-		.protected(protected_header)
-		.unprotected(unprotected_header)
-		.ciphertext(wrapped_cek)
-		.build();
+		unprotected: unprotected_header,
+		ciphertext: Some(sealed_cek),
+		..Default::default()
+	};
 
 	Ok(result)
+}
+
+/// draft-ietf-cose-hpke §3.3.1. Binds the content alg and the recipient's
+/// protected header into HPKE's key schedule.
+fn recipient_structure(
+	next_layer_alg: EncryptAlg,
+	protected: &[u8],
+) -> Result<Vec<u8>> {
+	let structure = Value::Array(vec![
+		Value::Text("HPKE Recipient".into()),
+		Value::Integer((next_layer_alg.to_iana() as i64).into()),
+		Value::Bytes(protected.to_vec()),
+		Value::Bytes(vec![]), // recipient_extra_info
+	]);
+
+	let mut bytes = Vec::new();
+	ciborium::into_writer(&structure, &mut bytes)
+		.map_err(|_| CoseError::Invalid("encode failed"))?;
+
+	Ok(bytes)
 }

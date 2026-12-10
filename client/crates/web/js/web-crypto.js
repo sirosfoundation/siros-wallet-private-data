@@ -30,14 +30,11 @@
  * @typedef {string} HkdfHash
  */
 
-const KEY_LENGTH = 32;
-const WRAPPED_KEY_LENGTH = KEY_LENGTH + 8;
 const NONCE_LENGTH = 12;
 const TAG_LENGTH = 16;
 const MAX_RANDOM_CHUNK = 65536;
 
 const AES_GCM = Object.freeze({ name: 'AES-GCM', length: 256 });
-const AES_KW = Object.freeze({ name: 'AES-KW', length: 256 });
 
 /**
  * @type {Readonly<Curve>}
@@ -69,7 +66,6 @@ const ENCRYPT_ALGS = new Map([[3, AES_GCM]]);
  * @type {ReadonlyMap<number, HkdfHash>}
  */
 const HKDF_HASHES = new Map([
-	[-16, 'SHA-256'],
 	[-43, 'SHA-384'],
 ]);
 
@@ -279,75 +275,6 @@ export class WebCrypto {
 		}
 
 		return crypto.subtle.verify({ name: 'ECDSA', hash }, key, signature, data);
-	}
-
-	/**
-	 * AES-KW (RFC 3394) of a 32-byte key under a 32-byte key-encryption key.
-	 *
-	 * @param {Uint8Array} kek key-encryption key.
-	 * @param {Uint8Array} key key to wrap.
-	 * @returns {Promise<Uint8Array>} 40 bytes.
-	 */
-	async wrapKey(kek, key) {
-		assertBytesValid(kek, 'kek', KEY_LENGTH);
-		assertBytesValid(key, 'key', KEY_LENGTH);
-
-		const cryptoKey = await crypto.subtle.importKey(
-			'raw',
-			key,
-			AES_GCM,
-			true,
-			['encrypt'],
-		);
-
-		const cryptoKek = await crypto.subtle.importKey(
-			'raw',
-			kek,
-			AES_KW,
-			false,
-			['wrapKey'],
-		);
-
-		const res = await crypto.subtle.wrapKey(
-			'raw',
-			cryptoKey,
-			cryptoKek,
-			AES_KW,
-		);
-
-		return new Uint8Array(res);
-	}
-
-	/**
-	 * Undoes {@link WebCrypto.wrapKey}, failing if the key-encryption key is wrong or the data was changed.
-	 *
-	 * @param {Uint8Array} kek key-encryption key.
-	 * @param {Uint8Array} wrapped key to unwrap.
-	 * @returns {Promise<Uint8Array>} 32 bytes.
-	 */
-	async unwrapKey(kek, wrapped) {
-		assertBytesValid(kek, 'kek', KEY_LENGTH);
-		assertBytesValid(wrapped, 'wrapped', WRAPPED_KEY_LENGTH);
-
-		const cryptoKek = await crypto.subtle.importKey(
-			'raw',
-			kek,
-			AES_KW,
-			false,
-			['unwrapKey'],
-		);
-
-		const key = await crypto.subtle.unwrapKey(
-			'raw',
-			wrapped,
-			cryptoKek,
-			AES_KW,
-			AES_GCM,
-			true,
-			['encrypt'],
-		);
-
-		return new Uint8Array(await crypto.subtle.exportKey('raw', key));
 	}
 
 	/**

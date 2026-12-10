@@ -35,14 +35,14 @@ pub async fn create_sign<C: Crypto>(
 		.build();
 
 	for signer in signers {
+		let mut protected_header = HeaderBuilder::new()
+			.key_id(signer.kid.to_vec())
+			.build();
+		protected_header.alg = Some(signer.alg.to_cose());
+
 		// kid is in the protected header, so it's signed too
 		let mut signature = CoseSignatureBuilder::new()
-			.protected(
-				HeaderBuilder::new()
-					.algorithm(signer.alg.to_iana())
-					.key_id(signer.kid.to_vec())
-					.build(),
-			)
+			.protected(protected_header)
 			.build();
 
 		let tbs = sign.tbs_data(&[], &signature);

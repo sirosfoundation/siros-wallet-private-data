@@ -49,15 +49,6 @@ extern "C" {
 		sealed: Uint8Array,
 		aad: Uint8Array,
 	) -> Promise;
-	#[wasm_bindgen(method, js_name = wrapKey)]
-	fn js_wrap_key(this: &WebCrypto, kek: Uint8Array, key: Uint8Array)
-	-> Promise;
-	#[wasm_bindgen(method, js_name = unwrapKey)]
-	fn js_unwrap_key(
-		this: &WebCrypto,
-		kek: Uint8Array,
-		wrapped: Uint8Array,
-	) -> Promise;
 	#[wasm_bindgen(method, js_name = ecdhGenerate)]
 	fn js_ecdh_generate(this: &WebCrypto, curve: f64) -> Promise;
 	#[wasm_bindgen(method, js_name = ecdh)]
@@ -157,14 +148,6 @@ impl Crypto for WebCrypto {
 			aad.into(),
 		))
 		.await
-	}
-
-	async fn wrap_key(&self, kek: &[u8], key: &[u8]) -> Result<Vec<u8>> {
-		bytes(self.js_wrap_key(kek.into(), key.into())).await
-	}
-
-	async fn unwrap_key(&self, kek: &[u8], wrapped: &[u8]) -> Result<Vec<u8>> {
-		bytes(self.js_unwrap_key(kek.into(), wrapped.into())).await
 	}
 
 	async fn ecdh_generate(&self, curve: Curve) -> Result<RawKeyPair> {

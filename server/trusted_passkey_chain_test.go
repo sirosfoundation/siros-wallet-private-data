@@ -471,7 +471,7 @@ func TestAppendRejectsAPasskeyWithABadKey(t *testing.T) {
 		{"signing key is garbage", "chain_signing_key", []byte("garbage")},
 		{"signing key without an alg", "chain_signing_key", withParam(signing, keyLabelAlg, nil)},
 		{"signing key with an alg that isn't allowed", "chain_signing_key", withParam(signing, keyLabelAlg, int64(cose.AlgorithmES256))},
-		{"signing key with a recipient alg", "chain_signing_key", withParam(signing, keyLabelAlg, int64(algECDHESA256KW))},
+		{"signing key with a recipient alg", "chain_signing_key", withParam(signing, keyLabelAlg, int64(algHPKE1KE))},
 		{"signing key on a curve that isn't allowed", "chain_signing_key", ec2KeyMap(cose.AlgorithmES384, coseCurveP256, p256Point.Bytes())},
 		{"signing key on an unknown curve", "chain_signing_key", withParam(signing, keyLabelCrv, int64(8))},
 		{"signing key off its curve", "chain_signing_key", withParam(signing, keyLabelX, bytes.Repeat([]byte{1}, 48))},
@@ -1617,7 +1617,7 @@ func signingKeyMap(public *ecdsa.PublicKey) map[int64]any {
 }
 
 func recipientKeyMap(public *ecdh.PublicKey) map[int64]any {
-	return ec2KeyMap(algECDHESA256KW, coseCurveP384, public.Bytes())
+	return ec2KeyMap(algHPKE1KE, coseCurveP384, public.Bytes())
 }
 
 // ec2KeyMap is a COSE_Key for an uncompressed point, as the client writes one.

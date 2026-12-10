@@ -2,8 +2,13 @@ use crate::deps::crypto::CryptoError;
 
 /// RFC 9596.
 pub(super) const TYP: i64 = 16;
+
 /// COSE Hash Envelope.
 pub const PAYLOAD_HASH_ALG: i64 = 258;
+
+/// draft-ietf-cose-hpke `ek`: HPKE's encapsulated key. Private use until the
+/// draft's label (assumed -4) is registered.
+pub const ENCAPSULATED_KEY: i64 = -65648;
 
 pub(super) type Result<T> = std::result::Result<T, CoseError>;
 

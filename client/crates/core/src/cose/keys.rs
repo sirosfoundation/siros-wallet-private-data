@@ -1,6 +1,6 @@
 use coset::{
-	Algorithm, AsCborValue, CoseKey, CoseKeyBuilder, KeyType, Label,
-	cbor::value::Value, iana,
+	AsCborValue, CoseKey, CoseKeyBuilder, KeyType, Label, cbor::value::Value,
+	iana,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -107,7 +107,8 @@ impl Key for RecipientKey {
 	fn new(public: PublicKey, alg: KeyAgreementAlg) -> Result<Self> {
 		// make sure alg matches key shape
 		match (&public, alg) {
-			(PublicKey::Ec2(_, _), KeyAgreementAlg::EcdhEsA256Kw) => {} // _ => return Err(CoseError::Invalid("alg mismatch")),
+			(PublicKey::Ec2(_, _), KeyAgreementAlg::Hpke1Ke) => {}
+			// _ => return Err(CoseError::Invalid("alg mismatch")),
 		}
 
 		Ok(Self { public, alg })
@@ -169,7 +170,7 @@ pub fn to_cose_key<K: Key>(key: &K) -> Result<CoseKey> {
 	match key.public() {
 		PublicKey::Ec2(curve, bytes) => {
 			let mut cose_key = ec2_to_cose_key(*curve, bytes)?;
-			cose_key.alg = Some(Algorithm::Assigned(key.alg().to_iana()));
+			cose_key.alg = Some(key.alg().to_cose());
 
 			Ok(cose_key)
 		}
@@ -182,7 +183,7 @@ pub fn from_cose_key<K: Key>(key: &CoseKey) -> Result<K> {
 	let alg = K::Alg::ALLOWED
 		.iter()
 		.copied()
-		.find(|alg| key.alg == Some(Algorithm::Assigned(alg.to_iana())))
+		.find(|alg| key.alg == Some(alg.to_cose()))
 		.ok_or(CoseError::UnsupportedAlgorithm)?;
 
 	let public = match key.kty {

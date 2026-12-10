@@ -8,14 +8,14 @@ use coset::{
 use p384::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 
 use super::{
-	encryption::{Recipient, decrypt, decrypt0, encrypt, encrypt0, kek},
+	encryption::{Recipient, decrypt, decrypt0, encrypt, encrypt0},
 	hpke::{open_cek, seal_cek},
 	keys::{
 		Key, PublicKey, RecipientKey, SigningKey, ec2_from_cose_key,
 		ec2_to_cose_key, from_cose_key, generate_recipient_key,
 		generate_signing_key, to_cose_key,
 	},
-	resources::{CoseError, PAYLOAD_HASH_ALG, Typ},
+	resources::{CoseError, ENCAPSULATED_KEY, PAYLOAD_HASH_ALG, Typ},
 	signing::{
 		Signer, check_hash_envelope, create_hash_envelope, create_sign,
 		create_sign1, parse_sign, parse_sign1, verify_sign_signature, verify_sign1,
@@ -23,7 +23,9 @@ use super::{
 	utils::header_value,
 };
 use crate::{
-	algorithms::{Alg, Curve, EncryptAlg, HkdfHash, KeyAgreementAlg, SignAlg},
+	algorithms::{
+		Alg, Curve, EncryptAlg, HPKE_1_KE, KeyAgreementAlg, SignAlg,
+	},
 	deps::{
 		crypto::{Crypto, RawKeyPair},
 		test_crypto::TestCrypto,
@@ -1150,7 +1152,7 @@ mod cose_key {
 					curve,
 					[vec![0x04], vec![1; size], vec![2; size]].concat(),
 				),
-				KeyAgreementAlg::EcdhEsA256Kw,
+				KeyAgreementAlg::Hpke1Ke,
 			)
 			.unwrap();
 
@@ -1183,7 +1185,7 @@ mod cose_key {
 			PublicKey::Ec2(Curve::P384, [vec![0x04], x.clone(), y.clone()].concat());
 		let signing = SigningKey::new(public.clone(), SignAlg::Es384).unwrap();
 		let recipient =
-			RecipientKey::new(public, KeyAgreementAlg::EcdhEsA256Kw).unwrap();
+			RecipientKey::new(public, KeyAgreementAlg::Hpke1Ke).unwrap();
 
 		for (name, bytes, alg) in [
 			(
@@ -1194,7 +1196,7 @@ mod cose_key {
 			(
 				"recipient",
 				to_cose_key(&recipient).unwrap().to_vec().unwrap(),
-				-31,
+				HPKE_1_KE,
 			),
 		] {
 			let map: Value = ciborium::from_reader(bytes.as_slice()).unwrap();
@@ -1277,7 +1279,7 @@ mod cose_key {
 	/// key or the other way round.
 	#[test]
 	fn refuses_a_key_of_the_other_kind() {
-		let recipient = with_alg(p384_key(), iana::Algorithm::ECDH_ES_A256KW);
+		let recipient = with_alg(p384_key(), KeyAgreementAlg::Hpke1Ke.to_cose());
 		let signing = with_alg(p384_key(), iana::Algorithm::ES384);
 
 		let as_signing = from_cose_key::<SigningKey>(&recipient);
@@ -1302,6 +1304,7 @@ mod cose_key {
 			);
 		}
 		for alg in [
+			iana::Algorithm::ECDH_ES_A256KW,
 			iana::Algorithm::ECDH_ES_A128KW,
 			iana::Algorithm::ECDH_SS_A256KW,
 			iana::Algorithm::ECDH_ES_HKDF_256,
@@ -1411,7 +1414,7 @@ mod cose_key {
 			let shape = ec2_from_cose_key(&key);
 			let typed = from_cose_key::<RecipientKey>(&with_alg(
 				key,
-				iana::Algorithm::ECDH_ES_A256KW,
+				KeyAgreementAlg::Hpke1Ke.to_cose(),
 			));
 
 			assert!(matches!(shape, Err(CoseError::UnsupportedKey)), "{curve:?}");
@@ -1525,11 +1528,11 @@ mod typed_keys {
 			let crypto = crypto();
 			for curve in Curve::ALLOWED {
 				let pair =
-					generate_recipient_key(&crypto, KeyAgreementAlg::EcdhEsA256Kw, curve)
+					generate_recipient_key(&crypto, KeyAgreementAlg::Hpke1Ke, curve)
 						.await
 						.unwrap();
 
-				assert_eq!(pair.public.alg(), KeyAgreementAlg::EcdhEsA256Kw);
+				assert_eq!(pair.public.alg(), KeyAgreementAlg::Hpke1Ke);
 				let PublicKey::Ec2(got, bytes) = pair.public.public();
 				assert_eq!(*got, curve);
 				assert_eq!(bytes.len(), 1 + 2 * curve.coordinate_size(), "{curve:?}");
@@ -1603,7 +1606,7 @@ mod typed_keys {
 			("no alg", p384_key().to_vec().unwrap()),
 			(
 				"a recipient key",
-				with_alg(p384_key(), iana::Algorithm::ECDH_ES_A256KW)
+				with_alg(p384_key(), KeyAgreementAlg::Hpke1Ke.to_cose())
 					.to_vec()
 					.unwrap(),
 			),
@@ -2077,106 +2080,6 @@ mod encrypt0 {
 	}
 }
 
-mod kek {
-	use crate::algorithms::HkdfHash;
-
-	use super::*;
-
-	#[test]
-	fn derives_the_cose_wg_kek() {
-		pollster::block_on(async {
-			let protected = cose_wg_recipient_protected();
-
-			let derived = kek(
-				&crypto(),
-				KeyAgreementAlg::EcdhEsA256Kw,
-				&from_hex(COSE_WG_ECDH_SECRET),
-				&protected,
-			)
-			.await
-			.unwrap();
-
-			assert_eq!(derived, from_hex(COSE_WG_KEK));
-		});
-	}
-
-	/// Pins the context to the RFC 9053 bytes the example used, so a
-	/// change in coset's encoding can't go unnoticed.
-	#[test]
-	fn the_cose_wg_context_is_hkdf_info() {
-		pollster::block_on(async {
-			let crypto = crypto();
-
-			let by_hand = crypto
-				.hkdf(
-					HkdfHash::Sha256,
-					&from_hex(COSE_WG_ECDH_SECRET),
-					&[],
-					&from_hex(COSE_WG_KDF_CONTEXT),
-				)
-				.await
-				.unwrap();
-
-			assert_eq!(by_hand, from_hex(COSE_WG_KEK));
-		});
-	}
-
-	/// The recipient's protected header is bound in, so its alg can't be
-	/// swapped without changing the KEK.
-	#[test]
-	fn another_protected_header_gives_another_kek() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let secret = from_hex(COSE_WG_ECDH_SECRET);
-			let other = ProtectedHeader {
-				original_data: None,
-				header: HeaderBuilder::new()
-					.algorithm(iana::Algorithm::ECDH_ES_A128KW)
-					.build(),
-			};
-
-			let derived =
-				kek(&crypto, KeyAgreementAlg::EcdhEsA256Kw, &secret, &other)
-					.await
-					.unwrap();
-
-			assert_ne!(derived, from_hex(COSE_WG_KEK));
-		});
-	}
-
-	#[test]
-	fn another_secret_gives_another_kek() {
-		pollster::block_on(async {
-			let derived = kek(
-				&crypto(),
-				KeyAgreementAlg::EcdhEsA256Kw,
-				&[0; 32],
-				&cose_wg_recipient_protected(),
-			)
-			.await
-			.unwrap();
-
-			assert_ne!(derived, from_hex(COSE_WG_KEK));
-		});
-	}
-
-	#[test]
-	fn is_the_length_the_algorithm_needs() {
-		pollster::block_on(async {
-			let derived = kek(
-				&crypto(),
-				KeyAgreementAlg::EcdhEsA256Kw,
-				&[1; 32],
-				&cose_wg_recipient_protected(),
-			)
-			.await
-			.unwrap();
-
-			assert_eq!(derived.len(), KeyAgreementAlg::EcdhEsA256Kw.kek_len());
-		});
-	}
-}
-
 mod encrypt {
 	use super::*;
 
@@ -2239,8 +2142,11 @@ mod encrypt {
 		});
 	}
 
+	/// draft-ietf-cose-hpke §3.3.2: alg and kid protected, so both go into
+	/// HPKE's key schedule; only `ek` unprotected; the sealed CEK as the
+	/// ciphertext.
 	#[test]
-	fn a_recipient_entry_holds_alg_kid_and_its_throwaway_key() {
+	fn a_recipient_entry_holds_alg_kid_and_its_encapsulated_key() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = ecdh_key(&crypto).await;
@@ -2253,36 +2159,31 @@ mod encrypt {
 
 			assert_eq!(
 				protected_map(&entry.protected),
-				Value::Map(vec![(int(1), int(-31))])
+				Value::Map(vec![
+					(int(1), int(HPKE_1_KE)),
+					(int(4), Value::Bytes(b"a".to_vec())),
+				])
 			);
-			assert_eq!(entry.unprotected.key_id, b"a");
+			assert!(entry.unprotected.key_id.is_empty());
 			let labels: Vec<_> = entry
 				.unprotected
 				.rest
 				.iter()
 				.map(|(l, _)| l.clone())
 				.collect();
-			assert_eq!(labels, vec![Label::Int(EPHEMERAL_KEY)]);
-			assert!(matches!(
-				ephemeral_of(&entry),
-				PublicKey::Ec2(Curve::P384, _)
-			));
-			// shape only: the entry's protected header already names the alg
-			let ephemeral = header_value(&entry.unprotected, EPHEMERAL_KEY).unwrap();
-			let Value::Map(params) = ephemeral else {
-				panic!("the throwaway key isn't a map");
-			};
-			let labels: Vec<_> = params.iter().map(|(l, _)| l.clone()).collect();
-			assert_eq!(labels, vec![int(1), int(-1), int(-2), int(-3)]);
+			assert_eq!(labels, vec![Label::Int(ENCAPSULATED_KEY)]);
+			assert_eq!(entry.unprotected.alg, None);
+			let enc = encapsulated_key_of(&entry);
+			assert_eq!(enc.len(), 97);
+			assert!(p384::PublicKey::from_sec1_bytes(&enc).is_ok());
 			assert!(entry.recipients.is_empty());
-			assert_eq!(entry.ciphertext.unwrap().len(), 40);
+			assert_eq!(entry.ciphertext.unwrap().len(), 32 + 16);
 		});
 	}
 
-	/// A KEM can't share one encapsulation between recipients, so ECDH
-	/// doesn't either.
+	/// A KEM can't share one encapsulation between recipients.
 	#[test]
-	fn each_recipient_gets_its_own_throwaway_key() {
+	fn each_recipient_gets_its_own_encapsulated_key() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = ecdh_key(&crypto).await;
@@ -2292,7 +2193,10 @@ mod encrypt {
 
 			let entries = CoseEncrypt::from_tagged_slice(&bytes).unwrap().recipients;
 
-			assert_ne!(ephemeral_of(&entries[0]), ephemeral_of(&entries[1]));
+			assert_ne!(
+				encapsulated_key_of(&entries[0]),
+				encapsulated_key_of(&entries[1])
+			);
 		});
 	}
 
@@ -2338,10 +2242,11 @@ mod encrypt {
 		});
 	}
 
-	/// Opened with Crypto directly, with the KDF context and both AADs built
-	/// by hand, so it doesn't only prove that coset agrees with itself.
+	/// Opened with the HPKE call and both structures built by hand from RFC
+	/// 9052 and draft-ietf-cose-hpke, so it doesn't only prove that our
+	/// encoder agrees with our decoder.
 	#[test]
-	fn follows_rfc_9052_and_rfc_9053() {
+	fn follows_rfc_9052_and_cose_hpke() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = ecdh_key(&crypto).await;
@@ -2422,10 +2327,7 @@ mod encrypt {
 			let a = ecdh_key(&crypto).await;
 			let other = ecdh_key(&crypto).await;
 			let bytes = seal_for(&crypto, &[(b"a", &a)], b"secret", b"").await;
-			let other_ephemeral = ec2_to_cose_key(Curve::P384, &other.public)
-				.unwrap()
-				.to_cbor_value()
-				.unwrap();
+			let other_point = Value::Bytes(other.public.clone());
 			let cases: Vec<(&str, Box<dyn Fn(&mut CoseEncrypt)>)> = vec![
 				(
 					"ciphertext",
@@ -2448,7 +2350,7 @@ mod encrypt {
 					}),
 				),
 				(
-					"wrapped key",
+					"sealed CEK",
 					Box::new(|e: &mut CoseEncrypt| {
 						e.recipients[0].ciphertext.as_mut().unwrap()[0] ^= 1
 					}),
@@ -2464,9 +2366,12 @@ mod encrypt {
 					}),
 				),
 				(
-					"throwaway key",
+					"encapsulated key replaced by another valid point",
 					Box::new(move |e: &mut CoseEncrypt| {
-						set_ephemeral(&mut e.recipients[0], other_ephemeral.clone());
+						set_encapsulated_key(
+							&mut e.recipients[0],
+							Some(other_point.clone()),
+						);
 					}),
 				),
 			];
@@ -2483,8 +2388,8 @@ mod encrypt {
 		});
 	}
 
-	/// The kid isn't bound to the entry, but a swapped one only points the
-	/// reader at an entry its key can't open.
+	/// The kid is in the protected header, so it's bound into HPKE's key
+	/// schedule: a swapped one doesn't open, even with the right key.
 	#[test]
 	fn refuses_swapped_kids() {
 		pollster::block_on(async {
@@ -2494,13 +2399,40 @@ mod encrypt {
 			let bytes =
 				seal_for(&crypto, &[(b"a", &a), (b"b", &b)], b"secret", b"").await;
 			let mut encrypt = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
-			encrypt.recipients[0].unprotected.key_id = b"b".to_vec();
-			encrypt.recipients[1].unprotected.key_id = b"a".to_vec();
+			for (entry, kid) in encrypt.recipients.iter_mut().zip([b"b", b"a"]) {
+				let mut header = entry.protected.header.clone();
+				header.key_id = kid.to_vec();
+				entry.protected = unencoded(header);
+			}
+
+			let swapped = encrypt.to_tagged_vec().unwrap();
+
+			for (kid, key) in [(&b"a"[..], &b), (&b"b"[..], &a)] {
+				let result = open(&crypto, &swapped, kid, key, b"").await;
+				assert!(matches!(result, Err(CoseError::DecryptFailed)), "{kid:?}");
+			}
+		});
+	}
+
+	/// draft-ietf-cose-hpke recommends a protected kid, so it's bound; an
+	/// entry with it only in the unprotected header isn't ours to find.
+	#[test]
+	fn ignores_a_kid_only_in_the_unprotected_header() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = ecdh_key(&crypto).await;
+			let bytes = seal_for(&crypto, &[(b"a", &a)], b"secret", b"").await;
+			let mut encrypt = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
+			let entry = &mut encrypt.recipients[0];
+			let mut header = entry.protected.header.clone();
+			header.key_id = vec![];
+			entry.protected = unencoded(header);
+			entry.unprotected.key_id = b"a".to_vec();
 
 			let result =
 				open(&crypto, &encrypt.to_tagged_vec().unwrap(), b"a", &a, b"").await;
 
-			assert!(matches!(result, Err(CoseError::DecryptFailed)));
+			assert!(matches!(result, Err(CoseError::NoRecipient)));
 		});
 	}
 
@@ -2571,6 +2503,7 @@ mod encrypt {
 			let bytes = seal_for(&crypto, &[(b"a", &a)], b"secret", b"").await;
 
 			for alg in [
+				iana::Algorithm::ECDH_ES_A256KW,
 				iana::Algorithm::ECDH_ES_A128KW,
 				iana::Algorithm::ECDH_SS_A256KW,
 				iana::Algorithm::ECDH_ES_HKDF_256,
@@ -2578,8 +2511,12 @@ mod encrypt {
 				iana::Algorithm::Direct,
 			] {
 				let mut encrypt = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
-				encrypt.recipients[0].protected =
-					unencoded(HeaderBuilder::new().algorithm(alg).build());
+				encrypt.recipients[0].protected = unencoded(
+					HeaderBuilder::new()
+						.algorithm(alg)
+						.key_id(b"a".to_vec())
+						.build(),
+				);
 
 				let result =
 					open(&crypto, &encrypt.to_tagged_vec().unwrap(), b"a", &a, b"").await;
@@ -2599,9 +2536,10 @@ mod encrypt {
 			let a = ecdh_key(&crypto).await;
 			let bytes = seal_for(&crypto, &[(b"a", &a)], b"secret", b"").await;
 			let mut encrypt = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
-			encrypt.recipients[0].protected = unencoded(Header::default());
+			encrypt.recipients[0].protected =
+				unencoded(HeaderBuilder::new().key_id(b"a".to_vec()).build());
 			encrypt.recipients[0].unprotected.alg =
-				Some(Algorithm::Assigned(iana::Algorithm::ECDH_ES_A256KW));
+				Some(KeyAgreementAlg::Hpke1Ke.to_cose());
 
 			let result =
 				open(&crypto, &encrypt.to_tagged_vec().unwrap(), b"a", &a, b"").await;
@@ -2610,34 +2548,38 @@ mod encrypt {
 		});
 	}
 
+	/// draft-ietf-cose-hpke §3.3.2: `ek` MUST be a byte string in the
+	/// unprotected header. It comes from the sender, so a bad one is bad
+	/// input; a P-384 one must pass public key validation (RFC 9180 §7.1.4).
 	#[test]
-	fn refuses_a_bad_throwaway_key() {
+	fn refuses_a_bad_encapsulated_key() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = ecdh_key(&crypto).await;
 			let bytes = seal_for(&crypto, &[(b"a", &a)], b"secret", b"").await;
-			let with_private = {
-				let mut key = p384_key();
-				key.params.push((Label::Int(-4), Value::Bytes(vec![3; 48])));
-				key.to_cbor_value().unwrap()
-			};
+			let enc = encapsulated_key_of(
+				&CoseEncrypt::from_tagged_slice(&bytes).unwrap().recipients[0],
+			);
+			let as_cose_key = ec2_to_cose_key(Curve::P384, &enc)
+				.unwrap()
+				.to_cbor_value()
+				.unwrap();
 			let cases: Vec<(&str, Option<Value>)> = vec![
 				("missing", None),
-				("not a COSE_Key", Some(Value::Bytes(a.public.clone()))),
-				("carries its private part", Some(with_private)),
-				// Comes from the sender, so it's bad input, not an internal error.
-				("off the curve", Some(p384_key().to_cbor_value().unwrap())),
+				("text", Some(Value::Text("ek".into()))),
+				("a COSE_Key", Some(as_cose_key)),
+				("empty", Some(Value::Bytes(vec![]))),
+				("one byte short", Some(Value::Bytes(enc[..96].to_vec()))),
+				("one byte long", Some(Value::Bytes([enc.as_slice(), &[0]].concat()))),
+				(
+					"off the curve",
+					Some(Value::Bytes([vec![0x04], vec![1; 96]].concat())),
+				),
 			];
 
 			for (name, value) in cases {
 				let mut encrypt = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
-				match value {
-					Some(value) => set_ephemeral(&mut encrypt.recipients[0], value),
-					None => encrypt.recipients[0]
-						.unprotected
-						.rest
-						.retain(|(l, _)| *l != Label::Int(EPHEMERAL_KEY)),
-				}
+				set_encapsulated_key(&mut encrypt.recipients[0], value);
 
 				let result =
 					open(&crypto, &encrypt.to_tagged_vec().unwrap(), b"a", &a, b"").await;
@@ -2648,49 +2590,30 @@ mod encrypt {
 	}
 
 	#[test]
-	fn refuses_a_throwaway_key_on_a_curve_that_isnt_allowed() {
+	fn refuses_an_encapsulated_key_only_in_the_protected_header() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = ecdh_key(&crypto).await;
 			let bytes = seal_for(&crypto, &[(b"a", &a)], b"secret", b"").await;
-			let secp256k1 = ec2_key(vec![
-				(-1, int(iana::EllipticCurve::Secp256k1 as i64)),
-				(-2, Value::Bytes(vec![1; 32])),
-				(-3, Value::Bytes(vec![2; 32])),
-			]);
 			let mut encrypt = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
-			set_ephemeral(
-				&mut encrypt.recipients[0],
-				secp256k1.to_cbor_value().unwrap(),
-			);
+			let entry = &mut encrypt.recipients[0];
+			let enc = encapsulated_key_of(entry);
+			set_encapsulated_key(entry, None);
+			let mut header = entry.protected.header.clone();
+			header
+				.rest
+				.push((Label::Int(ENCAPSULATED_KEY), Value::Bytes(enc)));
+			entry.protected = unencoded(header);
 
 			let result =
 				open(&crypto, &encrypt.to_tagged_vec().unwrap(), b"a", &a, b"").await;
 
-			assert!(matches!(result, Err(CoseError::UnsupportedKey)));
+			assert!(matches!(result, Err(CoseError::Invalid(_))));
 		});
 	}
 
 	#[test]
-	fn refuses_a_throwaway_key_that_isnt_ec2() {
-		pollster::block_on(async {
-			let crypto = crypto();
-			let a = ecdh_key(&crypto).await;
-			let bytes = seal_for(&crypto, &[(b"a", &a)], b"secret", b"").await;
-			let mut okp = p384_key();
-			okp.kty = KeyType::Assigned(iana::KeyType::OKP);
-			let mut encrypt = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
-			set_ephemeral(&mut encrypt.recipients[0], okp.to_cbor_value().unwrap());
-
-			let result =
-				open(&crypto, &encrypt.to_tagged_vec().unwrap(), b"a", &a, b"").await;
-
-			assert!(matches!(result, Err(CoseError::UnsupportedKey)));
-		});
-	}
-
-	#[test]
-	fn refuses_a_missing_wrapped_key() {
+	fn refuses_a_missing_sealed_cek() {
 		pollster::block_on(async {
 			let crypto = crypto();
 			let a = ecdh_key(&crypto).await;
@@ -2979,7 +2902,7 @@ mod hpke_cek {
 	fn refuses_a_recipient_key_off_the_curve() {
 		let off_curve = RecipientKey::new(
 			PublicKey::Ec2(Curve::P384, [vec![0x04], vec![1; N_ENC - 1]].concat()),
-			KeyAgreementAlg::EcdhEsA256Kw,
+			KeyAgreementAlg::Hpke1Ke,
 		)
 		.unwrap();
 
@@ -2988,16 +2911,6 @@ mod hpke_cek {
 		assert!(matches!(result, Err(CoseError::Invalid(_))));
 	}
 }
-
-/// From cose-wg/Examples, ecdh-wrap-examples/p256-wrap-256-01.json. Only the
-/// KEK step is checked, which doesn't depend on the curve, and cose-wg has no
-/// P-384 wrap example.
-const COSE_WG_ECDH_SECRET: &str =
-	"8BED545F07A7F39BD7179403C94E7D9862D0A5630217C289B8B4D953490D6D9E";
-const COSE_WG_KDF_CONTEXT: &str = "842483F6F6F683F6F6F68219010044A101381E";
-const COSE_WG_KEK: &str =
-	"185E6208B1E0ABEE41FCD0890318FFE5320B5FB2D66B4976F7A51A9493E5B502";
-const COSE_WG_RECIPIENT_PROTECTED: &str = "A101381E";
 
 /// COSE_Encrypt0 from cose-wg/Examples, aes-gcm-examples/aes-gcm-enc-03.json.
 const COSE_WG_ENCRYPT0: &str = "D08343A10103A1054C02D1F7E6F26C43D4868D87CE58249D64A5A59A3B04867DCCF6B8EF82F7D1A3B25EF84ECA2BC5D7593A96E943859A9CC24AD3";
@@ -3190,17 +3103,6 @@ fn typ_only() -> Header {
 		.build()
 }
 
-/// Parsed from the example's own bytes, so the KEK is checked against what
-/// it really signed into the context.
-fn cose_wg_recipient_protected() -> ProtectedHeader {
-	ProtectedHeader::from_cbor_bstr(Value::Bytes(from_hex(
-		COSE_WG_RECIPIENT_PROTECTED,
-	)))
-	.unwrap()
-}
-
-const EPHEMERAL_KEY: i64 = iana::HeaderAlgorithmParameter::EphemeralKey as i64;
-
 async fn ecdh_key(crypto: &TestCrypto) -> RawKeyPair {
 	crypto.ecdh_generate(Curve::P384).await.unwrap()
 }
@@ -3209,7 +3111,7 @@ async fn ecdh_key(crypto: &TestCrypto) -> RawKeyPair {
 fn hpke_recipient(key: &RawKeyPair) -> RecipientKey {
 	RecipientKey::new(
 		PublicKey::Ec2(Curve::P384, key.public.clone()),
-		KeyAgreementAlg::EcdhEsA256Kw,
+		KeyAgreementAlg::Hpke1Ke,
 	)
 	.unwrap()
 }
@@ -3224,29 +3126,8 @@ async fn seal_for(
 	plaintext: &[u8],
 	external_aad: &[u8],
 ) -> Vec<u8> {
-	let curves: Vec<Curve> = recipients.iter().map(|_| Curve::P384).collect();
-	seal_on(crypto, recipients, &curves, plaintext, external_aad).await
-}
-
-/// Like `seal_for`, with each recipient's key on its own curve.
-async fn seal_on(
-	crypto: &TestCrypto,
-	recipients: &[(&[u8], &RawKeyPair)],
-	curves: &[Curve],
-	plaintext: &[u8],
-	external_aad: &[u8],
-) -> Vec<u8> {
-	let keys: Vec<RecipientKey> = recipients
-		.iter()
-		.zip(curves)
-		.map(|((_, key), curve)| {
-			RecipientKey::new(
-				PublicKey::Ec2(*curve, key.public.clone()),
-				KeyAgreementAlg::EcdhEsA256Kw,
-			)
-			.unwrap()
-		})
-		.collect();
+	let keys: Vec<RecipientKey> =
+		recipients.iter().map(|(_, key)| hpke_recipient(key)).collect();
 	let recipients: Vec<Recipient> = recipients
 		.iter()
 		.zip(&keys)
@@ -3283,9 +3164,9 @@ async fn open(
 	.await
 }
 
-/// Opens one entry with Crypto directly, building the KDF context and both
-/// AADs by hand from RFC 9052 and RFC 9053. Returns the content key and the
-/// plaintext.
+/// Opens one entry with the HPKE call directly, building the
+/// Recipient_structure (draft-ietf-cose-hpke §3.3.1) and the Enc_structure
+/// (RFC 9052 §5.3) by hand. Returns the content key and the plaintext.
 async fn open_by_hand(
 	crypto: &TestCrypto,
 	bytes: &[u8],
@@ -3296,25 +3177,19 @@ async fn open_by_hand(
 	let message = CoseEncrypt::from_tagged_slice(bytes).unwrap();
 	let entry = &message.recipients[index];
 
-	let PublicKey::Ec2(curve, ephemeral) = ephemeral_of(entry);
-	let secret = crypto.ecdh(curve, &key.private, &ephemeral).await.unwrap();
-	let context = cbor(&Value::Array(vec![
-		int(-5),
-		Value::Array(vec![Value::Null; 3]),
-		Value::Array(vec![Value::Null; 3]),
-		Value::Array(vec![
-			int(256),
-			Value::Bytes(entry.protected.original_data.clone().unwrap()),
-		]),
+	let info = cbor(&Value::Array(vec![
+		Value::Text("HPKE Recipient".into()),
+		int(3), // A256GCM, the next layer's alg
+		Value::Bytes(entry.protected.original_data.clone().unwrap()),
+		Value::Bytes(vec![]),
 	]));
-	let kek = crypto
-		.hkdf(HkdfHash::Sha256, &secret, &[], &context)
-		.await
-		.unwrap();
-	let cek = crypto
-		.unwrap_key(&kek, entry.ciphertext.as_ref().unwrap())
-		.await
-		.unwrap();
+	let cek = open_cek(
+		&key.private,
+		&encapsulated_key_of(entry),
+		&info,
+		entry.ciphertext.as_ref().unwrap(),
+	)
+	.unwrap();
 
 	let aad = cbor(&Value::Array(vec![
 		Value::Text("Encrypt".into()),
@@ -3334,13 +3209,14 @@ async fn open_by_hand(
 	(cek, plaintext)
 }
 
-fn ephemeral_of(entry: &CoseRecipient) -> PublicKey {
-	let value = header_value(&entry.unprotected, EPHEMERAL_KEY).unwrap();
-	ec2_from_cose_key(&CoseKey::from_cbor_value(value.clone()).unwrap()).unwrap()
+/// The `ek` an entry carries, as bytes.
+fn encapsulated_key_of(entry: &CoseRecipient) -> Vec<u8> {
+	let value = header_value(&entry.unprotected, ENCAPSULATED_KEY).unwrap();
+	value.as_bytes().unwrap().clone()
 }
 
-fn with_alg(mut key: CoseKey, alg: iana::Algorithm) -> CoseKey {
-	key.alg = Some(Algorithm::Assigned(alg));
+fn with_alg(mut key: CoseKey, alg: impl Into<Algorithm>) -> CoseKey {
+	key.alg = Some(alg.into());
 	key
 }
 
@@ -3350,15 +3226,18 @@ fn cbor_of<T: serde::Serialize>(value: &T) -> Vec<u8> {
 	bytes
 }
 
-fn set_ephemeral(entry: &mut CoseRecipient, value: Value) {
+/// Replaces the entry's `ek`, or leaves it out for `None`.
+fn set_encapsulated_key(entry: &mut CoseRecipient, value: Option<Value>) {
 	entry
 		.unprotected
 		.rest
-		.retain(|(l, _)| *l != Label::Int(EPHEMERAL_KEY));
-	entry
-		.unprotected
-		.rest
-		.push((Label::Int(EPHEMERAL_KEY), value));
+		.retain(|(l, _)| *l != Label::Int(ENCAPSULATED_KEY));
+	if let Some(value) = value {
+		entry
+			.unprotected
+			.rest
+			.push((Label::Int(ENCAPSULATED_KEY), value));
+	}
 }
 
 /// So coset encodes the changed header, instead of reusing the original

@@ -1,5 +1,5 @@
 use coset::{
-	Algorithm, Header, HeaderBuilder, Label, cbor::value::Value, iana,
+	Header, HeaderBuilder, Label, cbor::value::Value, iana,
 };
 
 use crate::{
@@ -68,7 +68,7 @@ pub(super) fn check_sign_alg(header: &Header) -> Result<SignAlg> {
 	SignAlg::ALLOWED
 		.iter()
 		.copied()
-		.find(|alg| header.alg == Some(Algorithm::Assigned(alg.to_iana())))
+		.find(|alg| header.alg == Some(alg.to_cose()))
 		.ok_or(CoseError::UnsupportedAlgorithm)
 }
 
@@ -76,7 +76,7 @@ pub(super) fn check_encrypt_alg(header: &Header) -> Result<EncryptAlg> {
 	EncryptAlg::ALLOWED
 		.iter()
 		.copied()
-		.find(|alg| header.alg == Some(Algorithm::Assigned(alg.to_iana())))
+		.find(|alg| header.alg == Some(alg.to_cose()))
 		.ok_or(CoseError::UnsupportedAlgorithm)
 }
 
@@ -86,7 +86,7 @@ pub(super) fn check_key_agreement_alg(
 	KeyAgreementAlg::ALLOWED
 		.iter()
 		.copied()
-		.find(|alg| header.alg == Some(Algorithm::Assigned(alg.to_iana())))
+		.find(|alg| header.alg == Some(alg.to_cose()))
 		.ok_or(CoseError::UnsupportedAlgorithm)
 }
 

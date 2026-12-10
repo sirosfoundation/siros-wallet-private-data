@@ -12,12 +12,11 @@ thiserror = "2"
 coset = "0.4.2"
 base64 = "0.23.1"
 hpke = { version = "0.15.2", default-features = false, features = ["alloc", "getrandom", "nistp", "aes", "hkdfsha2"] }
-p384 = { version = "0.13", features = ["pkcs8"] }
+p384 = { version = "0.13", default-features = false, features = ["pkcs8"] }
 
 
 [dev-dependencies]
 aes-gcm = "0.10"
-aes-kw = "0.2"
 flate2 = "1.1.11"
 hkdf = "0.12"
 p256 = { version = "0.13", features = ["pkcs8"] }

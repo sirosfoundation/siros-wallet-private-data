@@ -287,7 +287,8 @@ mod tests {
 	use std::time::{SystemTime, UNIX_EPOCH};
 
 	use coset::cbor::value::Value;
-	use coset::{CoseEncrypt, CoseSign1, Label, TaggedCborSerializable, iana};
+	use coset::{CoseEncrypt, CoseSign1, Label, TaggedCborSerializable};
+	use siros_wallet_private_data::cose::resources::ENCAPSULATED_KEY;
 
 	use super::*;
 
@@ -768,30 +769,31 @@ mod tests {
 		assert_eq!(error_code(result), "invalid_input");
 	}
 
-	/// A valid point, but not the one the entry was wrapped with.
+	/// A valid point, but not the one the entry was sealed with.
 	#[test]
-	fn decrypt_refuses_a_swapped_ephemeral_key() {
+	fn decrypt_refuses_a_swapped_encapsulated_key() {
 		let chain = alice_chain();
 		let (keys, permit) = session(&chain);
 		let kid = permit.hash().unwrap();
 		let bytes = encrypt_now(&chain, vec![permit.to_bytes()]).unwrap();
 		let other = encrypt_now(&chain, vec![permit.to_bytes()]).unwrap();
 
-		let swapped = with_ephemeral_key(&bytes, &kid, ephemeral_key(&other, &kid));
+		let swapped =
+			with_encapsulated_key(&bytes, &kid, encapsulated_key(&other, &kid));
 		let result = keys.decrypt(swapped, kid, AAD.to_vec());
 
 		assert_eq!(error_code(result), "invalid_input");
 	}
 
 	#[test]
-	fn decrypt_refuses_a_changed_wrapped_key() {
+	fn decrypt_refuses_a_changed_sealed_cek() {
 		let chain = alice_chain();
 		let (keys, permit) = session(&chain);
 		let kid = permit.hash().unwrap();
 		let bytes = encrypt_now(&chain, vec![permit.to_bytes()]).unwrap();
 
 		let result =
-			keys.decrypt(with_changed_wrapped_key(&bytes, &kid), kid, AAD.to_vec());
+			keys.decrypt(with_changed_sealed_cek(&bytes, &kid), kid, AAD.to_vec());
 
 		assert_eq!(error_code(result), "invalid_input");
 	}
@@ -960,13 +962,16 @@ mod tests {
 	}
 
 	#[test]
-	fn encrypt_uses_a_fresh_throwaway_key_each_call() {
+	fn encrypt_uses_a_fresh_encapsulated_key_each_call() {
 		let chain = alice_chain();
 
 		let first = encrypt_now(&chain, vec![]).unwrap();
 		let second = encrypt_now(&chain, vec![]).unwrap();
 
-		assert_ne!(ephemeral_key(&first, ALICE), ephemeral_key(&second, ALICE));
+		assert_ne!(
+			encapsulated_key(&first, ALICE),
+			encapsulated_key(&second, ALICE)
+		);
 	}
 
 	#[test]
@@ -1173,52 +1178,52 @@ mod tests {
 			encrypt
 				.recipients
 				.iter()
-				.map(|r| r.unprotected.key_id.clone())
+				.map(|r| r.protected.header.key_id.clone())
 				.collect(),
 		)
 	}
 
-	/// The throwaway public key in the recipient entry for `kid`.
-	fn ephemeral_key(bytes: &[u8], kid: &[u8]) -> Value {
+	/// The encapsulated key (`ek`) in the recipient entry for `kid`.
+	fn encapsulated_key(bytes: &[u8], kid: &[u8]) -> Value {
 		let encrypt = CoseEncrypt::from_tagged_slice(bytes).unwrap();
 		let recipient = encrypt
 			.recipients
 			.iter()
-			.find(|r| r.unprotected.key_id == kid)
+			.find(|r| r.protected.header.key_id == kid)
 			.expect("no recipient for this kid");
 		recipient
 			.unprotected
 			.rest
 			.iter()
-			.find(|(label, _)| *label == ephemeral_label())
-			.expect("no ephemeral key")
+			.find(|(label, _)| *label == Label::Int(ENCAPSULATED_KEY))
+			.expect("no encapsulated key")
 			.1
 			.clone()
 	}
 
-	fn with_ephemeral_key(bytes: &[u8], kid: &[u8], key: Value) -> Vec<u8> {
+	fn with_encapsulated_key(bytes: &[u8], kid: &[u8], key: Value) -> Vec<u8> {
 		let mut encrypt = CoseEncrypt::from_tagged_slice(bytes).unwrap();
 		let recipient = encrypt
 			.recipients
 			.iter_mut()
-			.find(|r| r.unprotected.key_id == kid)
+			.find(|r| r.protected.header.key_id == kid)
 			.expect("no recipient for this kid");
 		let entry = recipient
 			.unprotected
 			.rest
 			.iter_mut()
-			.find(|(label, _)| *label == ephemeral_label())
-			.expect("no ephemeral key");
+			.find(|(label, _)| *label == Label::Int(ENCAPSULATED_KEY))
+			.expect("no encapsulated key");
 		entry.1 = key;
 		encrypt.to_tagged_vec().unwrap()
 	}
 
-	fn with_changed_wrapped_key(bytes: &[u8], kid: &[u8]) -> Vec<u8> {
+	fn with_changed_sealed_cek(bytes: &[u8], kid: &[u8]) -> Vec<u8> {
 		let mut encrypt = CoseEncrypt::from_tagged_slice(bytes).unwrap();
 		let recipient = encrypt
 			.recipients
 			.iter_mut()
-			.find(|r| r.unprotected.key_id == kid)
+			.find(|r| r.protected.header.key_id == kid)
 			.expect("no recipient for this kid");
 		recipient.ciphertext.as_mut().unwrap()[0] ^= 1;
 		encrypt.to_tagged_vec().unwrap()
@@ -1228,10 +1233,6 @@ mod tests {
 		let mut encrypt = CoseEncrypt::from_tagged_slice(bytes).unwrap();
 		encrypt.ciphertext.as_mut().unwrap()[0] ^= 1;
 		encrypt.to_tagged_vec().unwrap()
-	}
-
-	fn ephemeral_label() -> Label {
-		Label::Int(iana::HeaderAlgorithmParameter::EphemeralKey as i64)
 	}
 
 	fn with_changed_signature(envelope: &[u8]) -> Vec<u8> {

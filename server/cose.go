@@ -121,11 +121,13 @@ var signAlgs = map[cose.Algorithm]int64{
 
 // Must match KeyAgreementAlg::ALLOWED in the Rust client.
 var recipientAlgs = map[cose.Algorithm]bool{
-	algECDHESA256KW: true,
+	algHPKE1KE: true,
 }
 
-// ECDH-ES + A256KW (RFC 9053). go-cose has no constant for it.
-const algECDHESA256KW cose.Algorithm = -31
+// HPKE-1-KE (draft-ietf-cose-hpke). Private use until the draft's id
+// (assumed 47) is registered: coset refuses unregistered ids outside that
+// range.
+const algHPKE1KE cose.Algorithm = -65647
 
 // Must match Curve::ALLOWED in the Rust client.
 const (

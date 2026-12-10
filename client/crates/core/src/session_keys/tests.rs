@@ -17,9 +17,9 @@ use super::signature::{DataSignature, sign, verify};
 use crate::algorithms::{Alg, Curve, EncryptAlg, KeyAgreementAlg, SignAlg};
 use crate::cose::encryption::{Recipient, encrypt};
 use crate::cose::keys::{
-	Key, PublicKey, RecipientKey, SigningKey, ec2_from_cose_key, to_cose_key,
+	Key, PublicKey, RecipientKey, SigningKey, to_cose_key,
 };
-use crate::cose::resources::{PAYLOAD_HASH_ALG, Typ};
+use crate::cose::resources::{ENCAPSULATED_KEY, PAYLOAD_HASH_ALG, Typ};
 use crate::cose::signing::{create_hash_envelope, create_sign1, verify_sign1};
 use crate::deps::crypto::Crypto;
 use crate::deps::test_clock::TestClock;
@@ -2398,13 +2398,16 @@ mod encrypt_for_account_recipients {
 			add(&crypto, &mut chain, &a, &b).await;
 			let bytes = encrypt_now(&crypto, &chain, &[]).await.unwrap();
 			let mut entries = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
-			// b's key under a's kid, so b's decrypt finds a's entry
+			// a's and b's kids swapped, so b's decrypt finds a's entry. The kid is
+			// bound into HPKE's key schedule, and b's key isn't a's either.
 			for entry in &mut entries.recipients {
-				entry.unprotected.key_id = if entry.unprotected.key_id == a.id() {
+				let header = &mut entry.protected.header;
+				header.key_id = if header.key_id == a.id() {
 					b.id()
 				} else {
 					a.id()
 				};
+				entry.protected.original_data = None;
 			}
 
 			let result = b
@@ -2767,7 +2770,7 @@ mod encrypt_for_account_recipients {
 			let first = encrypt_now(&crypto, &chain, &[]).await.unwrap();
 			let second = encrypt_now(&crypto, &chain, &[]).await.unwrap();
 
-			assert_ne!(ephemeral_keys(&first), ephemeral_keys(&second));
+			assert_ne!(encapsulated_keys(&first), encapsulated_keys(&second));
 		});
 	}
 
@@ -2781,10 +2784,15 @@ mod encrypt_for_account_recipients {
 
 			let bytes = encrypt_now(&crypto, &chain, &[permit]).await.unwrap();
 
-			let ephemerals = ephemeral_keys(&bytes);
-			assert_eq!(ephemerals.len(), 2);
-			assert!(!ephemerals.contains(a.passkey.recipient_key().public()));
-			assert!(!ephemerals.contains(&recipient_public(&keys)));
+			let encapsulated = encapsulated_keys(&bytes);
+			assert_eq!(encapsulated.len(), 2);
+			assert!(
+				!encapsulated
+					.contains(&a.passkey.recipient_key().public().bytes().to_vec())
+			);
+			assert!(
+				!encapsulated.contains(&recipient_public(&keys).bytes().to_vec())
+			);
 		});
 	}
 
@@ -3580,7 +3588,7 @@ fn kids(bytes: &[u8]) -> Vec<Vec<u8>> {
 		object
 			.recipients
 			.iter()
-			.map(|r| r.unprotected.key_id.clone())
+			.map(|r| r.protected.header.key_id.clone())
 			.collect(),
 	)
 }
@@ -3590,9 +3598,9 @@ fn permit_kid(permit: &Permit) -> Vec<u8> {
 	permit.hash().unwrap().to_bytes().unwrap()
 }
 
-/// The throwaway public key in every recipient entry.
-fn ephemeral_keys(bytes: &[u8]) -> Vec<PublicKey> {
-	let label = Label::Int(iana::HeaderAlgorithmParameter::EphemeralKey as i64);
+/// The encapsulated key (HPKE's throwaway public key) in every recipient
+/// entry.
+fn encapsulated_keys(bytes: &[u8]) -> Vec<Vec<u8>> {
 	let object = CoseEncrypt::from_tagged_slice(bytes).unwrap();
 	object
 		.recipients
@@ -3602,10 +3610,9 @@ fn ephemeral_keys(bytes: &[u8]) -> Vec<PublicKey> {
 				.unprotected
 				.rest
 				.iter()
-				.find(|(l, _)| *l == label)
+				.find(|(l, _)| *l == Label::Int(ENCAPSULATED_KEY))
 				.unwrap();
-			ec2_from_cose_key(&CoseKey::from_cbor_value(value.clone()).unwrap())
-				.unwrap()
+			value.as_bytes().unwrap().clone()
 		})
 		.collect()
 }
