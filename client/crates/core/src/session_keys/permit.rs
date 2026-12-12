@@ -5,8 +5,9 @@
 /// --------------
 ///
 /// A session permit is a public document signed by a trusted passkey.
-/// It is derived from a session keys, containing its public signing and
-/// recipient keys. It is uploaded to the server, and used by other clients as
+/// It is derived from the session keys, containing the session's
+/// public signing key and recipient key. 
+/// It is uploaded to the server, and used by other clients as
 /// a recipient, meaning it can decrypt data locked for it's public
 /// recipient key.
 ///
