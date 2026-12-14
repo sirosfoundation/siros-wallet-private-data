@@ -166,6 +166,7 @@ func (c *TrustedPasskeyChain) Append(
 		}
 
 		sigs := coseSign.Signatures
+		signed := map[string]bool{}
 
 		for _, sig := range sigs {
 			kid, ok := headerValue(sig.Headers.Protected, cose.HeaderLabelKeyID).([]byte)
@@ -181,6 +182,15 @@ func (c *TrustedPasskeyChain) Append(
 			err := verifyStepSignature(&coseSign, sig, passkey.ChainSigningKey)
 			if err != nil {
 				return ErrStepBadSignature
+			}
+			signed[string(kid)] = true
+		}
+
+		// Every passkey is new in a first step, so each must prove it holds
+		// its chain signing key, as a new passkey in a later step does.
+		for _, passkey := range passkeys {
+			if !signed[string(passkey.CredentialID)] {
+				return ErrStepNewPasskeyNotSigned
 			}
 		}
 	} else {

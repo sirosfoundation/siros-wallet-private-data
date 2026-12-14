@@ -625,6 +625,11 @@ func TestAppendChecksStepSignatures(t *testing.T) {
 			step: aliceAndBob,
 		},
 		{
+			name: "first step listing two passkeys, signed by one",
+			step: signedStep(t, bodyBytes(t, nil, alice, bob), alice.signer()),
+			want: ErrStepNewPasskeyNotSigned,
+		},
+		{
 			name: "first step signed by a passkey it doesn't list",
 			step: signedStep(t, bodyBytes(t, nil, alice), stranger.signer()),
 			want: ErrStepUnknownSigner,

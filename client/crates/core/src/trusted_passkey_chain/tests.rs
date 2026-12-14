@@ -36,6 +36,22 @@ use crate::resources::CoreError;
 mod create_chain {
 	use super::*;
 
+	/// The step would be rejected by every reader, so it isn't built.
+	#[test]
+	fn refuses_a_signer_that_isnt_the_passkeys_chain_key() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let stranger = member(&crypto, 9).await;
+
+			let result =
+				create_chain(&crypto, a.entry(), stranger.posing_as(a.id()).chain_signer())
+					.await;
+
+			assert_eq!(code(result), "invalid_input");
+		});
+	}
+
 	#[test]
 	fn starts_with_one_step() {
 		pollster::block_on(async {
@@ -912,6 +928,54 @@ mod chain_append {
 
 mod load_chain {
 	use super::*;
+
+	/// Every passkey is new in a first step, so one that didn't sign would
+	/// be trusted without proving it holds its chain signing key.
+	#[test]
+	fn rejects_a_first_step_not_signed_by_every_passkey_it_lists() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let b = member(&crypto, 2).await;
+			let s1 = raw_step(&crypto, None, &[&a, &b], &[&a]).await;
+
+			let result =
+				load_chain(&crypto, vec![s1], &a.id(), &a.keys.public, None).await;
+
+			assert_eq!(code(result), "invalid_step");
+		});
+	}
+
+	#[test]
+	fn accepts_a_first_step_signed_by_every_passkey_it_lists() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let b = member(&crypto, 2).await;
+			let s1 = raw_step(&crypto, None, &[&a, &b], &[&a, &b]).await;
+
+			let chain = load_chain(&crypto, vec![s1], &a.id(), &a.keys.public, None)
+				.await
+				.unwrap();
+
+			assert_eq!(trusted_ids(&chain), vec![a.id(), b.id()]);
+		});
+	}
+
+	#[test]
+	fn rejects_a_first_step_signed_by_a_passkey_it_doesnt_list() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = member(&crypto, 1).await;
+			let stranger = member(&crypto, 9).await;
+			let s1 = raw_step(&crypto, None, &[&a], &[&a, &stranger]).await;
+
+			let result =
+				load_chain(&crypto, vec![s1], &a.id(), &a.keys.public, None).await;
+
+			assert_eq!(code(result), "invalid_step");
+		});
+	}
 
 	#[test]
 	fn starts_at_the_step_my_passkey_signed_when_joining() {

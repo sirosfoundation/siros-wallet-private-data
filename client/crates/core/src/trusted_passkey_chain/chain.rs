@@ -144,6 +144,16 @@ pub async fn create_chain<C: Crypto>(
 
 	let parsed_step = ParsedStep::parse(step.clone())?;
 
+	// A signer that isn't this passkey'schain key fails here.
+	check_first_step_signed(crypto, &parsed_step)
+		.await
+		.map_err(|e| match e {
+			Error::InvalidStep(_) => {
+				Error::InvalidInput("signer isn't this passkey's chain key")
+			}
+			other => other,
+		})?;
+
 	let chain = Chain {
 		steps: vec![parsed_step],
 		..Default::default()
@@ -552,8 +562,33 @@ async fn append_join_step<C: Crypto>(
 	}
 
 	check_passkey_list(&parsed)?;
+	check_first_step_signed(crypto, &parsed).await?;
 
 	chain.steps.push(parsed);
+
+	Ok(())
+}
+
+/// Every passkey is new in a first step, so each must prove it holds its
+/// chain signing key, as a new passkey in a later step does.
+async fn check_first_step_signed<C: Crypto>(
+	crypto: &C,
+	step: &ParsedStep,
+) -> Result<()> {
+	for signature in &step.sign.signatures {
+		let listed = step
+			.body
+			.passkeys
+			.iter()
+			.any(|p| p.credential_id == signature.protected.header.key_id);
+		if !listed {
+			return Err(Error::InvalidStep("unknown signer"));
+		}
+	}
+
+	for passkey in &step.body.passkeys {
+		check_new_passkey_signed(crypto, step, passkey).await?;
+	}
 
 	Ok(())
 }
