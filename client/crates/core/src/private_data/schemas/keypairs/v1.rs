@@ -12,7 +12,7 @@ impl Section for Keypairs {
 	type Value = BTreeMap<String, KeypairSchema>; // by kid
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct KeypairSchema {
 	pub alg: String,
 	pub did: String,

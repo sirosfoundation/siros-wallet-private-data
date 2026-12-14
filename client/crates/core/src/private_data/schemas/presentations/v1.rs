@@ -13,7 +13,7 @@ impl Section for Presentations {
 	type Value = BTreeMap<Uuid, PresentationSchema>;
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct PresentationSchema {
 	pub transaction_id: Uuid,
 	pub timestamp: i64, // milliseconds since the Unix epoch.

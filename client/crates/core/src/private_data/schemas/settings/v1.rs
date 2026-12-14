@@ -12,7 +12,7 @@ impl Section for Settings {
 	type Value = SettingsSchema;
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct SettingsSchema {
 	#[serde(default)]
 	pub openid_refresh_token_max_age_seconds: Option<u32>,

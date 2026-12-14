@@ -1,10 +1,13 @@
-use yrs::{Doc, Map, Array, Transact, ReadTxn, StateVector, Update, Any, Out, MapPrelim, ArrayPrelim};
-use yrs::updates::decoder::Decode;
+use std::collections::HashMap;
+
 use yrs::types::ToJson;
+use yrs::updates::decoder::Decode;
+use yrs::{
+	Any, Array, ArrayPrelim, Map, MapPrelim, MapRef, Out, ReadTxn, StateVector,
+	Transact, TransactionMut, Update,
+};
 
-use crate::private_data::schemas::Section;
-
-
+use crate::private_data::schemas::{Kind, Section};
 
 pub struct Document {
 	doc: yrs::Doc,
@@ -51,7 +54,13 @@ impl Document {
 	/// Used whenever `PrivateData` reads anything, e.g. to show all
 	/// credentials, or to read the settings.
 	pub fn get<S: Section>(&self) -> Result<S::Value> {
-		todo!()
+		let section_map = self.doc.get_or_insert_map(S::NAME);
+
+		let txn = self.doc.transact();
+
+		let value = section_map.to_json(&txn);
+
+		Ok(yrs::encoding::serde::from_any(&value)?)
 	}
 
 	/// Used whenever `PrivateData` changes anything, e.g. adding an issued
@@ -62,13 +71,103 @@ impl Document {
 		&mut self,
 		change: impl FnOnce(&mut S::Value),
 	) -> Result<Vec<u8>> {
-		todo!()
+		let current_map = self.doc.get_or_insert_map(S::NAME);
+
+		let mut txn = self.doc.transact_mut();
+
+		let current = current_map.to_json(&txn);
+
+		let mut value: S::Value = yrs::encoding::serde::from_any(&current)?;
+		change(&mut value);
+
+		let Ok(Any::Map(changed)) = yrs::encoding::serde::to_any(&value) else {
+			return Err(DocumentError::Malformed(format!("{}: not a map", S::NAME)));
+		};
+
+		match S::KIND {
+			Kind::Collection => {
+				remove_gone_entries_and_write_changes(&current_map, &mut txn, &changed)
+			}
+			Kind::Singleton => {
+				write_fields_that_changed(&current_map, &mut txn, &changed)
+			}
+		}
+
+		Ok(txn.encode_update_v1())
 	}
 
 	/// Checked before every write, and after applying updates from other
 	/// devices, since one of them may have raised the requirements.
 	pub fn can_write(&self, known: &[&str]) -> bool {
-		todo!()
+		let required = self.doc.get_or_insert_map("required_schemas");
+
+		let txn = self.doc.transact();
+
+		required.keys(&txn).all(|schema| known.contains(&schema))
+	}
+}
+
+/// Removes entries that are gone, and writes the changed fields of the rest.
+fn remove_gone_entries_and_write_changes(
+	section: &MapRef,
+	txn: &mut TransactionMut,
+	entries: &HashMap<String, Any>,
+) {
+	let gone: Vec<String> = section
+		.keys(txn)
+		.filter(|id| !entries.contains_key(*id))
+		.map(String::from)
+		.collect();
+	for id in gone {
+		section.remove(txn, &id);
+	}
+
+	for (id, entry) in entries {
+		let Any::Map(fields) = entry else { continue };
+		let map = match section.get(txn, id) {
+			Some(Out::YMap(map)) => map,
+			_ => section.insert(txn, id.as_str(), MapPrelim::default()),
+		};
+		write_fields_that_changed(&map, txn, fields);
+	}
+}
+
+fn write_fields_that_changed(
+	map: &MapRef,
+	txn: &mut TransactionMut,
+	fields: &HashMap<String, Any>,
+) {
+	for (key, value) in fields {
+		let stored = map.get(txn, key);
+
+		if let Any::Array(items) = value {
+			match &stored {
+				Some(Out::YArray(list)) => {
+					let already = list.len(txn) as usize;
+					for item in items.iter().skip(already) {
+						list.push_back(txn, item.clone());
+					}
+				}
+				_ => {
+					map.insert(
+						txn,
+						key.as_str(),
+						ArrayPrelim::from(items.iter().cloned()),
+					);
+				}
+			}
+			continue;
+		}
+
+		let unchanged = match &stored {
+			Some(Out::Any(stored)) => stored == value,
+			None => *value == Any::Null,
+			_ => false,
+		};
+
+		if !unchanged {
+			map.insert(txn, key.as_str(), value.clone());
+		}
 	}
 }
 
@@ -82,9 +181,6 @@ pub enum DocumentError {
 	/// an update can't be applied to the document
 	#[error("can't apply update: {0}")]
 	Apply(#[from] yrs::error::UpdateError),
-	/// an entry with this id already exists; ids are never reused
-	#[error("entry already exists")]
-	AlreadyExists,
 	/// a stored value doesn't match the schema
 	#[error("malformed entry: {0}")]
 	Malformed(String),

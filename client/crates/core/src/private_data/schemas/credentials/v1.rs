@@ -5,7 +5,6 @@ use uuid::Uuid;
 
 use crate::private_data::schemas::{Kind, Section};
 
-
 pub struct Credentials;
 
 impl Section for Credentials {
@@ -14,7 +13,7 @@ impl Section for Credentials {
 	type Value = BTreeMap<Uuid, CredentialSchema>;
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct CredentialSchema {
 	#[serde(with = "serde_bytes")]
 	pub credential: Vec<u8>,
@@ -29,7 +28,7 @@ pub struct CredentialSchema {
 	pub usage: Vec<bool>, // one `true` per presentation; the count is the length.
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Metadata {
 	#[serde(rename = "type")]
 	pub kind: String,
