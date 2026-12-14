@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use ciborium::Value;
 use coset::{
 	CborSerializable, CoseEncrypt, CoseEncrypt0, CoseEncrypt0Builder,
@@ -125,6 +127,10 @@ pub async fn encrypt<C: Crypto>(
 		return Err(CoseError::Invalid("no recipients"));
 	}
 
+	if has_duplicates(recipients.iter().map(|r| r.kid)) {
+		return Err(CoseError::Invalid("duplicate recipient"));
+	}
+
 	let cek = crypto.random(alg.key_len()).await?;
 
 	let protected_header = protected(typ, Some(alg.to_iana()), vec![]);
@@ -176,6 +182,15 @@ pub async fn decrypt<C: Crypto>(
 
 	check_typ(&cose_encrypt.protected.header, typ)?;
 	let alg = check_encrypt_alg(&cose_encrypt.protected.header)?;
+
+	// Before looking for ours, so a junk entry is refused wherever it sits.
+	let kids = cose_encrypt
+		.recipients
+		.iter()
+		.map(|r| r.protected.header.key_id.as_slice());
+	if has_duplicates(kids) {
+		return Err(CoseError::DuplicateRecipient);
+	}
 
 	let recipient = cose_encrypt
 		.recipients
@@ -296,4 +311,9 @@ fn recipient_structure(
 		.map_err(|_| CoseError::Invalid("encode failed"))?;
 
 	Ok(bytes)
+}
+
+fn has_duplicates<'a>(kids: impl Iterator<Item = &'a [u8]>) -> bool {
+	let mut seen = HashSet::new();
+	kids.into_iter().any(|kid| !seen.insert(kid))
 }

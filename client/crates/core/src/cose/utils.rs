@@ -1,6 +1,4 @@
-use coset::{
-	Header, HeaderBuilder, Label, cbor::value::Value, iana,
-};
+use coset::{Header, HeaderBuilder, Label, cbor::value::Value, iana};
 
 use crate::{
 	algorithms::{Alg, EncryptAlg, KeyAgreementAlg, SignAlg},

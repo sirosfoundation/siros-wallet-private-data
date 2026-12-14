@@ -107,8 +107,7 @@ impl Key for RecipientKey {
 	fn new(public: PublicKey, alg: KeyAgreementAlg) -> Result<Self> {
 		// make sure alg matches key shape
 		match (&public, alg) {
-			(PublicKey::Ec2(_, _), KeyAgreementAlg::Hpke1Ke) => {}
-			// _ => return Err(CoseError::Invalid("alg mismatch")),
+			(PublicKey::Ec2(_, _), KeyAgreementAlg::Hpke1Ke) => {} // _ => return Err(CoseError::Invalid("alg mismatch")),
 		}
 
 		Ok(Self { public, alg })

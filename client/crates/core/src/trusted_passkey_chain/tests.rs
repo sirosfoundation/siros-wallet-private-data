@@ -1,7 +1,7 @@
 use ciborium::value::Value;
 use coset::{
-	CoseSign, CoseSignBuilder, CoseSignatureBuilder, Header,
-	HeaderBuilder, TaggedCborSerializable,
+	CoseSign, CoseSignBuilder, CoseSignatureBuilder, Header, HeaderBuilder,
+	TaggedCborSerializable,
 };
 use serde::Serialize;
 

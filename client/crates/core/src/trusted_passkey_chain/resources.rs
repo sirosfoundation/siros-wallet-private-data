@@ -78,6 +78,9 @@ impl From<CoseError> for Error {
 			CoseError::BadSignature => Self::InvalidInput("bad signature"),
 			CoseError::DecryptFailed => Self::InvalidInput("can't decrypt"),
 			CoseError::NoRecipient => Self::InvalidInput("no entry for this session"),
+			CoseError::DuplicateRecipient => {
+				Self::InvalidInput("duplicate recipient")
+			}
 			CoseError::UnsupportedTyp => Self::InvalidInput("unsupported typ"),
 			CoseError::UnsupportedVersion(version) => {
 				Self::UnsupportedVersion(version)

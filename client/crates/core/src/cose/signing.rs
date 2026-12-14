@@ -35,9 +35,8 @@ pub async fn create_sign<C: Crypto>(
 		.build();
 
 	for signer in signers {
-		let mut protected_header = HeaderBuilder::new()
-			.key_id(signer.kid.to_vec())
-			.build();
+		let mut protected_header =
+			HeaderBuilder::new().key_id(signer.kid.to_vec()).build();
 		protected_header.alg = Some(signer.alg.to_cose());
 
 		// kid is in the protected header, so it's signed too

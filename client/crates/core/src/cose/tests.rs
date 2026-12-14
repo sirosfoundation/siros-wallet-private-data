@@ -23,9 +23,7 @@ use super::{
 	utils::header_value,
 };
 use crate::{
-	algorithms::{
-		Alg, Curve, EncryptAlg, HPKE_1_KE, KeyAgreementAlg, SignAlg,
-	},
+	algorithms::{Alg, Curve, EncryptAlg, HPKE_1_KE, KeyAgreementAlg, SignAlg},
 	deps::{
 		crypto::{Crypto, RawKeyPair},
 		test_crypto::TestCrypto,
@@ -2277,6 +2275,92 @@ mod encrypt {
 		});
 	}
 
+	/// Callers give each recipient its own kid; a repeat is our bug.
+	#[test]
+	fn refuses_to_encrypt_for_a_kid_twice() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = ecdh_key(&crypto).await;
+			let b = ecdh_key(&crypto).await;
+			let (key_a, key_b) = (hpke_recipient(&a), hpke_recipient(&b));
+
+			let result = encrypt(
+				&crypto,
+				EncryptAlg::A256Gcm,
+				Typ::EncryptedV1,
+				&[
+					Recipient { kid: b"a", key: &key_a },
+					Recipient { kid: b"a", key: &key_b },
+				],
+				b"secret",
+				b"",
+			)
+			.await;
+
+			assert!(matches!(result, Err(CoseError::Invalid(_))));
+		});
+	}
+
+	/// The body's tag doesn't cover the recipients, so anyone with a public
+	/// key can add an entry. A second one for a kid is refused before any is
+	/// tried, wherever it sits, and for every reader.
+	#[test]
+	fn refuses_an_object_with_a_kid_twice() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let a = ecdh_key(&crypto).await;
+			let b = ecdh_key(&crypto).await;
+			let bytes =
+				seal_for(&crypto, &[(b"a", &a), (b"b", &b)], b"secret", b"").await;
+			let relabel_b_as_a = |e: &mut CoseEncrypt| {
+				let mut header = e.recipients[1].protected.header.clone();
+				header.key_id = b"a".to_vec();
+				e.recipients[1].protected = unencoded(header);
+			};
+			let cases: Vec<(&str, Box<dyn Fn(&mut CoseEncrypt)>)> = vec![
+				(
+					"a's entry copied, ahead of it",
+					Box::new(|e: &mut CoseEncrypt| {
+						let copy = e.recipients[0].clone();
+						e.recipients.insert(0, copy);
+					}),
+				),
+				(
+					"a's entry copied, after it",
+					Box::new(|e: &mut CoseEncrypt| {
+						let copy = e.recipients[0].clone();
+						e.recipients.push(copy);
+					}),
+				),
+				(
+					"b's entry under a's kid, after a's",
+					Box::new(relabel_b_as_a),
+				),
+				(
+					"b's entry under a's kid, ahead of a's",
+					Box::new(move |e: &mut CoseEncrypt| {
+						relabel_b_as_a(e);
+						e.recipients.swap(0, 1);
+					}),
+				),
+			];
+
+			for (name, tamper) in cases {
+				let mut encrypt = CoseEncrypt::from_tagged_slice(&bytes).unwrap();
+				tamper(&mut encrypt);
+				let tampered = encrypt.to_tagged_vec().unwrap();
+
+				for (kid, key) in [(&b"a"[..], &a), (&b"b"[..], &b)] {
+					let result = open(&crypto, &tampered, kid, key, b"").await;
+					assert!(
+						matches!(result, Err(CoseError::DuplicateRecipient)),
+						"{name}, read as {kid:?}"
+					);
+				}
+			}
+		});
+	}
+
 	#[test]
 	fn refuses_a_kid_with_no_entry() {
 		pollster::block_on(async {
@@ -2570,7 +2654,10 @@ mod encrypt {
 				("a COSE_Key", Some(as_cose_key)),
 				("empty", Some(Value::Bytes(vec![]))),
 				("one byte short", Some(Value::Bytes(enc[..96].to_vec()))),
-				("one byte long", Some(Value::Bytes([enc.as_slice(), &[0]].concat()))),
+				(
+					"one byte long",
+					Some(Value::Bytes([enc.as_slice(), &[0]].concat())),
+				),
 				(
 					"off the curve",
 					Some(Value::Bytes([vec![0x04], vec![1; 96]].concat())),
@@ -3126,8 +3213,10 @@ async fn seal_for(
 	plaintext: &[u8],
 	external_aad: &[u8],
 ) -> Vec<u8> {
-	let keys: Vec<RecipientKey> =
-		recipients.iter().map(|(_, key)| hpke_recipient(key)).collect();
+	let keys: Vec<RecipientKey> = recipients
+		.iter()
+		.map(|(_, key)| hpke_recipient(key))
+		.collect();
 	let recipients: Vec<Recipient> = recipients
 		.iter()
 		.zip(&keys)

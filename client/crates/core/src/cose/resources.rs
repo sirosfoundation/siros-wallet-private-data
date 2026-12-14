@@ -53,6 +53,8 @@ pub enum CoseError {
 	DataMismatch,
 	#[error("no recipient entry for this key")]
 	NoRecipient,
+	#[error("more than one recipient entry for a kid")]
+	DuplicateRecipient,
 	#[error("decrypt failed")]
 	DecryptFailed,
 	#[error(transparent)]
