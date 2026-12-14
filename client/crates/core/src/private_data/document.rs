@@ -2,7 +2,8 @@ use yrs::{Doc, Map, Array, Transact, ReadTxn, StateVector, Update, Any, Out, Map
 use yrs::updates::decoder::Decode;
 use yrs::types::ToJson;
 
-use crate::schemas::Section;
+use crate::private_data::schemas::Section;
+
 
 
 pub struct Document {

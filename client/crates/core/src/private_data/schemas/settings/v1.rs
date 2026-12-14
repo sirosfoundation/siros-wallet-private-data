@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::schemas::{Kind, Section};
+use crate::private_data::schemas::{Kind, Section};
 
 pub struct Settings;
 

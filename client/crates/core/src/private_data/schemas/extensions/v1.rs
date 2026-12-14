@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::schemas::{Kind, Section};
+use crate::private_data::schemas::{Kind, Section};
 
 pub struct Extensions;
 

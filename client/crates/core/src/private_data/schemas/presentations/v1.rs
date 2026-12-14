@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::schemas::{Kind, Section};
+use crate::private_data::schemas::{Kind, Section};
 
 pub struct Presentations;
 
