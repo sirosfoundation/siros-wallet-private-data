@@ -24,3 +24,12 @@ pub enum Kind {
 	/// Exactly one entry, stored as one key per field.
 	Singleton,
 }
+
+/// Every schema this client knows, for `Document::can_write`.
+pub const KNOWN: &[&str] = &[
+	credentials::v1::Credentials::NAME,
+	keypairs::v1::Keypairs::NAME,
+	presentations::v1::Presentations::NAME,
+	settings::v1::Settings::NAME,
+	extensions::v1::Extensions::NAME,
+];

@@ -1,4 +1,5 @@
-pub mod document;
+mod document;
+pub mod private_data;
 pub mod schemas;
 
 #[cfg(test)]
