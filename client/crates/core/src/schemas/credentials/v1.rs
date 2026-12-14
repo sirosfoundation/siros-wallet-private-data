@@ -1,14 +1,16 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::schemas::Collection;
+use crate::schemas::{Kind, Section};
 
 pub struct Credentials;
 
-impl Collection for Credentials {
+impl Section for Credentials {
 	const NAME: &'static str = "credentials.v1";
-	type Id = Uuid;
-	type Entry = CredentialSchema;
+	const KIND: Kind = Kind::Collection;
+	type Value = BTreeMap<Uuid, CredentialSchema>;
 }
 
 #[derive(Serialize, Deserialize)]

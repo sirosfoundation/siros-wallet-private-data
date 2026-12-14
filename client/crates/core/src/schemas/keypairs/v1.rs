@@ -1,13 +1,15 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
-use crate::schemas::Collection;
+use crate::schemas::{Kind, Section};
 
 pub struct Keypairs;
 
-impl Collection for Keypairs {
+impl Section for Keypairs {
 	const NAME: &'static str = "keypairs.v1";
-	type Id = String; // kid
-	type Entry = KeypairSchema;
+	const KIND: Kind = Kind::Collection;
+	type Value = BTreeMap<String, KeypairSchema>; // by kid
 }
 
 #[derive(Serialize, Deserialize)]

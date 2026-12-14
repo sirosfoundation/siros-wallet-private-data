@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
-use crate::schemas::Collection;
+use crate::schemas::{Kind, Section};
 
 pub struct Extensions;
 
-impl Collection for Extensions {
+impl Section for Extensions {
 	const NAME: &'static str = "extensions.v1";
-	type Id = String; // namespace
-	type Entry = BTreeMap<String, String>;
+	const KIND: Kind = Kind::Collection;
+	type Value = BTreeMap<String, BTreeMap<String, String>>;
 }

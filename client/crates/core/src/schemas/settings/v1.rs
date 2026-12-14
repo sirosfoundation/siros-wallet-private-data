@@ -2,13 +2,14 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::schemas::Singleton;
+use crate::schemas::{Kind, Section};
 
 pub struct Settings;
 
-impl Singleton for Settings {
+impl Section for Settings {
 	const NAME: &'static str = "settings.v1";
-	type Entry = SettingsSchema;
+	const KIND: Kind = Kind::Singleton;
+	type Value = SettingsSchema;
 }
 
 #[derive(Serialize, Deserialize)]

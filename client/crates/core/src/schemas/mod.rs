@@ -1,5 +1,3 @@
-use std::{fmt::Display, str::FromStr};
-
 use serde::{Serialize, de::DeserializeOwned};
 
 pub mod credentials;
@@ -8,18 +6,21 @@ pub mod keypairs;
 pub mod presentations;
 pub mod settings;
 
-/// A section that holds many entries, each under its own id.
+/// A section of the document, e.g. all credentials, or the settings.
 ///
-/// Each entry is stored as a Yrs map with one key per field.
-/// Fields that are lists become Yrs lists.
-pub trait Collection {
+/// `Document::get` reads a whole section as `Value`, and `Document::update`
+/// writes back only what changed in it.
+pub trait Section {
 	const NAME: &'static str;
-	type Id: Display + FromStr;
-	type Entry: Serialize + DeserializeOwned;
+	const KIND: Kind;
+	type Value: Serialize + DeserializeOwned;
 }
 
-/// A section that holds exactly one entry, stored like a collection's entry.
-pub trait Singleton {
-	const NAME: &'static str;
-	type Entry: Serialize + DeserializeOwned;
+pub enum Kind {
+	/// Many entries, each under its own id. `Value` is a map of id → entry.
+	/// Each entry is stored as a Yrs map with one key per field, and fields
+	/// that are lists become Yrs lists.
+	Collection,
+	/// Exactly one entry, stored as one key per field.
+	Singleton,
 }

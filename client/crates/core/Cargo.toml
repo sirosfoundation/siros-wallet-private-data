@@ -13,6 +13,8 @@ coset = "0.4.2"
 base64 = "0.23.1"
 hpke = { version = "0.15.2", default-features = false, features = ["alloc", "getrandom", "nistp", "aes", "hkdfsha2"] }
 p384 = { version = "0.13", default-features = false, features = ["pkcs8"] }
+uuid = { version = "1.29.3", default-features = false, features = ["serde"] }
+yrs = "0.28.2"
 
 
 [dev-dependencies]

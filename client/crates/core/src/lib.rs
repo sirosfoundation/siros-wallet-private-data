@@ -1,6 +1,7 @@
 pub mod algorithms;
 pub mod cose;
 pub mod deps;
+pub mod document;
 pub mod hash;
 pub mod resources;
 pub mod schemas;
