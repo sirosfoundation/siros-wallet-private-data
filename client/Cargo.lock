@@ -1392,6 +1392,7 @@ version = "0.0.0"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",
+ "p384 0.13.1",
  "siros-wallet-private-data",
  "wasm-bindgen",
  "wasm-bindgen-futures",

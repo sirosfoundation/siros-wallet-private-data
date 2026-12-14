@@ -16,8 +16,9 @@
  */
 
 /**
- * An EC2 curve, with the size of x and of y in bytes.
- * @typedef {{ namedCurve: string, size: number }} Curve
+ * An EC2 curve, with the size of x and of y in bytes, and the group order n
+ * as big-endian hex.
+ * @typedef {{ namedCurve: string, size: number, order: string }} Curve
  */
 
 /**
@@ -37,18 +38,23 @@ const MAX_RANDOM_CHUNK = 65536;
 const AES_GCM = Object.freeze({ name: 'AES-GCM', length: 256 });
 
 /**
+ * Exported for tests.
  * @type {Readonly<Curve>}
  */
-const P384 = Object.freeze({ namedCurve: 'P-384', size: 48 });
+export const P384 = Object.freeze({
+	namedCurve: 'P-384',
+	size: 48,
+	// FIPS 186-5 / SEC 2.
+	order:
+		'ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973',
+});
 
 /**
  * Keyed by IANA COSE number. Only what RustCrypto also supports, so both
  * backends accept the same set.
  * @type {ReadonlyMap<number, Curve>}
  */
-const CURVES = new Map([
-	[2, P384],
-]);
+const CURVES = new Map([[2, P384]]);
 
 /**
  * @type {ReadonlyMap<number, SignAlg>}
@@ -65,9 +71,7 @@ const ENCRYPT_ALGS = new Map([[3, AES_GCM]]);
 /**
  * @type {ReadonlyMap<number, HkdfHash>}
  */
-const HKDF_HASHES = new Map([
-	[-43, 'SHA-384'],
-]);
+const HKDF_HASHES = new Map([[-43, 'SHA-384']]);
 
 /**
  * Web Crypto wrapper, imported by the wasm through crypto.rs; keep the two in sync.
@@ -242,8 +246,11 @@ export class WebCrypto {
 			['sign'],
 		);
 
-		return new Uint8Array(
-			await crypto.subtle.sign({ name: 'ECDSA', hash }, key, data),
+		return lowS(
+			new Uint8Array(
+				await crypto.subtle.sign({ name: 'ECDSA', hash }, key, data),
+			),
+			curve,
 		);
 	}
 
@@ -390,6 +397,51 @@ function checkPublicKey(publicKey, curve) {
 }
 
 /**
+ * The low-s form of an ECDSA r || s: (r, n - s)
+ *
+ * WebCrypto doesn't do this itself.
+ *
+ * @param {Uint8Array} signature
+ * @param {Curve} curve
+ * @returns {Uint8Array}
+ */
+export function lowS(signature, curve) {
+	const order = BigInt(`0x${curve.order}`);
+	const s = toBigInt(signature.subarray(curve.size));
+	if (s <= order / BigInt(2)) {
+		return signature;
+	}
+
+	const out = new Uint8Array(signature);
+	out.set(fromBigInt(order - s, curve.size), curve.size);
+	return out;
+}
+
+/**
+ * @param {Uint8Array} bytes big-endian.
+ * @returns {bigint}
+ */
+function toBigInt(bytes) {
+	return BigInt(
+		`0x${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('') || '0'}`,
+	);
+}
+
+/**
+ * @param {bigint} value
+ * @param {number} size bytes, big-endian, zero-padded.
+ * @returns {Uint8Array}
+ */
+function fromBigInt(value, size) {
+	const hex = value.toString(16).padStart(2 * size, '0');
+	const out = new Uint8Array(size);
+	for (let i = 0; i < size; i++) {
+		out[i] = parseInt(hex.slice(2 * i, 2 * i + 2), 16);
+	}
+	return out;
+}
+
+/**
  * @param {Bytes} raw 32 bytes.
  * @returns {Promise<CryptoKey>}
  */
@@ -416,10 +468,9 @@ async function importPrivate(privateKey, algorithm, usages) {
 			usages,
 		);
 	} catch (error) {
-		throw new Error(
-			`privateKey is not a PKCS#8 ${algorithm.namedCurve} key`,
-			{ cause: error },
-		);
+		throw new Error(`privateKey is not a PKCS#8 ${algorithm.namedCurve} key`, {
+			cause: error,
+		});
 	}
 }
 
@@ -454,7 +505,9 @@ async function exportPair(pair) {
 		private: new Uint8Array(
 			await crypto.subtle.exportKey('pkcs8', pair.privateKey),
 		),
-		public: new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey)),
+		public: new Uint8Array(
+			await crypto.subtle.exportKey('raw', pair.publicKey),
+		),
 	};
 }
 

@@ -181,6 +181,8 @@ fn es384_sign(private: &[u8], data: &[u8]) -> Result<Vec<u8>> {
 	let signature: Signature = SigningKey::from(secret)
 		.try_sign(data)
 		.map_err(|_| failed("signing failed"))?;
+	// Always the low-s form, so one key and message give one encoding.
+	let signature = signature.normalize_s().unwrap_or(signature);
 	Ok(signature.to_bytes().to_vec())
 }
 
@@ -507,6 +509,19 @@ mod tests {
 			block_on(RustCrypto.verify(ES384, &keys.public, b"data", &signature))
 				.unwrap()
 		);
+	}
+
+	/// One encoding per signature: without normalising, about half would have
+	/// a high s.
+	#[test]
+	fn signatures_are_low_s() {
+		let keys = block_on(RustCrypto.sign_generate(ES384)).unwrap();
+		for i in 0..64u8 {
+			let signature =
+				block_on(RustCrypto.sign(ES384, &keys.private, &[i])).unwrap();
+			let parsed = Signature::from_slice(&signature).unwrap();
+			assert!(parsed.normalize_s().is_none(), "high s for message {i}");
+		}
 	}
 
 	#[test]

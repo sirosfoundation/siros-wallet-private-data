@@ -150,9 +150,25 @@ func (c *TrustedPasskeyChain) Append(
 
 	c.logger.Debug("prev steps count", "n", n)
 
-	// A retry of a step that was already saved.
+	// A retry of a step that was already saved. Compared by what the step's
+	// hash covers, not its bytes.
+	newInput, err := stepHashInput(&coseSign)
+	if err != nil {
+		return ErrStepUnmarshal
+	}
+
 	for _, stored := range prevSteps {
-		if bytes.Equal(stored, step) {
+		var storedStep cose.SignMessage
+		if err := cbor.Unmarshal(stored, &storedStep); err != nil {
+			return ErrStoredStepCorrupt
+		}
+
+		storedInput, err := stepHashInput(&storedStep)
+		if err != nil {
+			return ErrStoredStepCorrupt
+		}
+
+		if bytes.Equal(storedInput, newInput) {
 			c.logger.Debug("step already appended")
 			return ErrStepAlreadyAppended
 		}

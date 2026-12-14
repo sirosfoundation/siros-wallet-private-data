@@ -223,3 +223,21 @@ impl Crypto for WebCrypto {
 fn iana(id: i64) -> f64 {
 	id as f64
 }
+
+#[cfg(test)]
+mod tests {
+	use p384::{NistP384, elliptic_curve::Curve};
+
+	/// web-crypto.js normalises signatures to low-s with its own copy of the
+	/// P-384 group order.
+	#[test]
+	fn web_cryptos_p384_order_is_the_p384_crates() {
+		let js = include_str!("../js/web-crypto.js");
+		let order = format!("{:x}", NistP384::ORDER);
+
+		assert!(
+			js.contains(&format!("'{order}'")),
+			"the P-384 order in web-crypto.js isn't {order}"
+		);
+	}
+}

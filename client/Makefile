@@ -12,6 +12,7 @@ test:
 		-p siros-wallet-private-data-web \
 		-p siros-wallet-private-data-uniffi \
 		-p siros-wallet-private-data-crypto
+	pnpm --filter @sirosfoundation/wallet-private-data test
 
 format:
 	cargo fmt

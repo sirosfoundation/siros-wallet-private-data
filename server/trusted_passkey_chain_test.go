@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -377,8 +378,9 @@ func TestAppendRejectsInvalidSteps(t *testing.T) {
 		{
 			name:     "later step without prev",
 			existing: [][]byte{first},
-			step:     firstStep(t),
-			want:     ErrStepMissingPrev,
+			// Another passkey, so it isn't a retry of the stored first step.
+			step: chainOf(t, newTestPasskey("bob")),
+			want: ErrStepMissingPrev,
 		},
 		{
 			name:     "prev that matches nothing",
@@ -403,8 +405,12 @@ func TestAppendRejectsInvalidSteps(t *testing.T) {
 		{
 			name:     "prev that points at an older step",
 			existing: [][]byte{first, second},
-			step:     nextStep(t, first),
-			want:     ErrPrevMismatch,
+			// Another passkey list than second's, so it isn't a retry of it.
+			step: signedStep(t,
+				linked(t, first, owner(), newTestPasskey("bob")),
+				owner().signer(),
+			),
+			want: ErrPrevMismatch,
 		},
 		{
 			name:     "SHA-384 prev that points at an older step",
@@ -425,6 +431,12 @@ func TestAppendRejectsInvalidSteps(t *testing.T) {
 			name:     "retry of an earlier step",
 			existing: [][]byte{first, second},
 			step:     first,
+			want:     ErrStepAlreadyAppended,
+		},
+		{
+			name:     "retry of the last step with its signature re-encoded as (r, n-s)",
+			existing: [][]byte{first, second},
+			step:     withSignature(t, second, 0, highS(t, signatureOf(t, second, 0))),
 			want:     ErrStepAlreadyAppended,
 		},
 	}
@@ -1390,6 +1402,16 @@ func withSignature(t testing.TB, step []byte, i int, sig []byte) []byte {
 	return editStep(t, step, func(m *cose.SignMessage) {
 		m.Signatures[i].Signature = sig
 	})
+}
+
+// highS is sig, an ES384 r || s, re-encoded as r || n-s: still valid for the
+// same key and data, but other bytes.
+func highS(t testing.TB, sig []byte) []byte {
+	t.Helper()
+	size := len(sig) / 2
+	s := new(big.Int).SetBytes(sig[size:])
+	flipped := new(big.Int).Sub(elliptic.P384().Params().N, s)
+	return append(bytes.Clone(sig[:size]), flipped.FillBytes(make([]byte, size))...)
 }
 
 func parseStep(t testing.TB, step []byte) *cose.SignMessage {

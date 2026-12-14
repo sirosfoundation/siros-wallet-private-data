@@ -194,6 +194,7 @@ fn es384_sign(private: &[u8], data: &[u8]) -> Result<Vec<u8>> {
 	let key = SigningKey::from_pkcs8_der(private)
 		.map_err(|_| failed("bad private key"))?;
 	let signature: Signature = key.sign(data);
+	let signature = signature.normalize_s().unwrap_or(signature);
 	Ok(signature.to_bytes().to_vec())
 }
 
