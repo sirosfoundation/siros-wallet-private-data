@@ -44,9 +44,12 @@ mod create_chain {
 			let a = member(&crypto, 1).await;
 			let stranger = member(&crypto, 9).await;
 
-			let result =
-				create_chain(&crypto, a.entry(), stranger.posing_as(a.id()).chain_signer())
-					.await;
+			let result = create_chain(
+				&crypto,
+				a.entry(),
+				stranger.posing_as(a.id()).chain_signer(),
+			)
+			.await;
 
 			assert_eq!(code(result), "invalid_input");
 		});

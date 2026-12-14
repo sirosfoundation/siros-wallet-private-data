@@ -2289,8 +2289,14 @@ mod encrypt {
 				EncryptAlg::A256Gcm,
 				Typ::EncryptedV1,
 				&[
-					Recipient { kid: b"a", key: &key_a },
-					Recipient { kid: b"a", key: &key_b },
+					Recipient {
+						kid: b"a",
+						key: &key_a,
+					},
+					Recipient {
+						kid: b"a",
+						key: &key_b,
+					},
 				],
 				b"secret",
 				b"",
