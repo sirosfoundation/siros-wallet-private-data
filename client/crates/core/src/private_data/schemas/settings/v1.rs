@@ -19,3 +19,7 @@ pub struct SettingsSchema {
 	#[serde(flatten)]
 	pub other: BTreeMap<String, yrs::Any>, // any other setting, by name.
 }
+
+/// Settings with their own field in `SettingsSchema`. These names can't be
+/// used in `other`, or they'd clash with the field when stored.
+pub const KNOWN_SETTINGS: &[&str] = &["openid_refresh_token_max_age_seconds"];

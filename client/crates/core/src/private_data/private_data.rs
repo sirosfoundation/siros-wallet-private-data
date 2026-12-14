@@ -25,7 +25,9 @@ use crate::{
 	deps::crypto::{Crypto, CryptoError},
 	private_data::{
 		document::{Document, DocumentError},
-		schemas::{self, credentials, keypairs, presentations},
+		schemas::{
+			self, credentials, extensions, keypairs, presentations, settings,
+		},
 	},
 };
 
@@ -79,6 +81,8 @@ impl PrivateData {
 		crypto: &C,
 		credential: Credential,
 	) -> Result<(Uuid, Vec<u8>)> {
+		self.check_can_write()?;
+
 		let id = crypto.random_uuid().await?;
 
 		let update =
@@ -92,6 +96,12 @@ impl PrivateData {
 	}
 
 	pub fn record_credential_use(&mut self, id: Uuid) -> Result<Vec<u8>> {
+		self.check_can_write()?;
+
+		if !self.credentials()?.contains_key(&id) {
+			return Err(PrivateDataError::NotFound);
+		}
+
 		let update =
 			self
 				.document
@@ -105,6 +115,8 @@ impl PrivateData {
 	}
 
 	pub fn delete_credential(&mut self, id: Uuid) -> Result<Vec<u8>> {
+		self.check_can_write()?;
+
 		let update =
 			self
 				.document
@@ -135,9 +147,12 @@ impl PrivateData {
 		kid: &str,
 		keypair: Keypair,
 	) -> Result<Vec<u8>> {
+		self.check_can_write()?;
+
 		if self.keypairs()?.contains_key(kid) {
 			return Err(PrivateDataError::AlreadyExists);
 		}
+
 		let update =
 			self.document.update::<keypairs::v1::Keypairs>(|keypairs| {
 				keypairs.insert(kid.to_string(), keypair.into());
@@ -147,6 +162,8 @@ impl PrivateData {
 	}
 
 	pub fn delete_keypair(&mut self, kid: &str) -> Result<Vec<u8>> {
+		self.check_can_write()?;
+
 		let update =
 			self.document.update::<keypairs::v1::Keypairs>(|keypairs| {
 				keypairs.remove(kid);
@@ -175,25 +192,27 @@ impl PrivateData {
 		crypto: &C,
 		presentation: Presentation,
 	) -> Result<(Uuid, Vec<u8>)> {
+		self.check_can_write()?;
+
 		let id = crypto.random_uuid().await?;
 
-		let update =
-			self
-				.document
-				.update::<presentations::v1::Presentations>(|presentations| {
-					presentations.insert(id, presentation.into());
-				})?;
+		let update = self.document.update::<presentations::v1::Presentations>(
+			|presentations| {
+				presentations.insert(id, presentation.into());
+			},
+		)?;
 
 		Ok((id, update))
 	}
 
 	pub fn delete_presentation(&mut self, id: Uuid) -> Result<Vec<u8>> {
-		let update =
-			self
-				.document
-				.update::<presentations::v1::Presentations>(|presentations| {
-					presentations.remove(&id);
-				})?;
+		self.check_can_write()?;
+
+		let update = self.document.update::<presentations::v1::Presentations>(
+			|presentations| {
+				presentations.remove(&id);
+			},
+		)?;
 
 		Ok(update)
 	}
@@ -203,11 +222,32 @@ impl PrivateData {
 	// =========================================================================
 
 	pub fn settings(&self) -> Result<Settings> {
-		todo!()
+		let stored = self.document.get::<settings::v1::Settings>()?;
+
+		Ok(stored.into())
 	}
 
 	pub fn update_settings(&mut self, setting: Setting) -> Result<Vec<u8>> {
-		todo!()
+		self.check_can_write()?;
+
+		if let Setting::Other(name, _) = &setting {
+			if settings::v1::KNOWN_SETTINGS.contains(&name.as_str()) {
+				return Err(PrivateDataError::KnownSetting(name.clone()));
+			}
+		}
+
+		let update = self.document.update::<settings::v1::Settings>(
+			|settings| match setting {
+				Setting::OpenidRefreshTokenMaxAgeSeconds(value) => {
+					settings.openid_refresh_token_max_age_seconds = value;
+				}
+				Setting::Other(name, value) => {
+					settings.other.insert(name, value);
+				}
+			},
+		)?;
+
+		Ok(update)
 	}
 
 	// =========================================================================
@@ -215,7 +255,9 @@ impl PrivateData {
 	// =========================================================================
 
 	pub fn extension(&self, namespace: &str) -> Result<BTreeMap<String, String>> {
-		todo!()
+		let stored = self.document.get::<extensions::v1::Extensions>()?;
+
+		Ok(stored.get(namespace).cloned().unwrap_or_default())
 	}
 
 	pub fn set_extension(
@@ -224,7 +266,33 @@ impl PrivateData {
 		key: &str,
 		value: &str,
 	) -> Result<Vec<u8>> {
-		todo!()
+		self.check_can_write()?;
+
+		let update =
+			self
+				.document
+				.update::<extensions::v1::Extensions>(|extension| {
+					extension
+						.entry(namespace.to_string())
+						.or_default()
+						.insert(key.to_string(), value.to_string());
+				})?;
+
+		Ok(update)
+	}
+
+	fn check_can_write(&self) -> Result<()> {
+		if !self.can_write() {
+			return Err(PrivateDataError::UpdateRequired);
+		}
+
+		Ok(())
+	}
+}
+
+impl Default for PrivateData {
+	fn default() -> Self {
+		Self::new()
 	}
 }
 
@@ -369,6 +437,16 @@ pub struct Settings {
 	pub other: BTreeMap<String, yrs::Any>, // any other setting, by name.
 }
 
+impl From<settings::v1::SettingsSchema> for Settings {
+	fn from(stored: settings::v1::SettingsSchema) -> Self {
+		Self {
+			openid_refresh_token_max_age_seconds: stored
+				.openid_refresh_token_max_age_seconds,
+			other: stored.other,
+		}
+	}
+}
+
 pub enum Setting {
 	OpenidRefreshTokenMaxAgeSeconds(Option<u32>),
 	Other(String, yrs::Any),
@@ -387,4 +465,13 @@ pub enum PrivateDataError {
 	/// an entry with this id already exists; entries are written once
 	#[error("already exists")]
 	AlreadyExists,
+	/// can't write, update required
+	#[error("update required")]
+	UpdateRequired,
+	/// there's no entry with this id
+	#[error("not found")]
+	NotFound,
+	/// `Setting::Other` named a setting that has its own variant
+	#[error("{0} has its own setting")]
+	KnownSetting(String),
 }
