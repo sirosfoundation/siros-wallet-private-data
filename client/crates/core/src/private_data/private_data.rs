@@ -52,7 +52,9 @@ impl PrivateData {
 		self.document.save()
 	}
 
-	pub fn apply(&mut self, update: &[u8]) -> Result<()> {
+	/// Returns the names of the sections the update changed, e.g.
+	/// `credentials.v1`, so the wrappers can tell the app what to read again.
+	pub fn apply(&mut self, update: &[u8]) -> Result<Vec<String>> {
 		Ok(self.document.apply(update)?)
 	}
 

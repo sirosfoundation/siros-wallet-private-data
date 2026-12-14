@@ -272,6 +272,35 @@ fn applying_the_same_update_twice_changes_nothing() {
 	assert_eq!(usage(&laptop, id(1)), 1);
 }
 
+#[test]
+fn apply_reports_the_sections_it_changed() {
+	let (mut phone, mut laptop) = two_devices();
+	let added = phone
+		.update::<Credentials>(|credentials| {
+			credentials.insert(id(1), credential());
+		})
+		.unwrap();
+
+	let changed = laptop.apply(&added).unwrap();
+
+	assert_eq!(changed, vec!["credentials.v1".to_string()]);
+}
+
+#[test]
+fn apply_reports_nothing_for_an_update_it_already_has() {
+	let (mut phone, mut laptop) = two_devices();
+	let added = phone
+		.update::<Credentials>(|credentials| {
+			credentials.insert(id(1), credential());
+		})
+		.unwrap();
+	laptop.apply(&added).unwrap();
+
+	let changed = laptop.apply(&added).unwrap();
+
+	assert!(changed.is_empty());
+}
+
 // Writing only what changed
 
 #[test]

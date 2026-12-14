@@ -43,12 +43,22 @@ impl Document {
 	}
 
 	/// Used when a bundle arrives from the backend and has been decrypted.
-	pub fn apply(&mut self, update: &[u8]) -> Result<()> {
+	/// Returns the names of the sections it changed, so the app knows what to
+	/// read again.
+	pub fn apply(&mut self, update: &[u8]) -> Result<Vec<String>> {
 		let update = Update::decode_v1(update)?;
 
+		let before = self.sections();
 		self.doc.transact_mut().apply_update(update)?;
+		let after = self.sections();
 
-		Ok(())
+		Ok(
+			after
+				.into_iter()
+				.filter(|(name, value)| before.get(name) != Some(value))
+				.map(|(name, _)| name)
+				.collect(),
+		)
 	}
 
 	/// Used whenever `PrivateData` reads anything, e.g. to show all
@@ -104,6 +114,16 @@ impl Document {
 		let txn = self.doc.transact();
 
 		required.keys(&txn).all(|schema| known.contains(&schema))
+	}
+
+	/// Every section, by name, as one value each.
+	fn sections(&self) -> HashMap<String, Any> {
+		let txn = self.doc.transact();
+
+		txn
+			.root_refs()
+			.map(|(name, section)| (name.to_string(), section.to_json(&txn)))
+			.collect()
 	}
 }
 
