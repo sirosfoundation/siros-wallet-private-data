@@ -41,8 +41,7 @@ const CHAIN_ERROR_CODES: &str = CHAIN_ERROR_CODES_TS;
 #[allow(dead_code)]
 const SESSION_KEYS_ERROR_CODES_TS: &str = r#"
 /**
- * The `code` on errors thrown by session keys and permits. Errors from the
- * chain are passed through with their own code.
+ * The `code` on errors thrown by session keys and permits.
  */
 export type SessionKeysErrorCode =
 	| "invalid_permit"
@@ -51,9 +50,9 @@ export type SessionKeysErrorCode =
 	| "passkey_not_trusted"
 	| "invalid_signature"
 	| "unsupported_version"
+	| "steps_rejected"
 	| "invalid_input"
-	| "internal"
-	| TrustedPasskeyChainErrorCode;
+	| "internal";
 "#;
 
 #[wasm_bindgen(typescript_custom_section)]
@@ -99,15 +98,17 @@ mod tests {
 		assert_eq!(literal_count(SESSION_KEYS_ERROR_CODES_TS), errors.len());
 	}
 
+	/// Only `steps_rejected` keeps its code; the session keys list has it.
 	#[test]
-	fn the_session_keys_type_includes_every_chain_error_code() {
-		assert!(
-			SESSION_KEYS_ERROR_CODES_TS.contains("| TrustedPasskeyChainErrorCode"),
-			"chain errors are passed through, so their codes must be included",
-		);
+	fn chain_errors_become_session_keys_codes() {
 		for error in one_of_each_chain_error() {
-			let passed_through = SessionKeysError::Chain(error.clone());
-			assert_eq!(passed_through.code(), error.code());
+			let converted = SessionKeysError::from(error.clone());
+			let expected = match error {
+				ChainError::StepsRejected { .. } => "steps_rejected",
+				_ => "internal",
+			};
+			assert_eq!(converted.code(), expected, "{error}");
+			assert_lists(SESSION_KEYS_ERROR_CODES_TS, converted.code());
 		}
 	}
 
@@ -156,7 +157,6 @@ mod tests {
 		errors
 	}
 
-	/// Leaves out `Chain`, whose codes come from the chain type.
 	fn one_of_each_session_keys_error() -> Vec<SessionKeysError> {
 		let errors = vec![
 			SessionKeysError::InvalidPermit(""),
@@ -165,6 +165,7 @@ mod tests {
 			SessionKeysError::PasskeyNotTrusted(""),
 			SessionKeysError::InvalidSignature(""),
 			SessionKeysError::UnsupportedVersion(1),
+			SessionKeysError::StepsRejected(String::new()),
 			SessionKeysError::InvalidInput(""),
 			SessionKeysError::Internal(String::new()),
 		];
@@ -176,10 +177,10 @@ mod tests {
 				| SessionKeysError::InvalidKeys(_)
 				| SessionKeysError::PasskeyNotTrusted(_)
 				| SessionKeysError::InvalidSignature(_)
+				| SessionKeysError::StepsRejected(_)
 				| SessionKeysError::InvalidInput(_)
 				| SessionKeysError::Internal(_)
 				| SessionKeysError::UnsupportedVersion(_) => {}
-				SessionKeysError::Chain(_) => {}
 			}
 		}
 		errors

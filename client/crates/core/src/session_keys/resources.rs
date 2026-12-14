@@ -25,9 +25,10 @@ pub enum Error {
 	/// unsupported version
 	#[error("unsupported version: {0}")]
 	UnsupportedVersion(u8),
-	/// an error from the trusted passkey chain, passed through
-	#[error(transparent)]
-	Chain(#[from] ChainError),
+	/// writing is blocked because steps after the chain's last good one were
+	/// rejected.
+	#[error("{0}")]
+	StepsRejected(String),
 	/// invalid input
 	#[error("invalid input: {0}")]
 	InvalidInput(&'static str),
@@ -45,7 +46,7 @@ impl CoreError for Error {
 			Self::PasskeyNotTrusted(_) => "passkey_not_trusted",
 			Self::InvalidSignature(_) => "invalid_signature",
 			Self::UnsupportedVersion(_) => "unsupported_version",
-			Self::Chain(error) => error.code(),
+			Self::StepsRejected(_) => "steps_rejected",
 			Self::InvalidInput(_) => "invalid_input",
 			Self::Internal(_) => "internal",
 		}
@@ -63,6 +64,15 @@ impl CoreError for Error {
 impl From<CryptoError> for Error {
 	fn from(e: CryptoError) -> Self {
 		Self::Internal(e.to_string())
+	}
+}
+
+impl From<ChainError> for Error {
+	fn from(e: ChainError) -> Self {
+		match e {
+			ChainError::StepsRejected { .. } => Self::StepsRejected(e.to_string()),
+			other => Self::Internal(other.to_string()),
+		}
 	}
 }
 
