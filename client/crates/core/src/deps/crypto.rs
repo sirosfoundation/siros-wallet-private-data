@@ -14,6 +14,14 @@ pub struct RawKeyPair {
 pub trait Crypto {
 	async fn random(&self, len: usize) -> Result<Vec<u8>>;
 
+	/// A random (version 4) UUID, for new ids in the private data.
+	async fn random_uuid(&self) -> Result<uuid::Uuid> {
+		let bytes: [u8; 16] = self.random(16).await?.try_into().map_err(|_| {
+			CryptoError::Failed("random returned the wrong length".into())
+		})?;
+		Ok(uuid::Builder::from_random_bytes(bytes).into_uuid())
+	}
+
 	/// HKDF with hash, 32 bytes of output.
 	async fn hkdf(
 		&self,
