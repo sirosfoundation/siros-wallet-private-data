@@ -52,6 +52,12 @@ impl From<Vec<PasskeyRecord>> for PasskeyRecords {
 	}
 }
 
+impl FromIterator<PasskeyRecord> for PasskeyRecords {
+	fn from_iter<T: IntoIterator<Item = PasskeyRecord>>(iter: T) -> Self {
+		Self(iter.into_iter().collect())
+	}
+}
+
 /// One passkey's keys, as a step lists it by hash.
 /// A passkey that stays trusted keeps the same record in every later step,
 /// and re-registering a passkey makes a new record under the same

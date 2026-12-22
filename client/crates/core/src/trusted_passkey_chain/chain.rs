@@ -221,14 +221,9 @@ pub async fn load_chain<C: Crypto>(
 	remembered: Option<Hash>,
 ) -> Result<Chain> {
 	// 1. where did current passkey join?
-	let join_step = find_join_step(
-		crypto,
-		&steps,
-		&passkey_records,
-		current_id,
-		current_key,
-	)
-	.await?;
+	let join_step =
+		find_join_step(crypto, &steps, &passkey_records, current_id, current_key)
+			.await?;
 	// 2. start chain from that step
 	let past_steps = steps[..join_step].to_vec();
 	let current_step = steps[join_step].clone();
@@ -322,8 +317,12 @@ pub async fn create_next_step_adding_passkey<C: Crypto>(
 	// validate new step
 	let mut records = chain.passkey_records.clone();
 	records.push(record.clone());
-	check_new_step(crypto, last_step, &ParsedStep::parse(step.clone(), &records)?)
-		.await?;
+	check_new_step(
+		crypto,
+		last_step,
+		&ParsedStep::parse(step.clone(), &records)?,
+	)
+	.await?;
 
 	Ok((step, record))
 }
