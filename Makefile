@@ -1,4 +1,4 @@
-.PHONY: test test-client test-server lint-server test-fuzz build-client changeset prerelease-enter prerelease-exit version tag format lint
+.PHONY: test test-client test-server test-server-fuzz build-client changeset prerelease-enter prerelease-exit version tag format lint
 
 test: test-client test-server
 

@@ -1,4 +1,4 @@
-.PHONY: build build-web test format
+.PHONY: build build-web test format lint
 
 build: build-web
 
@@ -16,3 +16,7 @@ test:
 
 format:
 	cargo fmt
+
+lint:
+	cargo fmt --check
+	cargo clippy --workspace --all-targets -- -D warnings
