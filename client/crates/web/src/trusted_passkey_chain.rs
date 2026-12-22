@@ -2,9 +2,10 @@ use js_sys::Uint8Array;
 use siros_wallet_private_data::cose::keys::Key;
 use siros_wallet_private_data::hash::Hash;
 use siros_wallet_private_data::trusted_passkey_chain::{
-	Chain, ChainSigner, Error, PackedStep, Passkey, Unlocked, create_chain,
-	create_next_step_adding_passkey, create_next_step_removing_passkey,
-	load_chain, reload_chain, unlock_passkey, unverified_passkeys,
+	Chain, ChainSigner, Error, PackedStep, Passkey, PasskeyRecord,
+	PasskeyRecords, Unlocked, create_chain, create_next_step_adding_passkey,
+	create_next_step_removing_passkey, load_chain, reload_chain, unlock_passkey,
+	unverified_passkeys,
 };
 use wasm_bindgen::prelude::*;
 
@@ -51,7 +52,7 @@ impl TrustedPasskeyChain {
 				.await
 				.map_err(js_error)?;
 
-		let (chain, _) =
+		let (chain, _, _) =
 			create_chain(&crypto, passkey.clone(), unlocked.signer().clone())
 				.await
 				.map_err(js_error)?;
@@ -68,6 +69,7 @@ impl TrustedPasskeyChain {
 	/// Loads a passkey trust chain from steps and keys
 	pub async fn load(
 		steps: JsValue,
+		#[wasm_bindgen(js_name = passkeyRecords)] passkey_records: JsValue,
 		#[wasm_bindgen(js_name = credentialId)] credential_id: Vec<u8>,
 		#[wasm_bindgen(js_name = prfOutput)] prf_output: Vec<u8>,
 		remembered: Option<Vec<u8>>,
@@ -80,19 +82,27 @@ impl TrustedPasskeyChain {
 			.collect::<Result<Vec<_>, _>>()
 			.map_err(js_error)?;
 
+		let passkey_records = parse_passkey_records(&passkey_records);
+
 		let remembered = remembered
 			.map(|bytes| Hash::from_bytes(&bytes))
 			.transpose()
 			.map_err(|_| js_error(Error::InvalidInput("invalid remembered hash")))?;
 
-		let (current_passkey, unlocked) =
-			unlock_passkey(&crypto, &packed_steps, &credential_id, &prf_output)
-				.await
-				.map_err(js_error)?;
+		let (current_passkey, unlocked) = unlock_passkey(
+			&crypto,
+			&packed_steps,
+			&passkey_records,
+			&credential_id,
+			&prf_output,
+		)
+		.await
+		.map_err(js_error)?;
 
 		let chain = load_chain(
 			&crypto,
 			packed_steps,
+			passkey_records,
 			&credential_id,
 			current_passkey.chain_signing_key(),
 			remembered,
@@ -113,6 +123,7 @@ impl TrustedPasskeyChain {
 	/// at the last login. The result can't sign or change the chain.
 	pub async fn reload(
 		steps: JsValue,
+		#[wasm_bindgen(js_name = passkeyRecords)] passkey_records: JsValue,
 		#[wasm_bindgen(js_name = credentialId)] credential_id: Vec<u8>,
 		remembered: Vec<u8>,
 	) -> Result<Self, JsValue> {
@@ -126,9 +137,17 @@ impl TrustedPasskeyChain {
 		let remembered = Hash::from_bytes(&remembered)
 			.map_err(|_| js_error(Error::InvalidInput("invalid remembered hash")))?;
 
-		let chain = reload_chain(&crypto, packed_steps, &credential_id, remembered)
-			.await
-			.map_err(js_error)?;
+		let passkey_records = parse_passkey_records(&passkey_records);
+
+		let chain = reload_chain(
+			&crypto,
+			packed_steps,
+			passkey_records,
+			&credential_id,
+			remembered,
+		)
+		.await
+		.map_err(js_error)?;
 
 		Ok(Self {
 			inner: chain,
@@ -150,11 +169,17 @@ impl TrustedPasskeyChain {
 	}
 
 	/// Appends a new step to the chain
-	pub async fn append(&mut self, step: Vec<u8>) -> Result<(), JsValue> {
+	pub async fn append(
+		&mut self,
+		step: Vec<u8>,
+		#[wasm_bindgen(js_name = newPasskeyRecords)] new_passkey_records: JsValue,
+	) -> Result<(), JsValue> {
 		let packed_step = PackedStep::from_bytes(&step).map_err(js_error)?;
+		let new_passkey_records = parse_passkey_records(&new_passkey_records);
+
 		self
 			.inner
-			.append(&self.crypto, packed_step)
+			.append(&self.crypto, packed_step, new_passkey_records)
 			.await
 			.map_err(js_error)
 	}
@@ -182,13 +207,16 @@ impl TrustedPasskeyChain {
 	#[wasm_bindgen(js_name = unverifiedPasskeys)]
 	pub fn unverified_passkeys(
 		steps: JsValue,
+		#[wasm_bindgen(js_name = passkeyRecords)] passkey_records: JsValue,
 	) -> Result<Vec<UnverifiedPasskey>, JsValue> {
 		let packed_steps: Vec<PackedStep> = byte_arrays(&steps)
 			.iter()
 			.filter_map(|b| PackedStep::from_bytes(b).ok())
 			.collect();
 
-		let unverified_passkeys = unverified_passkeys(&packed_steps)
+		let passkey_records = parse_passkey_records(&passkey_records);
+
+		let unverified_passkeys = unverified_passkeys(&packed_steps, &passkey_records)
 			.into_iter()
 			.map(|p| UnverifiedPasskey {
 				credential_id: p.credential_id,
@@ -226,22 +254,35 @@ impl TrustedPasskeyChain {
 		Ok(steps)
 	}
 
-	/// Creates the next step with a new passkey.
-	/// Does not append it to the chain.
+	/// Returns the passkey records the steps list, to store next to the
+	/// steps. After `create`, upload them with the first step.
+	#[wasm_bindgen(js_name = passkeyRecords)]
+	pub fn passkey_records(&self) -> Vec<Uint8Array> {
+		self
+			.inner
+			.passkey_records()
+			.iter()
+			.map(|r| Uint8Array::from(r.to_bytes().as_slice()))
+			.collect()
+	}
+
+	/// Creates the next step with a new passkey, and the new passkey's
+	/// record. Does not append them to the chain: upload both, then pass them
+	/// to `append`.
 	#[wasm_bindgen(js_name = createNextStepAddingPasskey)]
 	pub async fn create_next_step_adding_passkey(
 		&self,
 		#[wasm_bindgen(js_name = credentialId)] credential_id: Vec<u8>,
 		#[wasm_bindgen(js_name = prfInput)] prf_input: Vec<u8>,
 		#[wasm_bindgen(js_name = prfOutput)] prf_output: Vec<u8>,
-	) -> Result<Uint8Array, JsValue> {
+	) -> Result<NewStep, JsValue> {
 		let existing_signer = self.chain_signer()?.clone();
 		let (passkey, unlocked) =
 			Passkey::new(&self.crypto, credential_id, prf_input, &prf_output)
 				.await
 				.map_err(js_error)?;
 
-		let step = create_next_step_adding_passkey(
+		let (step, new_passkey_record) = create_next_step_adding_passkey(
 			&self.crypto,
 			&self.inner,
 			passkey,
@@ -251,9 +292,10 @@ impl TrustedPasskeyChain {
 		.await
 		.map_err(js_error)?;
 
-		Ok(Uint8Array::from(
-			step.to_bytes().map_err(js_error)?.as_slice(),
-		))
+		Ok(NewStep {
+			step: step.to_bytes().map_err(js_error)?,
+			passkey_record: new_passkey_record.to_bytes(),
+		})
 	}
 
 	/// Creates the next step removing a passkey.
@@ -315,4 +357,23 @@ pub struct UnverifiedPasskey {
 	pub credential_id: Vec<u8>,
 	#[wasm_bindgen(readonly, js_name = prfInput)]
 	pub prf_input: Vec<u8>,
+}
+
+/// A step adding a passkey, and that passkey's record.
+#[wasm_bindgen(getter_with_clone)]
+pub struct NewStep {
+	#[wasm_bindgen(readonly)]
+	pub step: Vec<u8>,
+	#[wasm_bindgen(readonly, js_name = passkeyRecord)]
+	pub passkey_record: Vec<u8>,
+}
+
+/// Records come from the backend, so ones that can't be read are skipped:
+/// only a record whose bytes match a hash a signed step lists is ever used.
+fn parse_passkey_records(value: &JsValue) -> PasskeyRecords {
+	byte_arrays(value)
+		.iter()
+		.filter_map(|b| PasskeyRecord::from_bytes(b).ok())
+		.collect::<Vec<_>>()
+		.into()
 }
