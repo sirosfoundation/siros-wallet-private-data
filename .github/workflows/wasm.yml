@@ -1,0 +1,35 @@
+name: Wasm size
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # Gzipped size budget for the web wasm, in KB.
+  BUDGET_KB: 300
+
+jobs:
+  size:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+      - run: make build-client
+      - name: Check size
+        run: |
+          bytes=$(gzip -9 -c client/crates/web/dist/siros_wallet_private_data_web_bg.wasm | wc -c)
+          kb=$(( (bytes + 1023) / 1024 ))
+          echo "Gzipped wasm: $kb KB (budget $BUDGET_KB KB)" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$kb" -gt "$BUDGET_KB" ]; then
+            echo "::error::Gzipped wasm is $kb KB, over the $BUDGET_KB KB budget"
+            exit 1
+          fi

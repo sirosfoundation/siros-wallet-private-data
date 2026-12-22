@@ -1,5 +1,9 @@
 # SIROS Wallet Private Data
 
+[![Test](https://github.com/sirosfoundation/siros-wallet-private-data/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/sirosfoundation/siros-wallet-private-data/actions/workflows/test.yml)
+[![Lint](https://github.com/sirosfoundation/siros-wallet-private-data/actions/workflows/lint.yml/badge.svg?branch=main)](https://github.com/sirosfoundation/siros-wallet-private-data/actions/workflows/lint.yml)
+[![Wasm size](https://github.com/sirosfoundation/siros-wallet-private-data/actions/workflows/wasm.yml/badge.svg?branch=main)](https://github.com/sirosfoundation/siros-wallet-private-data/actions/workflows/wasm.yml)
+
 A new architecture for wallet private data management, with the goal
 of replacing the current monolith blob and privatedata-spec.
 
