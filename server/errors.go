@@ -31,6 +31,14 @@ var (
 	ErrStepNewPasskeyNotSigned = errors.New("new passkey not signed")
 )
 
+// Passkey record client errors
+var (
+	ErrPasskeyRecordTooLarge   = errors.New("passkey record too large")
+	ErrPasskeyRecordUnreadable = errors.New("passkey record cant be read")
+	ErrPasskeyRecordMissing    = errors.New("step lists a passkey record that wasn't given")
+	ErrPasskeyRecordNotListed  = errors.New("passkey record isn't listed by the step")
+)
+
 // Session permit client errors
 var (
 	ErrPermitTooLarge           = errors.New("permit too large")
@@ -59,11 +67,12 @@ var (
 
 // Server errors
 var (
-	ErrStoredStepCorrupt   = errors.New("stored step corrupt")
-	ErrCouldntGetSteps     = errors.New("couldn't get steps")
-	ErrCouldntGetPermits   = errors.New("couldn't get permits")
-	ErrCouldntStorePermit  = errors.New("couldn't store permit")
-	ErrCouldntDeletePermit = errors.New("couldn't delete permit")
+	ErrStoredStepCorrupt          = errors.New("stored step corrupt")
+	ErrCouldntGetSteps            = errors.New("couldn't get steps")
+	ErrCouldntGetPasskeyRecords   = errors.New("couldn't get passkey records")
+	ErrCouldntGetPermits          = errors.New("couldn't get permits")
+	ErrCouldntStorePermit         = errors.New("couldn't store permit")
+	ErrCouldntDeletePermit        = errors.New("couldn't delete permit")
 )
 
 // What a client gets back for each error: a status and a fixed code to match on.
@@ -91,6 +100,10 @@ var errorResponses = []struct {
 	{ErrStepUnknownSigner, http.StatusBadRequest, "step_unknown_signer"},
 	{ErrStepNewPasskeyNotSigned, http.StatusBadRequest, "step_new_passkey_not_signed"},
 	{ErrStepUnsupportedVersion, http.StatusBadRequest, "step_unsupported_version"},
+	{ErrPasskeyRecordTooLarge, http.StatusRequestEntityTooLarge, "passkey_record_too_large"},
+	{ErrPasskeyRecordUnreadable, http.StatusBadRequest, "passkey_record_unreadable"},
+	{ErrPasskeyRecordMissing, http.StatusBadRequest, "passkey_record_missing"},
+	{ErrPasskeyRecordNotListed, http.StatusBadRequest, "passkey_record_not_listed"},
 	{ErrPermitTooLarge, http.StatusRequestEntityTooLarge, "permit_too_large"},
 	{ErrPermitUnmarshal, http.StatusBadRequest, "permit_unreadable"},
 	{ErrPermitDataUnmarshal, http.StatusBadRequest, "permit_data_unreadable"},

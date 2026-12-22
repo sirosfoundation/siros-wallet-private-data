@@ -13,12 +13,18 @@ import (
 
 const ChainStepSizeLimit = 64 << 10
 
+const PasskeyRecordSizeLimit = 16 << 10
+
 type TrustedPasskeyChainStorage interface {
 	// Steps returns the account's steps, oldest first.
 	Steps(ctx context.Context, account string) ([][]byte, error)
-	// Append saves step n only if n is next, otherwise returns [ErrStepNotNext].
-	// Must never return nil before durably storing the step.
-	Append(ctx context.Context, account string, n int, step []byte) error
+	// PasskeyRecords returns every passkey record stored for the account, in
+	// any order.
+	PasskeyRecords(ctx context.Context, account string) ([][]byte, error)
+	// Append saves step n and the passkey records it adds, all or nothing,
+	// only if n is next, otherwise returns [ErrStepNotNext].
+	// Must never return nil before durably storing them.
+	Append(ctx context.Context, account string, n int, step []byte, records [][]byte) error
 }
 
 type TrustedPasskeyChain struct {
@@ -46,15 +52,35 @@ func (c *TrustedPasskeyChain) Steps(
 	return c.storage.Steps(ctx, account)
 }
 
+// PasskeyRecords returns the records the account's steps list. Clients load
+// the chain from the steps and these together.
+func (c *TrustedPasskeyChain) PasskeyRecords(
+	ctx context.Context,
+	account string,
+) ([][]byte, error) {
+	return c.storage.PasskeyRecords(ctx, account)
+}
+
+// Append checks step against the account's chain and saves it, with the
+// passkey records it adds. records may also hold records already stored;
+// those aren't stored again.
 func (c *TrustedPasskeyChain) Append(
 	ctx context.Context,
 	account string,
 	step []byte,
+	records [][]byte,
 ) error {
 	// Make sure it isn't too large
 	if len(step) > ChainStepSizeLimit {
 		c.logger.Debug("step too large")
 		return ErrStepTooLarge
+	}
+
+	for _, record := range records {
+		if len(record) > PasskeyRecordSizeLimit {
+			c.logger.Debug("passkey record too large")
+			return ErrPasskeyRecordTooLarge
+		}
 	}
 
 	// Should be able to unmarshal
@@ -117,16 +143,41 @@ func (c *TrustedPasskeyChain) Append(
 
 	c.logger.Debug("body parsed")
 
-	// parse step passkeys
-	passkeys, err := ParseStepPasskeys(parsedBody)
-	if err != nil {
-		c.logger.Debug("bad passkey in body", "err", err)
-		return ErrStepBodyUnmarshal
+	// refuse an empty passkey list
+	if len(parsedBody.PasskeyRecords) == 0 {
+		return ErrStepNoPasskeys
 	}
 
-	// refuse an empty passkey list
-	if len(passkeys) == 0 {
-		return ErrStepNoPasskeys
+	// every given record must be one the step lists, so nothing stray is
+	// stored
+	for _, record := range records {
+		if findRecord(parsedBody.PasskeyRecords, record) < 0 {
+			c.logger.Debug("passkey record not listed")
+			return ErrPasskeyRecordNotListed
+		}
+	}
+
+	// Get previous steps for prev check
+	prevSteps, err := c.storage.Steps(ctx, account)
+	if err != nil {
+		c.logger.Debug("couldn't get steps", "err", err)
+		return fmt.Errorf("%w: %w", ErrCouldntGetSteps, err)
+	}
+
+	storedRecords, err := c.storage.PasskeyRecords(ctx, account)
+	if err != nil {
+		c.logger.Debug("couldn't get passkey records", "err", err)
+		return fmt.Errorf("%w: %w", ErrCouldntGetPasskeyRecords, err)
+	}
+
+	// resolve the step's passkeys from the stored records and the new ones
+	passkeys, err := resolvePasskeys(
+		parsedBody.PasskeyRecords,
+		append(append([][]byte{}, storedRecords...), records...),
+	)
+	if err != nil {
+		c.logger.Debug("bad passkey record", "err", err)
+		return err
 	}
 
 	// refuse two passkeys with the same CredentialID
@@ -136,13 +187,6 @@ func (c *TrustedPasskeyChain) Append(
 			return ErrStepDuplicatePasskey
 		}
 		seen[string(key.CredentialID)] = true
-	}
-
-	// Get previous steps for prev check
-	prevSteps, err := c.storage.Steps(ctx, account)
-	if err != nil {
-		c.logger.Debug("couldn't get steps", "err", err)
-		return fmt.Errorf("%w: %w", ErrCouldntGetSteps, err)
 	}
 
 	// Number of previous steps
@@ -240,14 +284,14 @@ func (c *TrustedPasskeyChain) Append(
 			return ErrStoredStepCorrupt
 		}
 
-		// parse step passkeys
-		prevKeys, err := ParseStepPasskeys(prevBody)
+		// the previous step's passkeys come from the stored records only
+		prevKeys, err := resolvePasskeys(prevBody.PasskeyRecords, storedRecords)
 		if err != nil {
-			c.logger.Debug("bad passkey in body", "err", err)
+			c.logger.Debug("bad passkey record in stored step", "err", err)
 			return ErrStoredStepCorrupt
 		}
 
-		// a passkey in both steps must have the same Raw bytes
+		// a passkey in both steps must keep the same record
 		for _, key := range prevKeys {
 			for _, k := range passkeys {
 				if bytes.Equal(key.CredentialID, k.CredentialID) && !bytes.Equal(key.Raw, k.Raw) {
@@ -314,19 +358,27 @@ func (c *TrustedPasskeyChain) Append(
 
 	c.logger.Debug("step validated, saving...")
 
+	// only store records the account doesn't already have
+	var newRecords [][]byte
+	for _, record := range records {
+		if !containsBytes(storedRecords, record) && !containsBytes(newRecords, record) {
+			newRecords = append(newRecords, record)
+		}
+	}
+
 	// After those checks pass, call storage.Append.
-	return c.storage.Append(ctx, account, n, step)
+	return c.storage.Append(ctx, account, n, step, newRecords)
 }
 
 type ParsedStepBody struct {
-	Prev     *Hash             `cbor:"prev" json:"prev"`
-	Passkeys []cbor.RawMessage `cbor:"passkeys" json:"passkeys"`
+	Prev           *Hash  `cbor:"prev" json:"prev"`
+	PasskeyRecords []Hash `cbor:"passkey_records" json:"passkey_records"`
 }
 
 type StepPasskey struct {
 	CredentialID    []byte
 	ChainSigningKey SigningKey
-	Raw             cbor.RawMessage // to spot a changed passkey
+	Raw             []byte // the record's bytes, to spot a changed passkey
 }
 
 // rawPasskey is a passkey entry as it is in the CBOR. Every field the client
@@ -348,38 +400,118 @@ var passkeyDecMode, _ = cbor.DecOptions{
 	IndefLength: cbor.IndefLengthForbidden,
 }.DecMode()
 
-// errMissingField is returned by ParseStepPasskeys for an incomplete entry.
-var errMissingField = errors.New("passkey entry is missing a field")
+// errMissingField is returned by ParsePasskeyRecord for an incomplete record.
+var errMissingField = errors.New("passkey record is missing a field")
 
-func ParseStepPasskeys(body ParsedStepBody) ([]StepPasskey, error) {
+// ParsePasskeyRecord reads one passkey record. Fields this version doesn't
+// know are ignored, so later versions can add some.
+func ParsePasskeyRecord(record []byte) (StepPasskey, error) {
+	var raw rawPasskey
+	if err := passkeyDecMode.Unmarshal(record, &raw); err != nil {
+		return StepPasskey{}, fmt.Errorf("%w: %w", ErrPasskeyRecordUnreadable, err)
+	}
+
+	if raw.CredentialID == nil || raw.PrfInput == nil || raw.HkdfInput == nil ||
+		raw.ChainSigningPrivateKeyEncrypted == nil || raw.RecipientPrivateKeyEncrypted == nil {
+		return StepPasskey{}, fmt.Errorf("%w: %w", ErrPasskeyRecordUnreadable, errMissingField)
+	}
+
+	signingKey, err := ParseSigningKey(raw.ChainSigningKey)
+	if err != nil {
+		return StepPasskey{}, fmt.Errorf("%w: %w", ErrPasskeyRecordUnreadable, err)
+	}
+
+	if _, err := ParseRecipientKey(raw.RecipientKey); err != nil {
+		return StepPasskey{}, fmt.Errorf("%w: %w", ErrPasskeyRecordUnreadable, err)
+	}
+
+	return StepPasskey{
+		CredentialID:    *raw.CredentialID,
+		ChainSigningKey: signingKey,
+		Raw:             record,
+	}, nil
+}
+
+// resolvePasskeys finds the record each hash names among records, and reads
+// it. A step is signed over the hashes, so only a record whose bytes match
+// is used.
+func resolvePasskeys(hashes []Hash, records [][]byte) ([]StepPasskey, error) {
 	var keys []StepPasskey
-	for _, pk := range body.Passkeys {
-		var raw rawPasskey
-		if err := passkeyDecMode.Unmarshal(pk, &raw); err != nil {
-			return nil, err
+	for _, hash := range hashes {
+		var found []byte
+		for _, record := range records {
+			if hash.Matches(record) {
+				found = record
+				break
+			}
+		}
+		if found == nil {
+			return nil, ErrPasskeyRecordMissing
 		}
 
-		if raw.CredentialID == nil || raw.PrfInput == nil || raw.HkdfInput == nil ||
-			raw.ChainSigningPrivateKeyEncrypted == nil || raw.RecipientPrivateKeyEncrypted == nil {
-			return nil, errMissingField
-		}
-
-		signingKey, err := ParseSigningKey(raw.ChainSigningKey)
+		key, err := ParsePasskeyRecord(found)
 		if err != nil {
 			return nil, err
 		}
-
-		if _, err := ParseRecipientKey(raw.RecipientKey); err != nil {
-			return nil, err
-		}
-
-		keys = append(keys, StepPasskey{
-			CredentialID:    *raw.CredentialID,
-			ChainSigningKey: signingKey,
-			Raw:             pk,
-		})
+		keys = append(keys, key)
 	}
 	return keys, nil
+}
+
+// findRecord returns the index of the hash in hashes that names record, or
+// -1.
+func findRecord(hashes []Hash, record []byte) int {
+	for i, hash := range hashes {
+		if hash.Matches(record) {
+			return i
+		}
+	}
+	return -1
+}
+
+func containsBytes(list [][]byte, b []byte) bool {
+	for _, item := range list {
+		if bytes.Equal(item, b) {
+			return true
+		}
+	}
+	return false
+}
+
+// headPasskeys returns the passkeys the account's last step lists, or nil
+// if it has no steps.
+func (c *TrustedPasskeyChain) headPasskeys(
+	ctx context.Context,
+	account string,
+) ([]StepPasskey, error) {
+	steps, err := c.storage.Steps(ctx, account)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCouldntGetSteps, err)
+	}
+	if len(steps) == 0 {
+		return nil, nil
+	}
+
+	records, err := c.storage.PasskeyRecords(ctx, account)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCouldntGetPasskeyRecords, err)
+	}
+
+	var lastStep cose.SignMessage
+	if err := cbor.Unmarshal(steps[len(steps)-1], &lastStep); err != nil {
+		return nil, ErrStoredStepCorrupt
+	}
+
+	var body ParsedStepBody
+	if err := cbor.Unmarshal(lastStep.Payload, &body); err != nil {
+		return nil, ErrStoredStepCorrupt
+	}
+
+	passkeys, err := resolvePasskeys(body.PasskeyRecords, records)
+	if err != nil {
+		return nil, ErrStoredStepCorrupt
+	}
+	return passkeys, nil
 }
 
 // what a step's hash covers (protected header, body)

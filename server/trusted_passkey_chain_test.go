@@ -53,7 +53,7 @@ func TestAppendAcceptsFirstStep(t *testing.T) {
 	chain, storage := chainWith()
 	first := firstStep(t)
 
-	if err := chain.Append(t.Context(), account, first); err != nil {
+	if err := chain.Append(t.Context(), account, first, recordsOf(first)); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 	assertStored(t, storage, account, first)
@@ -75,7 +75,7 @@ func TestAppendAcceptsPrevWithEitherAlgorithm(t *testing.T) {
 			prev := mustHashOf(t, alg, hashInput(t, first))
 			second := signedStep(t, bodyBytes(t, prev, owner()), owner().signer())
 
-			if err := chain.Append(t.Context(), account, second); err != nil {
+			if err := chain.Append(t.Context(), account, second, recordsOf(second)); err != nil {
 				t.Fatalf("Append: %v", err)
 			}
 			assertStored(t, storage, account, first, second)
@@ -101,14 +101,14 @@ func TestAppendAcceptsStepAtSizeLimit(t *testing.T) {
 	chain, storage := chainWith()
 	step := stepOfSize(t, ChainStepSizeLimit)
 
-	if err := chain.Append(t.Context(), account, step); err != nil {
+	if err := chain.Append(t.Context(), account, step, recordsOf(step)); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 	assertStored(t, storage, account, step)
 }
 
 // The client ignores passkey fields it doesn't know, so later versions can add
-// some.
+// some. The record is stored as it came.
 func TestAppendAcceptsUnknownPasskeyFields(t *testing.T) {
 	chain, storage := chainWith()
 	p := newTestPasskey("p").with(func(e map[string]any) {
@@ -116,10 +116,11 @@ func TestAppendAcceptsUnknownPasskeyFields(t *testing.T) {
 	})
 	step := signedStep(t, bodyBytes(t, nil, p), p.signer())
 
-	if err := chain.Append(t.Context(), account, step); err != nil {
+	if err := chain.Append(t.Context(), account, step, recordsOf(step)); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 	assertStored(t, storage, account, step)
+	assertStoredRecords(t, storage, account, p.entry)
 }
 
 func TestAppendRejectsInvalidSteps(t *testing.T) {
@@ -296,28 +297,37 @@ func TestAppendRejectsInvalidSteps(t *testing.T) {
 			step: signedStep(t, rawMap(t,
 				"prev", nil,
 				"prev", nil,
-				"passkeys", []any{owner().entry},
+				"passkey_records", []any{owner().recordHash()},
 			), owner().signer()),
 			want: ErrStepBodyUnmarshal,
 		},
 		{
-			name: "passkeys is not a list",
+			name: "passkey_records is not a list",
 			step: signedStep(t, bodyWith(t, nil, func(b map[string]any) {
-				b["passkeys"] = "nope"
+				b["passkey_records"] = "nope"
 			}), owner().signer()),
 			want: ErrStepBodyUnmarshal,
 		},
 		{
-			name: "passkey entry is not a map",
+			name: "passkey record listed by something that isn't a hash",
 			step: signedStep(t, bodyWith(t, nil, func(b map[string]any) {
-				b["passkeys"] = []any{42}
+				b["passkey_records"] = []any{42}
+			}), owner().signer()),
+			want: ErrStepBodyUnmarshal,
+		},
+		// The old body, with the passkeys themselves, is refused like any
+		// other unknown field.
+		{
+			name: "passkeys listed in the body",
+			step: signedStep(t, bodyWith(t, nil, func(b map[string]any) {
+				b["passkeys"] = []any{owner().entry}
 			}), owner().signer()),
 			want: ErrStepBodyUnmarshal,
 		},
 		{
-			name: "no passkeys field",
+			name: "no passkey_records field",
 			step: signedStep(t, bodyWith(t, nil, func(b map[string]any) {
-				delete(b, "passkeys")
+				delete(b, "passkey_records")
 			}), owner().signer()),
 			want: ErrStepNoPasskeys,
 		},
@@ -445,7 +455,7 @@ func TestAppendRejectsInvalidSteps(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			chain, storage := chainWith(tc.existing...)
 
-			err := chain.Append(t.Context(), account, tc.step)
+			err := chain.Append(t.Context(), account, tc.step, recordsOf(tc.step))
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("got %v, want %v", err, tc.want)
 			}
@@ -512,16 +522,16 @@ func TestAppendRejectsAPasskeyWithABadKey(t *testing.T) {
 			})
 			step := signedStep(t, bodyBytes(t, nil, listed), p.signer())
 
-			err := chain.Append(t.Context(), account, step)
-			if !errors.Is(err, ErrStepBodyUnmarshal) {
-				t.Fatalf("got %v, want %v", err, ErrStepBodyUnmarshal)
+			err := chain.Append(t.Context(), account, step, recordsOf(step))
+			if !errors.Is(err, ErrPasskeyRecordUnreadable) {
+				t.Fatalf("got %v, want %v", err, ErrPasskeyRecordUnreadable)
 			}
 			assertStored(t, storage, account)
 		})
 	}
 }
 
-// The client refuses an entry missing any of its fields, or with one written
+// The client refuses a record missing any of its fields, or with one written
 // twice, so a step every client would reject isn't stored.
 func TestAppendRejectsAnIncompletePasskeyEntry(t *testing.T) {
 	p := owner()
@@ -569,12 +579,12 @@ func TestAppendRejectsAnIncompletePasskeyEntry(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			chain, storage := chainWith()
 			listed := *p
-			listed.entry = tc.entry
+			listed.entry = register(tc.entry)
 			step := signedStep(t, bodyBytes(t, nil, &listed), p.signer())
 
-			err := chain.Append(t.Context(), account, step)
-			if !errors.Is(err, ErrStepBodyUnmarshal) {
-				t.Fatalf("got %v, want %v", err, ErrStepBodyUnmarshal)
+			err := chain.Append(t.Context(), account, step, recordsOf(step))
+			if !errors.Is(err, ErrPasskeyRecordUnreadable) {
+				t.Fatalf("got %v, want %v", err, ErrPasskeyRecordUnreadable)
 			}
 			assertStored(t, storage, account)
 		})
@@ -590,10 +600,116 @@ func TestAppendAcceptsEmptyPasskeyByteFields(t *testing.T) {
 	})
 	step := signedStep(t, bodyBytes(t, nil, p), p.signer())
 
-	if err := chain.Append(t.Context(), account, step); err != nil {
+	if err := chain.Append(t.Context(), account, step, recordsOf(step)); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 	assertStored(t, storage, account, step)
+}
+
+// A passkey that stays trusted keeps its record, so the account stores one
+// record per passkey, however many steps list it.
+func TestAppendStoresEachRecordOnce(t *testing.T) {
+	chain, storage := chainWith()
+	alice := newTestPasskey("alice")
+	bob := newTestPasskey("bob")
+	first := chainOf(t, alice)
+	addBob := signedStep(t, linked(t, first, alice, bob), alice.signer(), bob.signer())
+	dropBob := signedStep(t, linked(t, addBob, alice), alice.signer())
+
+	mustAppend(t, chain, account, first, addBob, dropBob)
+
+	assertStored(t, storage, account, first, addBob, dropBob)
+	assertStoredRecords(t, storage, account, alice.entry, bob.entry)
+}
+
+func TestAppendRejectsAStepWhoseRecordIsMissing(t *testing.T) {
+	alice := newTestPasskey("alice")
+	bob := newTestPasskey("bob")
+	first := chainOf(t, alice)
+	addBob := signedStep(t, linked(t, first, alice, bob), alice.signer(), bob.signer())
+	chain, storage := chainWith(first)
+
+	err := chain.Append(t.Context(), account, addBob, nil)
+
+	if !errors.Is(err, ErrPasskeyRecordMissing) {
+		t.Fatalf("got %v, want %v", err, ErrPasskeyRecordMissing)
+	}
+	assertStored(t, storage, account, first)
+	assertStoredRecords(t, storage, account, alice.entry)
+}
+
+// The step is signed over the hashes, so a record under the same credential
+// ID but with other bytes isn't the one it lists.
+func TestAppendRejectsARecordThatDoesntMatchTheListedHash(t *testing.T) {
+	alice := newTestPasskey("alice")
+	bob := newTestPasskey("bob")
+	impostor := newTestPasskey("bob")
+	first := chainOf(t, alice)
+	addBob := signedStep(t, linked(t, first, alice, bob), alice.signer(), bob.signer())
+	chain, storage := chainWith(first)
+
+	err := chain.Append(t.Context(), account, addBob, [][]byte{impostor.entry})
+
+	if !errors.Is(err, ErrPasskeyRecordNotListed) {
+		t.Fatalf("got %v, want %v", err, ErrPasskeyRecordNotListed)
+	}
+	assertStored(t, storage, account, first)
+	assertStoredRecords(t, storage, account, alice.entry)
+}
+
+// Only records a step lists are stored, so nothing stray piles up.
+func TestAppendRejectsARecordTheStepDoesntList(t *testing.T) {
+	chain, storage := chainWith()
+	first := firstStep(t)
+	stray := newTestPasskey("stray")
+
+	err := chain.Append(t.Context(), account, first, append(recordsOf(first), stray.entry))
+
+	if !errors.Is(err, ErrPasskeyRecordNotListed) {
+		t.Fatalf("got %v, want %v", err, ErrPasskeyRecordNotListed)
+	}
+	assertStored(t, storage, account)
+	assertStoredRecords(t, storage, account)
+}
+
+func TestAppendRejectsARecordOverTheSizeLimit(t *testing.T) {
+	chain, storage := chainWith()
+	first := firstStep(t)
+
+	err := chain.Append(t.Context(), account, first, [][]byte{make([]byte, PasskeyRecordSizeLimit+1)})
+
+	if !errors.Is(err, ErrPasskeyRecordTooLarge) {
+		t.Fatalf("got %v, want %v", err, ErrPasskeyRecordTooLarge)
+	}
+	assertStored(t, storage, account)
+}
+
+// A retried upload may send records the account already has; they aren't
+// stored twice.
+func TestAppendDoesntStoreARecordTwice(t *testing.T) {
+	first := firstStep(t)
+	chain, storage := chainWith(first)
+	second := nextStep(t, first)
+
+	if err := chain.Append(t.Context(), account, second, recordsOf(second)); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	assertStored(t, storage, account, first, second)
+	assertStoredRecords(t, storage, account, owner().entry)
+}
+
+func TestPasskeyRecordsReturnsTheStoredRecords(t *testing.T) {
+	alice := newTestPasskey("alice")
+	chain, _ := chainWith(chainOf(t, alice))
+
+	records, err := chain.PasskeyRecords(t.Context(), account)
+	if err != nil {
+		t.Fatalf("PasskeyRecords: %v", err)
+	}
+	if len(records) != 1 || !bytes.Equal(records[0], alice.entry) {
+		t.Fatalf("got %d records, want alice's", len(records))
+	}
 }
 
 func TestAppendChecksStepSignatures(t *testing.T) {
@@ -797,7 +913,7 @@ func TestAppendChecksStepSignatures(t *testing.T) {
 			}
 			chain, storage := chainWith(existing...)
 
-			err := chain.Append(t.Context(), account, tc.step)
+			err := chain.Append(t.Context(), account, tc.step, recordsOf(tc.step))
 			if tc.want == nil {
 				if err != nil {
 					t.Fatalf("Append: %v", err)
@@ -837,13 +953,14 @@ func TestAppendKeepsAccountsSeparate(t *testing.T) {
 	alice := linkedSteps(t, 2)
 	mustAppend(t, chain, "alice", alice...)
 
-	err := chain.Append(t.Context(), "bob", nextStep(t, alice[1]))
+	next := nextStep(t, alice[1])
+	err := chain.Append(t.Context(), "bob", next, recordsOf(next))
 	if !errors.Is(err, ErrStepIsFirstWithPrev) {
 		t.Fatalf("got %v, want %v", err, ErrStepIsFirstWithPrev)
 	}
 
 	bob := firstStep(t)
-	if err := chain.Append(t.Context(), "bob", bob); err != nil {
+	if err := chain.Append(t.Context(), "bob", bob, recordsOf(bob)); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 
@@ -855,8 +972,9 @@ func TestAppendReportsStorageReadFailure(t *testing.T) {
 	storageErr := errors.New("disk on fire")
 	storage := &brokenStorage{stepsErr: storageErr}
 	chain := NewTrustedPasskeyChain(storage, slog.New(slog.DiscardHandler))
+	first := firstStep(t)
 
-	err := chain.Append(t.Context(), account, firstStep(t))
+	err := chain.Append(t.Context(), account, first, recordsOf(first))
 	if !errors.Is(err, ErrCouldntGetSteps) || !errors.Is(err, storageErr) {
 		t.Fatalf("got %v, want %v wrapping %v", err, ErrCouldntGetSteps, storageErr)
 	}
@@ -874,10 +992,29 @@ func TestAppendReportsStorageWriteFailure(t *testing.T) {
 		&brokenStorage{appendErr: storageErr},
 		slog.New(slog.DiscardHandler),
 	)
+	first := firstStep(t)
 
-	err := chain.Append(t.Context(), account, firstStep(t))
+	err := chain.Append(t.Context(), account, first, recordsOf(first))
 	if !errors.Is(err, storageErr) {
 		t.Fatalf("got %v, want %v", err, storageErr)
+	}
+	if status := statusOf(err); status != http.StatusInternalServerError {
+		t.Fatalf("got status %d, want 500", status)
+	}
+}
+
+func TestAppendReportsPasskeyRecordReadFailure(t *testing.T) {
+	storageErr := errors.New("disk on fire")
+	storage := &brokenStorage{recordsErr: storageErr}
+	chain := NewTrustedPasskeyChain(storage, slog.New(slog.DiscardHandler))
+	first := firstStep(t)
+
+	err := chain.Append(t.Context(), account, first, recordsOf(first))
+	if !errors.Is(err, ErrCouldntGetPasskeyRecords) || !errors.Is(err, storageErr) {
+		t.Fatalf("got %v, want %v wrapping %v", err, ErrCouldntGetPasskeyRecords, storageErr)
+	}
+	if storage.appendCalls != 0 {
+		t.Fatalf("storage.Append called %d times, want 0", storage.appendCalls)
 	}
 	if status := statusOf(err); status != http.StatusInternalServerError {
 		t.Fatalf("got status %d, want 500", status)
@@ -906,7 +1043,7 @@ func TestAppendReportsCorruptStoredStep(t *testing.T) {
 			chain, storage := chainWith(tc.stored)
 			step := signedStep(t, bodyBytes(t, tc.prev, owner()), owner().signer())
 
-			err := chain.Append(t.Context(), account, step)
+			err := chain.Append(t.Context(), account, step, recordsOf(step))
 			if !errors.Is(err, ErrStoredStepCorrupt) {
 				t.Fatalf("got %v, want %v", err, ErrStoredStepCorrupt)
 			}
@@ -937,7 +1074,7 @@ func TestAppendLetsOnlyOneConcurrentWriterWin(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			errs[i] = chain.Append(t.Context(), account, candidates[i])
+			errs[i] = chain.Append(t.Context(), account, candidates[i], recordsOf(candidates[i]))
 		}()
 	}
 	close(start)
@@ -985,7 +1122,7 @@ func TestAppendNeverForksUnderContention(t *testing.T) {
 					t.Errorf("writer %d: build step: %v", w, err)
 					return
 				}
-				err = chain.Append(t.Context(), account, step)
+				err = chain.Append(t.Context(), account, step, recordsOf(step))
 				if err != nil && statusOf(err) != http.StatusConflict {
 					t.Errorf("writer %d: Append: %v", w, err)
 					return
@@ -1017,7 +1154,7 @@ func TestAppendHandlesManyAccountsConcurrently(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for _, step := range chains[i] {
-				err := chain.Append(t.Context(), fmt.Sprintf("account-%d", i), step)
+				err := chain.Append(t.Context(), fmt.Sprintf("account-%d", i), step, recordsOf(step))
 				if err != nil {
 					t.Errorf("account %d: %v", i, err)
 					return
@@ -1055,10 +1192,15 @@ func TestMapError(t *testing.T) {
 		{ErrStepTooManyNewPasskeys, http.StatusBadRequest, "step_too_many_new_passkeys"},
 		{ErrStepUnknownSigner, http.StatusBadRequest, "step_unknown_signer"},
 		{ErrStepNewPasskeyNotSigned, http.StatusBadRequest, "step_new_passkey_not_signed"},
+		{ErrPasskeyRecordTooLarge, http.StatusRequestEntityTooLarge, "passkey_record_too_large"},
+		{ErrPasskeyRecordUnreadable, http.StatusBadRequest, "passkey_record_unreadable"},
+		{ErrPasskeyRecordMissing, http.StatusBadRequest, "passkey_record_missing"},
+		{ErrPasskeyRecordNotListed, http.StatusBadRequest, "passkey_record_not_listed"},
 		{ErrUnauthorized, http.StatusUnauthorized, "unauthorized"},
 		{ErrMethodNotAllowed, http.StatusMethodNotAllowed, "method_not_allowed"},
 		{ErrStoredStepCorrupt, http.StatusInternalServerError, "internal_error"},
 		{ErrCouldntGetSteps, http.StatusInternalServerError, "internal_error"},
+		{ErrCouldntGetPasskeyRecords, http.StatusInternalServerError, "internal_error"},
 		{errors.New("something unexpected"), http.StatusInternalServerError, "internal_error"},
 		{fmt.Errorf("wrapped: %w", ErrPrevMismatch), http.StatusConflict, "prev_mismatch"},
 		{fmt.Errorf("wrapped: %w", ErrStepUnmarshal), http.StatusBadRequest, "step_unreadable"},
@@ -1140,7 +1282,7 @@ func FuzzAppend(f *testing.F) {
 	f.Fuzz(func(t *testing.T, step []byte) {
 		chain, storage := chainWith(first)
 
-		err := chain.Append(t.Context(), account, step)
+		err := chain.Append(t.Context(), account, step, recordsOf(step))
 		steps := storedSteps(storage, account)
 		if err == nil {
 			if len(steps) != 2 || !bytes.Equal(steps[1], step) {
@@ -1158,8 +1300,9 @@ func FuzzAppend(f *testing.F) {
 }
 
 type memoryStorage struct {
-	mu    sync.Mutex
-	steps map[string][][]byte
+	mu      sync.Mutex
+	steps   map[string][][]byte
+	records map[string][][]byte
 }
 
 func (s *memoryStorage) Steps(_ context.Context, account string) ([][]byte, error) {
@@ -1168,11 +1311,18 @@ func (s *memoryStorage) Steps(_ context.Context, account string) ([][]byte, erro
 	return append([][]byte{}, s.steps[account]...), nil
 }
 
+func (s *memoryStorage) PasskeyRecords(_ context.Context, account string) ([][]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([][]byte{}, s.records[account]...), nil
+}
+
 func (s *memoryStorage) Append(
 	_ context.Context,
 	account string,
 	n int,
 	step []byte,
+	records [][]byte,
 ) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1180,11 +1330,26 @@ func (s *memoryStorage) Append(
 		return ErrStepNotNext
 	}
 	s.steps[account] = append(s.steps[account], bytes.Clone(step))
+	for _, record := range records {
+		s.records[account] = append(s.records[account], bytes.Clone(record))
+	}
 	return nil
+}
+
+// put stores steps as they are, with the records they list, without the
+// chain's checks.
+func (s *memoryStorage) put(account string, steps ...[]byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, step := range steps {
+		s.steps[account] = append(s.steps[account], step)
+		s.records[account] = append(s.records[account], recordsOf(step)...)
+	}
 }
 
 type brokenStorage struct {
 	stepsErr    error
+	recordsErr  error
 	appendErr   error
 	appendCalls int
 }
@@ -1193,16 +1358,18 @@ func (s *brokenStorage) Steps(context.Context, string) ([][]byte, error) {
 	return nil, s.stepsErr
 }
 
-func (s *brokenStorage) Append(context.Context, string, int, []byte) error {
+func (s *brokenStorage) PasskeyRecords(context.Context, string) ([][]byte, error) {
+	return nil, s.recordsErr
+}
+
+func (s *brokenStorage) Append(context.Context, string, int, []byte, [][]byte) error {
 	s.appendCalls++
 	return s.appendErr
 }
 
 func chainWith(existing ...[]byte) (*TrustedPasskeyChain, *memoryStorage) {
-	storage := &memoryStorage{steps: map[string][][]byte{}}
-	if len(existing) > 0 {
-		storage.steps[account] = append([][]byte{}, existing...)
-	}
+	storage := &memoryStorage{steps: map[string][][]byte{}, records: map[string][][]byte{}}
+	storage.put(account, existing...)
 	return NewTrustedPasskeyChain(storage, slog.New(slog.DiscardHandler)), storage
 }
 
@@ -1214,7 +1381,7 @@ func mustAppend(
 ) {
 	t.Helper()
 	for i, step := range steps {
-		if err := chain.Append(t.Context(), account, step); err != nil {
+		if err := chain.Append(t.Context(), account, step, recordsOf(step)); err != nil {
 			t.Fatalf("Append step %d: %v", i, err)
 		}
 	}
@@ -1223,6 +1390,26 @@ func mustAppend(
 func storedSteps(storage *memoryStorage, account string) [][]byte {
 	steps, _ := storage.Steps(context.Background(), account)
 	return steps
+}
+
+// assertStoredRecords checks the account's stored records are exactly want,
+// each once, in any order.
+func assertStoredRecords(
+	t testing.TB,
+	storage *memoryStorage,
+	account string,
+	want ...[]byte,
+) {
+	t.Helper()
+	got, _ := storage.PasskeyRecords(context.Background(), account)
+	if len(got) != len(want) {
+		t.Fatalf("stored %d records, want %d", len(got), len(want))
+	}
+	for i, record := range want {
+		if !containsBytes(got, record) {
+			t.Fatalf("record %d wasn't stored", i)
+		}
+	}
 }
 
 func assertStored(
@@ -1348,13 +1535,52 @@ func bodyWith(t testing.TB, prev any, change func(map[string]any)) []byte {
 	return marshal(t, fields)
 }
 
-// bodyFields are a step body's fields, as the client writes them.
+// bodyFields are a step body's fields, as the client writes them: each
+// passkey listed by the hash of its record.
 func bodyFields(prev any, listed ...*testPasskey) map[string]any {
-	entries := make([]any, len(listed))
+	hashes := make([]any, len(listed))
 	for i, p := range listed {
-		entries[i] = p.entry
+		hashes[i] = p.recordHash()
 	}
-	return map[string]any{"prev": prev, "passkeys": entries}
+	return map[string]any{"prev": prev, "passkey_records": hashes}
+}
+
+// knownRecords holds the record of every test passkey, so recordsOf can find
+// the records a step lists.
+var knownRecords sync.Map
+
+func register(record []byte) []byte {
+	knownRecords.Store(string(record), record)
+	return record
+}
+
+// recordsOf is the records step lists that test passkeys made, as a client
+// would upload them with it. Doesn't take a testing.TB, so goroutines can use
+// it; anything it can't read gives no records.
+func recordsOf(step []byte) [][]byte {
+	var msg cose.SignMessage
+	if err := cbor.Unmarshal(step, &msg); err != nil {
+		return nil
+	}
+	var body struct {
+		PasskeyRecords []Hash `cbor:"passkey_records"`
+	}
+	if err := cbor.Unmarshal(msg.Payload, &body); err != nil {
+		return nil
+	}
+
+	var records [][]byte
+	for _, hash := range body.PasskeyRecords {
+		knownRecords.Range(func(_, value any) bool {
+			record := value.([]byte)
+			if hash.Matches(record) {
+				records = append(records, record)
+				return false
+			}
+			return true
+		})
+	}
+	return records
 }
 
 func stepHash(t testing.TB, step []byte) Hash {
@@ -1581,8 +1807,8 @@ type testPasskey struct {
 	id        []byte
 	key       *ecdsa.PrivateKey
 	recipient *ecdh.PublicKey
-	// entry is encoded once, so it's the same bytes in every step, as the
-	// client's are.
+	// entry is the passkey's record, encoded once, so it's the same bytes
+	// every time a step lists it, as the client's are.
 	entry cbor.RawMessage
 }
 
@@ -1600,7 +1826,7 @@ func newTestPasskey(name string) *testPasskey {
 		panic(err)
 	}
 	p := &testPasskey{id: []byte(name), key: key, recipient: recipient.PublicKey()}
-	p.entry = encode(p.entryFields())
+	p.entry = register(encode(p.entryFields()))
 	return p
 }
 
@@ -1622,8 +1848,13 @@ func (p *testPasskey) with(change func(map[string]any)) *testPasskey {
 	fields := p.entryFields()
 	change(fields)
 	changed := *p
-	changed.entry = encode(fields)
+	changed.entry = register(encode(fields))
 	return &changed
+}
+
+// recordHash is the hash a step lists p by.
+func (p *testPasskey) recordHash() Hash {
+	return NewHash(p.entry)
 }
 
 func (p *testPasskey) signer() stepSigner {

@@ -379,7 +379,7 @@ func TestAddPermitKeepsAccountsSeparate(t *testing.T) {
 	bob := newTestPasskey("bob")
 	permits, storage := permitsWith(chainOf(t, alice))
 	chain := permits.chain.storage.(*memoryStorage)
-	chain.steps["bob-account"] = [][]byte{chainOf(t, bob)}
+	chain.put("bob-account", chainOf(t, bob))
 
 	err := permits.AddPermit(t.Context(), "bob-account", permitFrom(t, alice, nil))
 
@@ -401,6 +401,26 @@ func TestAddPermitReportsChainReadFailure(t *testing.T) {
 
 	if !errors.Is(err, ErrCouldntGetSteps) || !errors.Is(err, storageErr) {
 		t.Fatalf("got %v, want %v wrapping %v", err, ErrCouldntGetSteps, storageErr)
+	}
+	if status, _ := MapError(err); status != http.StatusInternalServerError {
+		t.Fatalf("got status %d, want 500", status)
+	}
+	assertNoPermitsStored(t, storage, account)
+}
+
+func TestAddPermitReportsPasskeyRecordReadFailure(t *testing.T) {
+	alice := newTestPasskey("alice")
+	storageErr := errors.New("disk on fire")
+	chainStorage := &memoryStorage{steps: map[string][][]byte{}, records: map[string][][]byte{}}
+	chainStorage.put(account, chainOf(t, alice))
+	chain := NewTrustedPasskeyChain(&recordsFailing{chainStorage, storageErr}, nil)
+	storage := newMemoryPermitStorage()
+	permits := NewSessionPermits(storage, chain, nil)
+
+	err := permits.AddPermit(t.Context(), account, permitFrom(t, alice, nil))
+
+	if !errors.Is(err, ErrCouldntGetPasskeyRecords) || !errors.Is(err, storageErr) {
+		t.Fatalf("got %v, want %v wrapping %v", err, ErrCouldntGetPasskeyRecords, storageErr)
 	}
 	if status, _ := MapError(err); status != http.StatusInternalServerError {
 		t.Fatalf("got status %d, want 500", status)
@@ -432,6 +452,9 @@ func TestAddPermitReportsACorruptLastStep(t *testing.T) {
 		"step isn't cbor":         []byte("corrupt"),
 		"step body isn't cbor":    signedStep(t, []byte("corrupt"), alice.signer()),
 		"step lists a broken key": signedStep(t, bodyBytes(t, nil, brokenKey), alice.signer()),
+		"step lists a record that isn't stored": signedStep(t, bodyWith(t, nil, func(b map[string]any) {
+			b["passkey_records"] = []any{NewHash([]byte("no such record"))}
+		}), alice.signer()),
 	}
 
 	for name, step := range cases {
@@ -593,7 +616,7 @@ func TestAllValidPermitsReturnsRemovedPasskeysPermitsUntilTheyExpire(t *testing.
 	bobs := permitFrom(t, bob, nil)
 	mustAddPermits(t, permits, account, bobs)
 	chain := permits.chain.storage.(*memoryStorage)
-	chain.steps[account] = append(chain.steps[account], signedStep(t, linked(t, first, alice), alice.signer()))
+	chain.put(account, signedStep(t, linked(t, first, alice), alice.signer()))
 
 	got, err := permits.AllValidPermits(t.Context(), account)
 
@@ -950,6 +973,17 @@ func permitsWith(steps ...[]byte) (*SessionPermits, *memoryPermitStorage) {
 	chain, _ := chainWith(steps...)
 	storage := newMemoryPermitStorage()
 	return NewSessionPermits(storage, chain, slog.New(slog.DiscardHandler)), storage
+}
+
+// recordsFailing is chain storage whose steps read fine, but whose records
+// can't be read.
+type recordsFailing struct {
+	*memoryStorage
+	err error
+}
+
+func (s *recordsFailing) PasskeyRecords(context.Context, string) ([][]byte, error) {
+	return nil, s.err
 }
 
 func storedPermits(storage *memoryPermitStorage, acct string) []storedPermit {

@@ -111,32 +111,15 @@ func (s *SessionPermits) AddPermit(
 	}
 
 	// check signature
-	steps, err := s.chain.Steps(ctx, account)
+	passkeys, err := s.chain.headPasskeys(ctx, account)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrCouldntGetSteps, err)
+		return err
 	}
-	if len(steps) == 0 {
+	if passkeys == nil {
 		return ErrPermitNoChain
 	}
 
-	var lastStep cose.SignMessage
-	err = cbor.Unmarshal(steps[len(steps)-1], &lastStep)
-	if err != nil {
-		return ErrStoredStepCorrupt
-	}
-
-	lastStepBody := ParsedStepBody{}
-	err = cbor.Unmarshal(lastStep.Payload, &lastStepBody)
-	if err != nil {
-		return ErrStoredStepCorrupt
-	}
-
 	// Find passkey in last step
-	passkeys, err := ParseStepPasskeys(lastStepBody)
-	if err != nil {
-		return ErrStoredStepCorrupt
-	}
-
 	passkey := findPasskey(passkeys, credentialID)
 	if passkey == nil {
 		return ErrPermitNotTrusted
