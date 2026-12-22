@@ -3,9 +3,9 @@ use std::sync::{Mutex, MutexGuard};
 use siros_wallet_private_data::cose::keys::Key;
 use siros_wallet_private_data::hash::Hash;
 use siros_wallet_private_data::trusted_passkey_chain::{
-	self, Chain, ChainSigner, Error, PackedStep, Passkey, Unlocked, create_chain,
-	create_next_step_adding_passkey, create_next_step_removing_passkey,
-	load_chain, reload_chain, unlock_passkey,
+	self, Chain, ChainSigner, Error, PackedStep, Passkey, PasskeyRecord,
+	PasskeyRecords, Unlocked, create_chain, create_next_step_adding_passkey,
+	create_next_step_removing_passkey, load_chain, reload_chain, unlock_passkey,
 };
 
 use siros_wallet_private_data_crypto::RustCrypto;
@@ -34,7 +34,7 @@ impl TrustedPasskeyChain {
 			let (passkey, unlocked) =
 				Passkey::new(&crypto, credential_id, prf_input, &prf_output).await?;
 
-			let (chain, _) =
+			let (chain, _, _) =
 				create_chain(&crypto, passkey, unlocked.signer().clone()).await?;
 
 			let created = Self {
@@ -47,10 +47,12 @@ impl TrustedPasskeyChain {
 		})
 	}
 
-	/// Loads a passkey trust chain from steps and keys
+	/// Loads a passkey trust chain from its steps and the passkey records they
+	/// list, unlocking it with the passkey's PRF output.
 	#[uniffi::constructor]
 	pub fn load(
 		steps: Vec<Vec<u8>>,
+		passkey_records: Vec<Vec<u8>>,
 		credential_id: Vec<u8>,
 		prf_output: Vec<u8>,
 		remembered: Option<Vec<u8>>,
@@ -62,19 +64,26 @@ impl TrustedPasskeyChain {
 				.iter()
 				.map(|b| PackedStep::from_bytes(b))
 				.collect::<Result<Vec<_>, _>>()?;
+			let passkey_records = parse_passkey_records(&passkey_records);
 
 			let remembered = remembered
 				.map(|bytes| Hash::from_bytes(&bytes))
 				.transpose()
 				.map_err(|_| Error::InvalidInput("invalid remembered hash"))?;
 
-			let (current_passkey, unlocked) =
-				unlock_passkey(&crypto, &packed_steps, &credential_id, &prf_output)
-					.await?;
+			let (current_passkey, unlocked) = unlock_passkey(
+				&crypto,
+				&packed_steps,
+				&passkey_records,
+				&credential_id,
+				&prf_output,
+			)
+			.await?;
 
 			let chain = load_chain(
 				&crypto,
 				packed_steps,
+				passkey_records,
 				&credential_id,
 				current_passkey.chain_signing_key(),
 				remembered,
@@ -96,6 +105,7 @@ impl TrustedPasskeyChain {
 	#[uniffi::constructor]
 	pub fn reload(
 		steps: Vec<Vec<u8>>,
+		passkey_records: Vec<Vec<u8>>,
 		credential_id: Vec<u8>,
 		remembered: Vec<u8>,
 	) -> Result<Self, UniffiError> {
@@ -104,11 +114,18 @@ impl TrustedPasskeyChain {
 			.iter()
 			.map(|b| PackedStep::from_bytes(b))
 			.collect::<Result<Vec<_>, _>>()?;
+		let passkey_records = parse_passkey_records(&passkey_records);
 		let remembered = Hash::from_bytes(&remembered)
 			.map_err(|_| Error::InvalidInput("invalid remembered hash"))?;
 		pollster::block_on(async {
-			let chain =
-				reload_chain(&crypto, packed_steps, &credential_id, remembered).await?;
+			let chain = reload_chain(
+				&crypto,
+				packed_steps,
+				passkey_records,
+				&credential_id,
+				remembered,
+			)
+			.await?;
 
 			Ok(Self {
 				inner: Mutex::new(chain),
@@ -129,10 +146,19 @@ impl TrustedPasskeyChain {
 		Ok(chain.rejected_reason())
 	}
 
-	/// Appends a new step to the chain
-	pub fn append(&self, step: Vec<u8>) -> Result<(), UniffiError> {
+	/// Appends a new step to the chain, with the passkey records it adds
+	pub fn append(
+		&self,
+		step: Vec<u8>,
+		new_passkey_records: Vec<Vec<u8>>,
+	) -> Result<(), UniffiError> {
 		let packed_step = PackedStep::from_bytes(&step)?;
-		pollster::block_on(self.chain()?.append(&self.crypto, packed_step))?;
+		let new_passkey_records = parse_passkey_records(&new_passkey_records);
+		pollster::block_on(self.chain()?.append(
+			&self.crypto,
+			packed_step,
+			new_passkey_records,
+		))?;
 
 		Ok(())
 	}
@@ -170,21 +196,33 @@ impl TrustedPasskeyChain {
 		Ok(steps)
 	}
 
-	/// Creates the next step with a new passkey.
-	/// Does not append it to the chain.
+	/// Returns the passkey records the steps list, to store next to the
+	/// steps. After `create`, upload them with the first step.
+	pub fn passkey_records(&self) -> Result<Vec<Vec<u8>>, UniffiError> {
+		Ok(self
+			.chain()?
+			.passkey_records()
+			.iter()
+			.map(|r| r.to_bytes())
+			.collect())
+	}
+
+	/// Creates the next step with a new passkey, and the new passkey's
+	/// record. Does not append them to the chain: upload both, then pass them
+	/// to `append`.
 	pub fn create_next_step_adding_passkey(
 		&self,
 		credential_id: Vec<u8>,
 		prf_input: Vec<u8>,
 		prf_output: Vec<u8>,
-	) -> Result<Vec<u8>, UniffiError> {
+	) -> Result<NewStep, UniffiError> {
 		pollster::block_on(async {
 			let existing_signer = self.chain_signer()?.clone();
 			let (passkey, unlocked) =
 				Passkey::new(&self.crypto, credential_id, prf_input, &prf_output)
 					.await?;
 
-			let step = create_next_step_adding_passkey(
+			let (step, passkey_record) = create_next_step_adding_passkey(
 				&self.crypto,
 				&*self.chain()?,
 				passkey,
@@ -193,7 +231,10 @@ impl TrustedPasskeyChain {
 			)
 			.await?;
 
-			Ok(step.to_bytes()?)
+			Ok(NewStep {
+				step: step.to_bytes()?,
+				passkey_record: passkey_record.to_bytes(),
+			})
 		})
 	}
 
@@ -273,14 +314,16 @@ pub struct TrustedPasskey {
 #[uniffi::export]
 pub fn unverified_passkeys(
 	steps: Vec<Vec<u8>>,
+	passkey_records: Vec<Vec<u8>>,
 ) -> Result<Vec<UnverifiedPasskey>, UniffiError> {
 	let packed_steps: Vec<PackedStep> = steps
 		.iter()
 		.filter_map(|b| PackedStep::from_bytes(b).ok())
 		.collect();
+	let passkey_records = parse_passkey_records(&passkey_records);
 
 	let unverified_passkeys =
-		trusted_passkey_chain::unverified_passkeys(&packed_steps)
+		trusted_passkey_chain::unverified_passkeys(&packed_steps, &passkey_records)
 			.into_iter()
 			.map(|p| UnverifiedPasskey {
 				credential_id: p.credential_id,
@@ -295,6 +338,23 @@ pub fn unverified_passkeys(
 pub struct UnverifiedPasskey {
 	pub credential_id: Vec<u8>,
 	pub prf_input: Vec<u8>,
+}
+
+/// A step adding a passkey, and that passkey's record.
+#[derive(uniffi::Record)]
+pub struct NewStep {
+	pub step: Vec<u8>,
+	pub passkey_record: Vec<u8>,
+}
+
+/// Records come from the backend, so ones that can't be read are skipped:
+/// only a record whose bytes match a hash a signed step lists is ever used.
+fn parse_passkey_records(records: &[Vec<u8>]) -> PasskeyRecords {
+	records
+		.iter()
+		.filter_map(|b| PasskeyRecord::from_bytes(b).ok())
+		.collect::<Vec<_>>()
+		.into()
 }
 
 #[cfg(test)]
@@ -331,14 +391,14 @@ mod tests {
 	fn each_trusted_passkey_has_its_own_prf_input() {
 		let chain = alice_chain();
 		let bobs_prf_input = vec![9; 32];
-		let step = chain
+		let new = chain
 			.create_next_step_adding_passkey(
 				BOB.to_vec(),
 				bobs_prf_input.clone(),
 				BOB_PRF_OUTPUT.to_vec(),
 			)
 			.unwrap();
-		chain.append(step).unwrap();
+		chain.append(new.step, vec![new.passkey_record]).unwrap();
 
 		let passkeys = chain.trusted_passkeys().unwrap();
 		let prf_input_of = |id: &[u8]| {
@@ -355,34 +415,34 @@ mod tests {
 
 	#[test]
 	fn unverified_passkeys_is_empty_without_steps() {
-		assert!(unverified(vec![]).is_empty());
+		assert!(unverified(vec![], vec![]).is_empty());
 	}
 
 	#[test]
 	fn unverified_passkeys_lists_a_new_chains_passkey_with_its_prf_input() {
 		let chain = alice_chain();
 
-		let found = unverified(chain.steps().unwrap());
+		let found = unverified(chain.steps().unwrap(), records(&chain));
 
 		assert_eq!(pairs(&found), vec![(ALICE.to_vec(), PRF_INPUT.to_vec())]);
 	}
 
 	#[test]
 	fn unverified_passkeys_gives_each_passkey_its_own_prf_input() {
-		// What a new device does: it has only the backend's steps, and needs
-		// every PRF input before the passkey prompt.
+		// What a new device does: it has only the backend's steps and
+		// records, and needs every PRF input before the passkey prompt.
 		let chain = alice_chain();
 		let bobs_prf_input = vec![9; 32];
-		let step = chain
+		let new = chain
 			.create_next_step_adding_passkey(
 				BOB.to_vec(),
 				bobs_prf_input.clone(),
 				BOB_PRF_OUTPUT.to_vec(),
 			)
 			.unwrap();
-		chain.append(step).unwrap();
+		chain.append(new.step, vec![new.passkey_record]).unwrap();
 
-		let found = unverified(chain.steps().unwrap());
+		let found = unverified(chain.steps().unwrap(), records(&chain));
 
 		assert_eq!(
 			pairs(&found),
@@ -400,9 +460,9 @@ mod tests {
 		let step = chain
 			.create_next_step_removing_passkey(BOB.to_vec())
 			.unwrap();
-		chain.append(step).unwrap();
+		chain.append(step, vec![]).unwrap();
 
-		let found = unverified(chain.steps().unwrap());
+		let found = unverified(chain.steps().unwrap(), records(&chain));
 
 		assert!(found.iter().any(|p| p.credential_id == BOB));
 	}
@@ -414,21 +474,32 @@ mod tests {
 		steps.push(b"not a step".to_vec());
 		steps.push(vec![]);
 
-		let found = unverified(steps);
+		let found = unverified(steps, records(&chain));
+
+		assert_eq!(pairs(&found), vec![(ALICE.to_vec(), PRF_INPUT.to_vec())]);
+	}
+
+	#[test]
+	fn unverified_passkeys_skips_bytes_that_are_not_a_record() {
+		let chain = alice_chain();
+		let mut records = records(&chain);
+		records.push(b"not a record".to_vec());
+
+		let found = unverified(chain.steps().unwrap(), records);
 
 		assert_eq!(pairs(&found), vec![(ALICE.to_vec(), PRF_INPUT.to_vec())]);
 	}
 
 	#[test]
 	fn unverified_passkeys_is_empty_when_nothing_can_be_read() {
-		assert!(unverified(vec![b"not a step".to_vec(), vec![]]).is_empty());
+		assert!(unverified(vec![b"not a step".to_vec(), vec![]], vec![]).is_empty());
 	}
 
 	#[test]
 	fn unverified_passkeys_lists_each_passkey_once() {
 		let chain = alice_and_bob_chain();
 
-		let found = unverified(chain.steps().unwrap());
+		let found = unverified(chain.steps().unwrap(), records(&chain));
 
 		assert_eq!(found.len(), 2);
 	}
@@ -438,6 +509,7 @@ mod tests {
 		let chain = alice_chain();
 		let loaded = TrustedPasskeyChain::load(
 			chain.steps().unwrap(),
+			records(&chain),
 			ALICE.to_vec(),
 			ALICE_PRF_OUTPUT.to_vec(),
 			Some(chain.head_hash().unwrap()),
@@ -449,10 +521,25 @@ mod tests {
 	}
 
 	#[test]
+	fn load_fails_without_the_passkey_records() {
+		let chain = alice_chain();
+		let result = TrustedPasskeyChain::load(
+			chain.steps().unwrap(),
+			vec![],
+			ALICE.to_vec(),
+			ALICE_PRF_OUTPUT.to_vec(),
+			None,
+		);
+
+		assert_eq!(error_code(result), "unlock_failed");
+	}
+
+	#[test]
 	fn a_loaded_chain_reloads_without_the_prf_output() {
 		let chain = alice_and_bob_chain();
 		let reloaded = TrustedPasskeyChain::reload(
 			chain.steps().unwrap(),
+			records(&chain),
 			ALICE.to_vec(),
 			chain.head_hash().unwrap(),
 		)
@@ -467,6 +554,7 @@ mod tests {
 		let chain = alice_and_bob_chain();
 		let reloaded = TrustedPasskeyChain::reload(
 			chain.steps().unwrap(),
+			records(&chain),
 			ALICE.to_vec(),
 			chain.head_hash().unwrap(),
 		)
@@ -483,6 +571,7 @@ mod tests {
 		let chain = alice_chain();
 		let result = TrustedPasskeyChain::load(
 			chain.steps().unwrap(),
+			records(&chain),
 			ALICE.to_vec(),
 			BOB_PRF_OUTPUT.to_vec(),
 			None,
@@ -497,6 +586,7 @@ mod tests {
 		let steps = chain.steps().unwrap();
 		let result = TrustedPasskeyChain::load(
 			steps[..1].to_vec(),
+			records(&chain),
 			ALICE.to_vec(),
 			ALICE_PRF_OUTPUT.to_vec(),
 			Some(chain.head_hash().unwrap()),
@@ -510,6 +600,7 @@ mod tests {
 		let chain = alice_chain();
 		let error = TrustedPasskeyChain::load(
 			chain.steps().unwrap(),
+			records(&chain),
 			ALICE.to_vec(),
 			ALICE_PRF_OUTPUT.to_vec(),
 			Some(vec![0; 32]),
@@ -528,6 +619,7 @@ mod tests {
 
 		let result = TrustedPasskeyChain::reload(
 			chain.steps().unwrap(),
+			records(&chain),
 			ALICE.to_vec(),
 			vec![0; 32],
 		);
@@ -545,6 +637,7 @@ mod tests {
 
 		let as_bob = TrustedPasskeyChain::load(
 			chain.steps().unwrap(),
+			records(&chain),
 			BOB.to_vec(),
 			BOB_PRF_OUTPUT.to_vec(),
 			None,
@@ -559,7 +652,7 @@ mod tests {
 		let step = chain
 			.create_next_step_removing_passkey(BOB.to_vec())
 			.unwrap();
-		chain.append(step).unwrap();
+		chain.append(step, vec![]).unwrap();
 
 		assert_eq!(trusted_ids(&chain), vec![ALICE.to_vec()]);
 	}
@@ -568,8 +661,49 @@ mod tests {
 	fn append_rejects_bytes_that_are_not_a_step() {
 		let chain = alice_chain();
 
-		assert!(chain.append(b"not a step".to_vec()).is_err());
+		assert!(chain.append(b"not a step".to_vec(), vec![]).is_err());
 		assert_eq!(chain.steps().unwrap().len(), 1);
+	}
+
+	#[test]
+	fn append_refuses_an_adding_step_without_its_record() {
+		let chain = alice_chain();
+		let new = chain
+			.create_next_step_adding_passkey(
+				BOB.to_vec(),
+				PRF_INPUT.to_vec(),
+				BOB_PRF_OUTPUT.to_vec(),
+			)
+			.unwrap();
+
+		assert_eq!(error_code(chain.append(new.step, vec![])), "invalid_step");
+		assert_eq!(chain.steps().unwrap().len(), 1);
+	}
+
+	#[test]
+	fn a_new_chain_holds_its_passkeys_record() {
+		let chain = alice_chain();
+
+		assert_eq!(records(&chain).len(), 1);
+	}
+
+	#[test]
+	fn an_added_passkeys_record_is_kept_with_the_chain() {
+		let chain = alice_chain();
+		let new = chain
+			.create_next_step_adding_passkey(
+				BOB.to_vec(),
+				PRF_INPUT.to_vec(),
+				BOB_PRF_OUTPUT.to_vec(),
+			)
+			.unwrap();
+		chain
+			.append(new.step, vec![new.passkey_record.clone()])
+			.unwrap();
+
+		let records = records(&chain);
+		assert_eq!(records.len(), 2);
+		assert!(records.contains(&new.passkey_record));
 	}
 
 	#[test]
@@ -586,6 +720,7 @@ mod tests {
 		let bytes = encrypt_now(&chain);
 		let as_bob = TrustedPasskeyChain::load(
 			chain.steps().unwrap(),
+			records(&chain),
 			BOB.to_vec(),
 			BOB_PRF_OUTPUT.to_vec(),
 			None,
@@ -599,16 +734,17 @@ mod tests {
 	fn decrypt_refuses_data_with_no_entry_for_its_passkey() {
 		let chain = alice_chain();
 		let bytes = encrypt_now(&chain);
-		let step = chain
+		let new = chain
 			.create_next_step_adding_passkey(
 				BOB.to_vec(),
 				PRF_INPUT.to_vec(),
 				BOB_PRF_OUTPUT.to_vec(),
 			)
 			.unwrap();
-		chain.append(step).unwrap();
+		chain.append(new.step, vec![new.passkey_record]).unwrap();
 		let as_bob = TrustedPasskeyChain::load(
 			chain.steps().unwrap(),
+			records(&chain),
 			BOB.to_vec(),
 			BOB_PRF_OUTPUT.to_vec(),
 			None,
@@ -649,6 +785,7 @@ mod tests {
 		let bytes = encrypt_now(&chain);
 		let reloaded = TrustedPasskeyChain::reload(
 			chain.steps().unwrap(),
+			records(&chain),
 			ALICE.to_vec(),
 			chain.head_hash().unwrap(),
 		)
@@ -671,15 +808,19 @@ mod tests {
 
 	fn alice_and_bob_chain() -> TrustedPasskeyChain {
 		let chain = alice_chain();
-		let step = chain
+		let new = chain
 			.create_next_step_adding_passkey(
 				BOB.to_vec(),
 				PRF_INPUT.to_vec(),
 				BOB_PRF_OUTPUT.to_vec(),
 			)
 			.unwrap();
-		chain.append(step).unwrap();
+		chain.append(new.step, vec![new.passkey_record]).unwrap();
 		chain
+	}
+
+	fn records(chain: &TrustedPasskeyChain) -> Vec<Vec<u8>> {
+		chain.passkey_records().unwrap()
 	}
 
 	fn trusted_ids(chain: &TrustedPasskeyChain) -> Vec<Vec<u8>> {
@@ -724,8 +865,11 @@ mod tests {
 
 	// The only call to `unverified_passkeys`, so dropping its `Result` changes
 	// one line.
-	fn unverified(steps: Vec<Vec<u8>>) -> Vec<UnverifiedPasskey> {
-		unverified_passkeys(steps).unwrap()
+	fn unverified(
+		steps: Vec<Vec<u8>>,
+		passkey_records: Vec<Vec<u8>>,
+	) -> Vec<UnverifiedPasskey> {
+		unverified_passkeys(steps, passkey_records).unwrap()
 	}
 
 	/// (credential ID, PRF input) pairs, sorted, so the order doesn't matter.

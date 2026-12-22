@@ -377,6 +377,7 @@ mod tests {
 		let chain = alice_chain();
 		let reloaded = TrustedPasskeyChain::reload(
 			chain.steps().unwrap(),
+			chain.passkey_records().unwrap(),
 			ALICE.to_vec(),
 			chain.head_hash().unwrap(),
 		)
@@ -395,6 +396,7 @@ mod tests {
 		let permit = SessionPermit::create(&chain, &keys, DAY).unwrap();
 		let reloaded = TrustedPasskeyChain::reload(
 			chain.steps().unwrap(),
+			chain.passkey_records().unwrap(),
 			ALICE.to_vec(),
 			chain.head_hash().unwrap(),
 		)
@@ -545,6 +547,7 @@ mod tests {
 		let permit = SessionPermit::from_bytes(permit.to_bytes()).unwrap();
 		let reloaded = TrustedPasskeyChain::reload(
 			chain.steps().unwrap(),
+			chain.passkey_records().unwrap(),
 			ALICE.to_vec(),
 			chain.head_hash().unwrap(),
 		)
@@ -628,6 +631,7 @@ mod tests {
 		let signed = keys.sign_data(&chain, &permit, b"wallet".to_vec()).unwrap();
 		let before_bob = TrustedPasskeyChain::reload(
 			chain.steps().unwrap()[..1].to_vec(),
+			chain.passkey_records().unwrap(),
 			ALICE.to_vec(),
 			first_step,
 		)
@@ -664,19 +668,13 @@ mod tests {
 	#[test]
 	fn sign_data_refuses_once_the_passkey_was_removed() {
 		let chain = alice_and_bob_chain();
-		let bob = TrustedPasskeyChain::load(
-			chain.steps().unwrap(),
-			BOB.to_vec(),
-			BOB_PRF_OUTPUT.to_vec(),
-			None,
-		)
-		.unwrap();
+		let bob = load_as_bob(&chain);
 		let (keys, permit) = session(&bob);
 		let step = chain
 			.create_next_step_removing_passkey(BOB.to_vec())
 			.unwrap();
-		chain.append(step.clone()).unwrap();
-		bob.append(step).unwrap();
+		chain.append(step.clone(), vec![]).unwrap();
+		bob.append(step, vec![]).unwrap();
 
 		let result = keys.sign_data(&bob, &permit, b"wallet".to_vec());
 
@@ -686,19 +684,13 @@ mod tests {
 	#[test]
 	fn a_removed_passkeys_old_signature_still_verifies() {
 		let chain = alice_and_bob_chain();
-		let bob = TrustedPasskeyChain::load(
-			chain.steps().unwrap(),
-			BOB.to_vec(),
-			BOB_PRF_OUTPUT.to_vec(),
-			None,
-		)
-		.unwrap();
+		let bob = load_as_bob(&chain);
 		let (keys, permit) = session(&bob);
 		let signed = keys.sign_data(&bob, &permit, b"wallet".to_vec()).unwrap();
 		let step = chain
 			.create_next_step_removing_passkey(BOB.to_vec())
 			.unwrap();
-		chain.append(step).unwrap();
+		chain.append(step, vec![]).unwrap();
 
 		assert!(
 			permit
@@ -901,7 +893,7 @@ mod tests {
 		let step = chain
 			.create_next_step_removing_passkey(BOB.to_vec())
 			.unwrap();
-		chain.append(step).unwrap();
+		chain.append(step, vec![]).unwrap();
 
 		let bytes = encrypt_now(&chain, vec![bobs_permit.to_bytes()]).unwrap();
 
@@ -914,6 +906,7 @@ mod tests {
 		let (keys, permit) = session(&chain);
 		let reloaded = TrustedPasskeyChain::reload(
 			chain.steps().unwrap(),
+			chain.passkey_records().unwrap(),
 			ALICE.to_vec(),
 			chain.head_hash().unwrap(),
 		)
@@ -947,10 +940,15 @@ mod tests {
 			)
 			.unwrap();
 		let mut steps = chain.steps().unwrap();
-		steps.push(adding_bob);
-		steps.push(adding_carol);
+		steps.push(adding_bob.step);
+		steps.push(adding_carol.step);
 		let loaded = TrustedPasskeyChain::load(
 			steps,
+			vec![
+				chain.passkey_records().unwrap(),
+				vec![adding_bob.passkey_record, adding_carol.passkey_record],
+			]
+			.concat(),
 			ALICE.to_vec(),
 			ALICE_PRF_OUTPUT.to_vec(),
 			None,
@@ -985,6 +983,7 @@ mod tests {
 
 		let reloaded = TrustedPasskeyChain::reload(
 			chain.steps().unwrap(),
+			chain.passkey_records().unwrap(),
 			ALICE.to_vec(),
 			remembered.clone(),
 		)
@@ -1008,6 +1007,7 @@ mod tests {
 		add_bob(&chain);
 		let reloaded = TrustedPasskeyChain::reload(
 			chain.steps().unwrap(),
+			chain.passkey_records().unwrap(),
 			ALICE.to_vec(),
 			remembered,
 		)
@@ -1051,10 +1051,11 @@ mod tests {
 		let step = chain
 			.create_next_step_removing_passkey(BOB.to_vec())
 			.unwrap();
-		chain.append(step).unwrap();
+		chain.append(step, vec![]).unwrap();
 
 		let reloaded = TrustedPasskeyChain::reload(
 			chain.steps().unwrap(),
+			chain.passkey_records().unwrap(),
 			BOB.to_vec(),
 			remembered,
 		);
@@ -1072,7 +1073,7 @@ mod tests {
 		let step = chain
 			.create_next_step_removing_passkey(BOB.to_vec())
 			.unwrap();
-		chain.append(step).unwrap();
+		chain.append(step, vec![]).unwrap();
 
 		let result = bobs_permit.verify_self(&chain, chain.head_hash().unwrap());
 
@@ -1090,14 +1091,7 @@ mod tests {
 
 	fn alice_and_bob_chain() -> TrustedPasskeyChain {
 		let chain = alice_chain();
-		let step = chain
-			.create_next_step_adding_passkey(
-				BOB.to_vec(),
-				PRF_INPUT.to_vec(),
-				BOB_PRF_OUTPUT.to_vec(),
-			)
-			.unwrap();
-		chain.append(step).unwrap();
+		add_bob(&chain);
 		chain
 	}
 
@@ -1137,6 +1131,7 @@ mod tests {
 	fn load_as_bob(chain: &TrustedPasskeyChain) -> TrustedPasskeyChain {
 		TrustedPasskeyChain::load(
 			chain.steps().unwrap(),
+			chain.passkey_records().unwrap(),
 			BOB.to_vec(),
 			BOB_PRF_OUTPUT.to_vec(),
 			None,
@@ -1146,14 +1141,14 @@ mod tests {
 
 	/// What another tab does: Alice adds Bob, and the step lands on the backend.
 	fn add_bob(chain: &TrustedPasskeyChain) {
-		let step = chain
+		let new = chain
 			.create_next_step_adding_passkey(
 				BOB.to_vec(),
 				PRF_INPUT.to_vec(),
 				BOB_PRF_OUTPUT.to_vec(),
 			)
 			.unwrap();
-		chain.append(step).unwrap();
+		chain.append(new.step, vec![new.passkey_record]).unwrap();
 	}
 
 	fn decrypt_as_session(
