@@ -1385,7 +1385,11 @@ func (s *memoryStorage) put(account string, steps ...[]byte) {
 	defer s.mu.Unlock()
 	for _, step := range steps {
 		s.steps[account] = append(s.steps[account], step)
-		s.records[account] = append(s.records[account], recordsOf(step)...)
+		for _, record := range recordsOf(step) {
+			if !containsBytes(s.records[account], record) {
+				s.records[account] = append(s.records[account], record)
+			}
+		}
 	}
 }
 
