@@ -216,13 +216,14 @@ impl TrustedPasskeyChain {
 
 		let passkey_records = parse_passkey_records(&passkey_records);
 
-		let unverified_passkeys = unverified_passkeys(&packed_steps, &passkey_records)
-			.into_iter()
-			.map(|p| UnverifiedPasskey {
-				credential_id: p.credential_id,
-				prf_input: p.prf_input,
-			})
-			.collect();
+		let unverified_passkeys =
+			unverified_passkeys(&packed_steps, &passkey_records)
+				.into_iter()
+				.map(|p| UnverifiedPasskey {
+					credential_id: p.credential_id,
+					prf_input: p.prf_input,
+				})
+				.collect();
 
 		Ok(unverified_passkeys)
 	}

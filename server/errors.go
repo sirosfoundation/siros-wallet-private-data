@@ -67,12 +67,12 @@ var (
 
 // Server errors
 var (
-	ErrStoredStepCorrupt          = errors.New("stored step corrupt")
-	ErrCouldntGetSteps            = errors.New("couldn't get steps")
-	ErrCouldntGetPasskeyRecords   = errors.New("couldn't get passkey records")
-	ErrCouldntGetPermits          = errors.New("couldn't get permits")
-	ErrCouldntStorePermit         = errors.New("couldn't store permit")
-	ErrCouldntDeletePermit        = errors.New("couldn't delete permit")
+	ErrStoredStepCorrupt        = errors.New("stored step corrupt")
+	ErrCouldntGetSteps          = errors.New("couldn't get steps")
+	ErrCouldntGetPasskeyRecords = errors.New("couldn't get passkey records")
+	ErrCouldntGetPermits        = errors.New("couldn't get permits")
+	ErrCouldntStorePermit       = errors.New("couldn't store permit")
+	ErrCouldntDeletePermit      = errors.New("couldn't delete permit")
 )
 
 // What a client gets back for each error: a status and a fixed code to match on.

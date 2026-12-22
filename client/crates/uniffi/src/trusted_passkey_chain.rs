@@ -199,12 +199,14 @@ impl TrustedPasskeyChain {
 	/// Returns the passkey records the steps list, to store next to the
 	/// steps. After `create`, upload them with the first step.
 	pub fn passkey_records(&self) -> Result<Vec<Vec<u8>>, UniffiError> {
-		Ok(self
-			.chain()?
-			.passkey_records()
-			.iter()
-			.map(|r| r.to_bytes())
-			.collect())
+		Ok(
+			self
+				.chain()?
+				.passkey_records()
+				.iter()
+				.map(|r| r.to_bytes())
+				.collect(),
+		)
 	}
 
 	/// Creates the next step with a new passkey, and the new passkey's
@@ -492,7 +494,9 @@ mod tests {
 
 	#[test]
 	fn unverified_passkeys_is_empty_when_nothing_can_be_read() {
-		assert!(unverified(vec![b"not a step".to_vec(), vec![]], vec![]).is_empty());
+		assert!(
+			unverified(vec![b"not a step".to_vec(), vec![]], vec![]).is_empty()
+		);
 	}
 
 	#[test]
