@@ -15,6 +15,7 @@ use crate::{
 	deps::crypto::Crypto,
 	trusted_passkey_chain::{
 		PackedStep,
+		records::PasskeyRecords,
 		resources::{Error, Result},
 		step::ParsedStep,
 		unlocked::Unlocked,
@@ -218,15 +219,18 @@ impl Passkey {
 
 /// Read before any check, to know what to prompt the passkey with.
 /// A wrong PRF input from a bad backend only makes the unlock fail.
-pub fn unverified_passkeys(steps: &[PackedStep]) -> Vec<UnverifiedPasskey> {
+pub fn unverified_passkeys(
+	steps: &[PackedStep],
+	passkey_records: &PasskeyRecords,
+) -> Vec<UnverifiedPasskey> {
 	let mut found: Vec<UnverifiedPasskey> = Vec::new();
 
 	for step in steps.iter().rev() {
-		let Ok(parsed) = ParsedStep::parse(step.clone()) else {
+		let Ok(parsed) = ParsedStep::parse(step.clone(), passkey_records) else {
 			continue;
 		};
 
-		for p in &parsed.body.passkeys {
+		for p in &parsed.passkeys {
 			if !found.iter().any(|f| f.credential_id == p.credential_id) {
 				found.push(UnverifiedPasskey {
 					credential_id: p.credential_id.to_vec(),

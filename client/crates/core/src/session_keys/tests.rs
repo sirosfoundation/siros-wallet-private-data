@@ -27,7 +27,7 @@ use crate::deps::test_crypto::TestCrypto;
 use crate::hash::Hash;
 use crate::resources::CoreError;
 use crate::trusted_passkey_chain::{
-	Chain, ChainSigner, Passkey, Unlocked, create_chain,
+	Chain, ChainSigner, Passkey, PasskeyRecords, Unlocked, create_chain,
 	create_next_step_adding_passkey, create_next_step_removing_passkey,
 	load_chain, reload_chain,
 };
@@ -1403,6 +1403,7 @@ mod data_signature_sign {
 			let reloaded = reload_chain(
 				&crypto,
 				chain.packed_steps(),
+				chain.passkey_records().clone(),
 				&a.id(),
 				chain.head_hash().unwrap(),
 			)
@@ -2080,6 +2081,7 @@ mod data_signature_verify {
 			let reloaded = reload_chain(
 				&crypto,
 				chain.packed_steps(),
+				chain.passkey_records().clone(),
 				&a.id(),
 				chain.head_hash().unwrap(),
 			)
@@ -2704,6 +2706,7 @@ mod encrypt_for_account_recipients {
 			let reloaded = reload_chain(
 				&crypto,
 				chain.packed_steps(),
+				chain.passkey_records().clone(),
 				&a.id(),
 				chain.head_hash().unwrap(),
 			)
@@ -3085,7 +3088,7 @@ async fn member(crypto: &TestCrypto, id: u8) -> Member {
 }
 
 async fn chain_started_by(crypto: &TestCrypto, first: &Member) -> Chain {
-	let (chain, _) = create_chain(
+	let (chain, _, _) = create_chain(
 		crypto,
 		first.passkey.clone(),
 		first.unlocked.signer().clone(),
@@ -3101,7 +3104,7 @@ async fn add(
 	by: &Member,
 	new: &Member,
 ) {
-	let step = create_next_step_adding_passkey(
+	let (step, record) = create_next_step_adding_passkey(
 		crypto,
 		chain,
 		new.passkey.clone(),
@@ -3110,7 +3113,10 @@ async fn add(
 	)
 	.await
 	.unwrap();
-	chain.append(crypto, step).await.unwrap();
+	chain
+		.append(crypto, step, PasskeyRecords::from(vec![record]))
+		.await
+		.unwrap();
 }
 
 async fn remove(
@@ -3127,7 +3133,10 @@ async fn remove(
 	)
 	.await
 	.unwrap();
-	chain.append(crypto, step).await.unwrap();
+	chain
+		.append(crypto, step, PasskeyRecords::default())
+		.await
+		.unwrap();
 }
 
 /// A chain started by A, where a step adding B is accepted and a competing
@@ -3137,7 +3146,7 @@ async fn chain_with_a_rejected_step(crypto: &TestCrypto) -> (Chain, Member) {
 	let b = member(crypto, 2).await;
 	let c = member(crypto, 3).await;
 	let chain = chain_started_by(crypto, &a).await;
-	let adding_b = create_next_step_adding_passkey(
+	let (adding_b, b_record) = create_next_step_adding_passkey(
 		crypto,
 		&chain,
 		b.passkey.clone(),
@@ -3146,7 +3155,7 @@ async fn chain_with_a_rejected_step(crypto: &TestCrypto) -> (Chain, Member) {
 	)
 	.await
 	.unwrap();
-	let adding_c = create_next_step_adding_passkey(
+	let (adding_c, c_record) = create_next_step_adding_passkey(
 		crypto,
 		&chain,
 		c.passkey.clone(),
@@ -3158,11 +3167,20 @@ async fn chain_with_a_rejected_step(crypto: &TestCrypto) -> (Chain, Member) {
 	let mut steps = chain.packed_steps();
 	steps.push(adding_b);
 	steps.push(adding_c);
+	let mut records = chain.passkey_records().clone();
+	records.push(b_record);
+	records.push(c_record);
 
-	let loaded =
-		load_chain(crypto, steps, &a.id(), a.passkey.chain_signing_key(), None)
-			.await
-			.unwrap();
+	let loaded = load_chain(
+		crypto,
+		steps,
+		records,
+		&a.id(),
+		a.passkey.chain_signing_key(),
+		None,
+	)
+	.await
+	.unwrap();
 	assert_eq!(loaded.rejected_steps(), 1);
 	(loaded, a)
 }

@@ -8,21 +8,26 @@ use crate::cose::signing::verify_sign_signature;
 use crate::deps::crypto::Crypto;
 use crate::hash::Hash;
 use crate::trusted_passkey_chain::ChainSigner;
+use crate::trusted_passkey_chain::records::{PasskeyRecord, PasskeyRecords};
 use crate::trusted_passkey_chain::resources::{Error, Result};
 use crate::trusted_passkey_chain::unlocked::Unlocked;
 
 #[derive(Default)]
 pub struct Chain {
 	pub(super) steps: Vec<ParsedStep>,
+	pub(super) passkey_records: PasskeyRecords,
 	pub(super) rejected: usize,
 	pub(super) rejected_err: Option<Error>,
 }
 
 impl Chain {
-	fn from_steps(steps: Vec<PackedStep>) -> Result<Self> {
+	fn from_steps(
+		steps: Vec<PackedStep>,
+		passkey_records: PasskeyRecords,
+	) -> Result<Self> {
 		let parsed = steps
 			.into_iter()
-			.map(ParsedStep::parse)
+			.map(|step| ParsedStep::parse(step, &passkey_records))
 			.collect::<Result<Vec<ParsedStep>>>()?;
 
 		// walk backwards to check links
@@ -32,6 +37,7 @@ impl Chain {
 
 		Ok(Self {
 			steps: parsed,
+			passkey_records,
 			..Default::default()
 		})
 	}
@@ -41,6 +47,7 @@ impl Chain {
 		&mut self,
 		crypto: &C,
 		step: PackedStep,
+		new_passkey_records: PasskeyRecords,
 	) -> Result<()> {
 		let Some(last_step) = self.steps.last() else {
 			return Err(Error::Internal("no last step".into()));
@@ -48,11 +55,15 @@ impl Chain {
 
 		self.check_writable()?;
 
-		let parsed = ParsedStep::parse(step)?;
+		let mut records = self.passkey_records.clone();
+		records.extend(new_passkey_records);
+
+		let parsed = ParsedStep::parse(step, &records)?;
 
 		check_new_step(crypto, last_step, &parsed).await?;
 
 		self.steps.push(parsed);
+		self.passkey_records = records;
 
 		Ok(())
 	}
@@ -63,7 +74,7 @@ impl Chain {
 			.steps
 			.last()
 			.ok_or_else(|| Error::Internal("no steps".into()))?;
-		Ok(&step.body.passkeys)
+		Ok(&step.passkeys)
 	}
 
 	pub fn is_trusted_signer(&self, signer: &ChainSigner) -> bool {
@@ -87,6 +98,11 @@ impl Chain {
 		self.steps.iter().map(|s| s.packed.clone()).collect()
 	}
 
+	/// The passkey records the steps list, for storage next to the steps
+	pub fn passkey_records(&self) -> &PasskeyRecords {
+		&self.passkey_records
+	}
+
 	/// Lookup a step by hash
 	pub fn step_by_hash(&self, hash: &Hash) -> Option<&ParsedStep> {
 		self.steps.iter().find(|s| s.is_named_by(hash))
@@ -100,7 +116,6 @@ impl Chain {
 	) -> Option<&Passkey> {
 		let step = self.step_by_hash(hash)?;
 		step
-			.body
 			.passkeys
 			.iter()
 			.find(|p| p.credential_id == credential_id)
@@ -129,20 +144,24 @@ impl Chain {
 	}
 }
 
-/// Create a new chain with the first passkey
+/// Create a new chain with the first passkey. Returns the passkey's record
+/// too, to be uploaded with the step.
 pub async fn create_chain<C: Crypto>(
 	crypto: &C,
 	passkey: Passkey,
 	signer: ChainSigner,
-) -> Result<(Chain, PackedStep)> {
+) -> Result<(Chain, PackedStep, PasskeyRecord)> {
+	let record = PasskeyRecord::new(passkey)?;
+
 	let step_body = StepBody {
 		prev: None,
-		passkeys: vec![passkey],
+		passkey_records: vec![record.hash().clone()],
 	};
 
 	let step = build_step(crypto, &step_body, &[signer]).await?;
 
-	let parsed_step = ParsedStep::parse(step.clone())?;
+	let passkey_records = PasskeyRecords::from(vec![record.clone()]);
+	let parsed_step = ParsedStep::parse(step.clone(), &passkey_records)?;
 
 	// A signer that isn't this passkey'schain key fails here.
 	check_first_step_signed(crypto, &parsed_step)
@@ -156,26 +175,27 @@ pub async fn create_chain<C: Crypto>(
 
 	let chain = Chain {
 		steps: vec![parsed_step],
+		passkey_records,
 		..Default::default()
 	};
 
-	Ok((chain, step))
+	Ok((chain, step, record))
 }
 
-/// Finds my passkey in `steps` and unlocks it. Only an entry made with my PRF
-/// output unlocks, so an entry forged under my credential ID is skipped.
+/// Finds my passkey in `steps` and unlocks it. Only a record made with my PRF
+/// output unlocks, so a record forged under my credential ID is skipped.
 pub async fn unlock_passkey<C: Crypto>(
 	crypto: &C,
 	steps: &[PackedStep],
+	passkey_records: &PasskeyRecords,
 	credential_id: &[u8],
 	prf_output: &[u8],
 ) -> Result<(Passkey, Unlocked)> {
 	for step in steps {
-		let Ok(parsed) = ParsedStep::parse(step.clone()) else {
+		let Ok(parsed) = ParsedStep::parse(step.clone(), passkey_records) else {
 			continue;
 		};
 		let Some(passkey) = parsed
-			.body
 			.passkeys
 			.into_iter()
 			.find(|p| p.credential_id == credential_id)
@@ -195,19 +215,26 @@ pub async fn unlock_passkey<C: Crypto>(
 pub async fn load_chain<C: Crypto>(
 	crypto: &C,
 	steps: Vec<PackedStep>,
+	passkey_records: PasskeyRecords,
 	current_id: &[u8],
 	current_key: &SigningKey,
 	remembered: Option<Hash>,
 ) -> Result<Chain> {
 	// 1. where did current passkey join?
-	let join_step =
-		find_join_step(crypto, &steps, current_id, current_key).await?;
+	let join_step = find_join_step(
+		crypto,
+		&steps,
+		&passkey_records,
+		current_id,
+		current_key,
+	)
+	.await?;
 	// 2. start chain from that step
 	let past_steps = steps[..join_step].to_vec();
 	let current_step = steps[join_step].clone();
 	let future_steps = steps[join_step + 1..].to_vec();
 
-	let mut chain = Chain::from_steps(past_steps)?;
+	let mut chain = Chain::from_steps(past_steps, passkey_records)?;
 
 	append_join_step(crypto, &mut chain, &current_step).await?;
 
@@ -237,17 +264,20 @@ pub async fn load_chain<C: Crypto>(
 pub async fn reload_chain<C: Crypto>(
 	crypto: &C,
 	steps: Vec<PackedStep>,
+	passkey_records: PasskeyRecords,
 	current_id: &[u8],
 	remembered: Hash,
 ) -> Result<Chain> {
 	// 1. find the remembered step
 	let remembered_step =
-		find_remembered_step(&steps, &remembered).ok_or(Error::RollbackDetected)?;
+		find_remembered_step(&steps, &passkey_records, &remembered)
+			.ok_or(Error::RollbackDetected)?;
 	let remembered_and_past_steps = steps[..remembered_step + 1].to_vec();
 	let future_steps = steps[remembered_step + 1..].to_vec();
 
 	// 2. use from_steps for everything up to and including it
-	let mut chain = Chain::from_steps(remembered_and_past_steps)?;
+	let mut chain =
+		Chain::from_steps(remembered_and_past_steps, passkey_records)?;
 
 	// 3. append the rest
 	append_future_steps(crypto, &mut chain, future_steps).await;
@@ -258,14 +288,15 @@ pub async fn reload_chain<C: Crypto>(
 	Ok(chain)
 }
 
-/// Create a new step adding a passkey based on an existing chain
+/// Create a new step adding a passkey based on an existing chain. Returns
+/// the new passkey's record too, to be uploaded and appended with the step.
 pub async fn create_next_step_adding_passkey<C: Crypto>(
 	crypto: &C,
 	chain: &Chain,
 	passkey: Passkey,
 	existing_signer: ChainSigner,
 	new_signer: ChainSigner,
-) -> Result<PackedStep> {
+) -> Result<(PackedStep, PasskeyRecord)> {
 	chain.check_writable()?;
 
 	let last_step = chain
@@ -275,21 +306,26 @@ pub async fn create_next_step_adding_passkey<C: Crypto>(
 
 	let last_hash = last_step.hash;
 
-	let mut passkeys = last_step.body.passkeys.clone();
-	passkeys.push(passkey.clone());
+	let record = PasskeyRecord::new(passkey)?;
+
+	let mut hashes = last_step.body.passkey_records.clone();
+	hashes.push(record.hash().clone());
 
 	let step_body = StepBody {
 		prev: Some(last_hash),
-		passkeys,
+		passkey_records: hashes,
 	};
 
 	let step =
 		build_step(crypto, &step_body, &[existing_signer, new_signer]).await?;
 
 	// validate new step
-	check_new_step(crypto, last_step, &ParsedStep::parse(step.clone())?).await?;
+	let mut records = chain.passkey_records.clone();
+	records.push(record.clone());
+	check_new_step(crypto, last_step, &ParsedStep::parse(step.clone(), &records)?)
+		.await?;
 
-	Ok(step)
+	Ok((step, record))
 }
 
 /// Create a new step removing a passkey based on an existing chain
@@ -308,25 +344,35 @@ pub async fn create_next_step_removing_passkey<C: Crypto>(
 
 	let last_hash = last_step.hash;
 
-	let mut passkeys = last_step.body.passkeys.clone();
+	// `passkeys` and `body.passkey_records` are in the same order.
+	let hashes: Vec<Hash> = last_step
+		.passkeys
+		.iter()
+		.zip(&last_step.body.passkey_records)
+		.filter(|(passkey, _)| passkey.credential_id != id)
+		.map(|(_, hash)| hash.clone())
+		.collect();
 
-	passkeys.retain(|p| p.credential_id != id);
-
-	if passkeys.len() == last_step.body.passkeys.len() {
+	if hashes.len() == last_step.body.passkey_records.len() {
 		return Err(Error::InvalidInput("passkey not found"));
 	}
-	if passkeys.is_empty() {
+	if hashes.is_empty() {
 		return Err(Error::InvalidInput("cant remove the last passkey"));
 	}
 
 	let step_body = StepBody {
 		prev: Some(last_hash),
-		passkeys,
+		passkey_records: hashes,
 	};
 
 	let step = build_step(crypto, &step_body, &[signer]).await?;
 
-	check_new_step(crypto, last_step, &ParsedStep::parse(step.clone())?).await?;
+	check_new_step(
+		crypto,
+		last_step,
+		&ParsedStep::parse(step.clone(), &chain.passkey_records)?,
+	)
+	.await?;
 
 	Ok(step)
 }
@@ -351,12 +397,12 @@ async fn check_new_step<C: Crypto>(
 }
 
 fn check_passkey_list(step: &ParsedStep) -> Result<()> {
-	if step.body.passkeys.is_empty() {
+	if step.passkeys.is_empty() {
 		return Err(Error::InvalidStep("no passkeys in step body"));
 	}
 
 	let mut seen = HashSet::new();
-	for p in &step.body.passkeys {
+	for p in &step.passkeys {
 		if !seen.insert(&p.credential_id) {
 			return Err(Error::InvalidStep("duplicate passkeys"));
 		}
@@ -382,9 +428,8 @@ fn new_passkey(
 	prev: &ParsedStep,
 	next: &ParsedStep,
 ) -> Result<Option<Passkey>> {
-	for passkey in &next.body.passkeys {
+	for passkey in &next.passkeys {
 		let same_id = prev
-			.body
 			.passkeys
 			.iter()
 			.find(|p| p.credential_id == passkey.credential_id);
@@ -394,10 +439,9 @@ fn new_passkey(
 	}
 
 	let new_passkeys = next
-		.body
 		.passkeys
 		.iter()
-		.filter(|passkey| !prev.body.passkeys.contains(passkey))
+		.filter(|passkey| !prev.passkeys.contains(passkey))
 		.collect::<Vec<&Passkey>>();
 
 	// reject if morethan one new passkey
@@ -450,7 +494,7 @@ async fn check_signed_by_last_step<C: Crypto>(
 	new_passkey: &Option<Passkey>,
 ) -> Result<()> {
 	// reject if only signed by unknown passkeys
-	let known_passkeys = prev.body.passkeys.clone();
+	let known_passkeys = prev.passkeys.clone();
 	let mut signed_by_last_step = 0;
 	for signature in &next.sign.signatures {
 		if let Some(new_passkey) = new_passkey {
@@ -488,6 +532,7 @@ async fn check_signed_by_last_step<C: Crypto>(
 async fn find_join_step<C: Crypto>(
 	crypto: &C,
 	steps: &[PackedStep],
+	passkey_records: &PasskeyRecords,
 	id: &[u8],
 	current_key: &SigningKey,
 ) -> Result<usize> {
@@ -495,7 +540,7 @@ async fn find_join_step<C: Crypto>(
 	let mut newer_version = None;
 
 	for (index, step) in steps.iter().enumerate() {
-		let parsed = match ParsedStep::parse(step.clone()) {
+		let parsed = match ParsedStep::parse(step.clone(), passkey_records) {
 			Ok(parsed) => parsed,
 			Err(Error::UnsupportedVersion(version)) => {
 				newer_version.get_or_insert(version);
@@ -504,8 +549,7 @@ async fn find_join_step<C: Crypto>(
 			Err(_) => continue,
 		};
 
-		let step_passkey =
-			parsed.body.passkeys.iter().find(|p| p.credential_id == id);
+		let step_passkey = parsed.passkeys.iter().find(|p| p.credential_id == id);
 
 		match step_passkey {
 			Some(_) => {
@@ -549,12 +593,14 @@ async fn append_join_step<C: Crypto>(
 ) -> Result<()> {
 	// has past steps
 	if !chain.steps.is_empty() {
-		chain.append(crypto, step.clone()).await?;
+		chain
+			.append(crypto, step.clone(), PasskeyRecords::default())
+			.await?;
 
 		return Ok(());
 	}
 
-	let parsed = ParsedStep::parse(step.to_owned())?;
+	let parsed = ParsedStep::parse(step.to_owned(), &chain.passkey_records)?;
 
 	// is first step in chain.
 	if !parsed.body.prev.is_none() {
@@ -577,7 +623,6 @@ async fn check_first_step_signed<C: Crypto>(
 ) -> Result<()> {
 	for signature in &step.sign.signatures {
 		let listed = step
-			.body
 			.passkeys
 			.iter()
 			.any(|p| p.credential_id == signature.protected.header.key_id);
@@ -586,21 +631,24 @@ async fn check_first_step_signed<C: Crypto>(
 		}
 	}
 
-	for passkey in &step.body.passkeys {
+	for passkey in &step.passkeys {
 		check_new_passkey_signed(crypto, step, passkey).await?;
 	}
 
 	Ok(())
 }
 
-/// Append future steps to a chain.
+/// Append future steps to a chain. Their records are already in the chain,
+/// since loading gets every record up front.
 async fn append_future_steps<C: Crypto>(
 	crypto: &C,
 	chain: &mut Chain,
 	future_steps: Vec<PackedStep>,
 ) -> () {
 	for (i, step) in future_steps.iter().enumerate() {
-		let result = chain.append(crypto, step.clone()).await;
+		let result = chain
+			.append(crypto, step.clone(), PasskeyRecords::default())
+			.await;
 		if let Err(error) = result {
 			chain.rejected = future_steps.len() - i;
 			chain.rejected_err = Some(error);
@@ -628,9 +676,11 @@ fn check_passkey_still_trusted(chain: &Chain, current_id: &[u8]) -> Result<()> {
 /// Finds the step with the remembered hash
 fn find_remembered_step(
 	steps: &[PackedStep],
+	passkey_records: &PasskeyRecords,
 	remembered: &Hash,
 ) -> Option<usize> {
 	steps.iter().position(|step| {
-		ParsedStep::parse(step.clone()).is_ok_and(|p| p.is_named_by(remembered))
+		ParsedStep::parse(step.clone(), passkey_records)
+			.is_ok_and(|p| p.is_named_by(remembered))
 	})
 }

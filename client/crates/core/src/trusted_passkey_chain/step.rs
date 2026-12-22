@@ -13,6 +13,7 @@ use crate::{
 	hash::Hash,
 	trusted_passkey_chain::{
 		ChainSigner,
+		records::PasskeyRecords,
 		resources::{Error, Result},
 	},
 };
@@ -40,6 +41,7 @@ pub struct ParsedStep {
 	pub(super) packed: PackedStep,
 	pub(super) sign: CoseSign,
 	pub(super) body: StepBody,
+	pub(super) passkeys: Vec<Passkey>,
 	pub(super) hash: Hash,
 	hash_input: Vec<u8>,
 }
@@ -47,7 +49,10 @@ pub struct ParsedStep {
 impl ParsedStep {
 	/// Checks `typ` and each signature's `alg`, not the signatures: those are
 	/// checked against the chain's passkeys.
-	pub fn parse(packed: PackedStep) -> Result<ParsedStep> {
+	pub fn parse(
+		packed: PackedStep,
+		records: &PasskeyRecords,
+	) -> Result<ParsedStep> {
 		let sign = parse_step(&packed.bytes)?;
 
 		let payload = sign
@@ -55,11 +60,13 @@ impl ParsedStep {
 			.as_deref()
 			.ok_or(Error::InvalidStep("step has no body"))?;
 
-		let body = ciborium::from_reader(payload)
+		let body: StepBody = ciborium::from_reader(payload)
 			.map_err(|_| Error::InvalidStep("can't read step body"))?;
 
 		let hash_input = hash_input(&sign)?;
 		let hash = Hash::new(&hash_input);
+
+		let passkeys = records.resolve(&body.passkey_records)?;
 
 		Ok(ParsedStep {
 			packed,
@@ -67,6 +74,7 @@ impl ParsedStep {
 			body,
 			hash,
 			hash_input,
+			passkeys,
 		})
 	}
 
@@ -87,7 +95,7 @@ impl ParsedStep {
 
 	/// Get the passkeys of this step
 	pub fn passkeys(&self) -> &[Passkey] {
-		&self.body.passkeys
+		&self.passkeys
 	}
 }
 
@@ -120,7 +128,7 @@ impl PackedStep {
 #[serde(deny_unknown_fields)]
 pub struct StepBody {
 	pub(super) prev: Option<Hash>,
-	pub(super) passkeys: Vec<Passkey>,
+	pub(super) passkey_records: Vec<Hash>,
 }
 
 /// A step from an unknown version says so; anything else that isn't a step

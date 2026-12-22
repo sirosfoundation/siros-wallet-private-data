@@ -1,5 +1,6 @@
 mod chain;
 mod passkey;
+mod records;
 mod resources;
 mod step;
 mod unlocked;
@@ -16,5 +17,6 @@ pub use chain::{
 pub use passkey::{
 	ChainSigner, Passkey, UnverifiedPasskey, unverified_passkeys,
 };
+pub use records::{PasskeyRecord, PasskeyRecords};
 pub use step::PackedStep;
 pub use unlocked::Unlocked;
