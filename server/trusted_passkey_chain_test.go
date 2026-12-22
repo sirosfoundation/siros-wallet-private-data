@@ -699,6 +699,48 @@ func TestAppendDoesntStoreARecordTwice(t *testing.T) {
 	assertStoredRecords(t, storage, account, owner().entry)
 }
 
+// A record that parses like a passkey's current one, but with other bytes, is
+// a changed passkey: another trusted passkey can't swap it, even in fields
+// this version doesn't read.
+func TestAppendRejectsARecordThatParsesAlikeButHasOtherBytes(t *testing.T) {
+	alice := newTestPasskey("alice")
+	bob := newTestPasskey("bob")
+	first := chainOf(t, alice)
+	addBob := signedStep(t, linked(t, first, alice, bob), alice.signer(), bob.signer())
+	chain, storage := chainWith(first, addBob)
+	aliceExtra := alice.with(func(e map[string]any) {
+		e["added_later"] = "x"
+	})
+	step := signedStep(t, linked(t, addBob, aliceExtra, bob), bob.signer())
+
+	err := chain.Append(t.Context(), account, step, [][]byte{aliceExtra.entry})
+
+	if !errors.Is(err, ErrStepPasskeyChanged) {
+		t.Fatalf("got %v, want %v", err, ErrStepPasskeyChanged)
+	}
+	assertStored(t, storage, account, first, addBob)
+	assertStoredRecords(t, storage, account, alice.entry, bob.entry)
+}
+
+// What counts is the record's bytes, not which hash names it: the same record
+// named by SHA-384 instead of SHA-512 is the same passkey, unchanged.
+func TestAppendAcceptsAnUnchangedRecordNamedByAnotherAlgorithm(t *testing.T) {
+	alice := newTestPasskey("alice")
+	first := chainOf(t, alice)
+	chain, storage := chainWith(first)
+	body := marshal(t, map[string]any{
+		"prev":            stepHash(t, first),
+		"passkey_records": []any{mustHashOf(t, HashSHA384, alice.entry)},
+	})
+	step := signedStep(t, body, alice.signer())
+
+	if err := chain.Append(t.Context(), account, step, nil); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	assertStored(t, storage, account, first, step)
+	assertStoredRecords(t, storage, account, alice.entry)
+}
+
 func TestPasskeyRecordsReturnsTheStoredRecords(t *testing.T) {
 	alice := newTestPasskey("alice")
 	chain, _ := chainWith(chainOf(t, alice))

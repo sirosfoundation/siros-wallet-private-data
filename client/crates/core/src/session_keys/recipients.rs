@@ -45,7 +45,7 @@ pub async fn encrypt_for_account_recipients<C: Crypto, K: Clock>(
 		.map(|(hash, _)| hash.to_bytes())
 		.collect::<std::result::Result<Vec<_>, _>>()?;
 
-	let passkeys = chain.trusted_passkeys()?.iter().map(|passkey| Recipient {
+	let passkeys = chain.trusted_passkeys()?.map(|passkey| Recipient {
 		kid: passkey.credential_id(),
 		key: passkey.recipient_key(),
 	});

@@ -69,18 +69,18 @@ impl Chain {
 	}
 
 	/// The passkeys in the last step of the chain
-	pub fn trusted_passkeys(&self) -> Result<&[Passkey]> {
+	pub fn trusted_passkeys(&self) -> Result<impl Iterator<Item = &Passkey>> {
 		let step = self
 			.steps
 			.last()
 			.ok_or_else(|| Error::Internal("no steps".into()))?;
-		Ok(&step.passkeys)
+		Ok(step.passkeys())
 	}
 
 	pub fn is_trusted_signer(&self, signer: &ChainSigner) -> bool {
 		self
 			.trusted_passkeys()
-			.map_or(false, |p| p.iter().any(|pk| pk.credential_id == signer.id))
+			.map_or(false, |mut p| p.any(|pk| pk.credential_id == signer.id))
 	}
 
 	/// The hash of the last step
@@ -115,10 +115,7 @@ impl Chain {
 		credential_id: &[u8],
 	) -> Option<&Passkey> {
 		let step = self.step_by_hash(hash)?;
-		step
-			.passkeys
-			.iter()
-			.find(|p| p.credential_id == credential_id)
+		step.passkeys().find(|p| p.credential_id == credential_id)
 	}
 
 	pub fn check_writable(&self) -> Result<()> {
@@ -196,9 +193,9 @@ pub async fn unlock_passkey<C: Crypto>(
 			continue;
 		};
 		let Some(passkey) = parsed
-			.passkeys
-			.into_iter()
+			.passkeys()
 			.find(|p| p.credential_id == credential_id)
+			.cloned()
 		else {
 			continue;
 		};
@@ -343,12 +340,13 @@ pub async fn create_next_step_removing_passkey<C: Crypto>(
 
 	let last_hash = last_step.hash;
 
-	// `passkeys` and `body.passkey_records` are in the same order.
+	// Each record was resolved from the hash at the same place in the body,
+	// so keep the body's hashes as they were written.
 	let hashes: Vec<Hash> = last_step
-		.passkeys
+		.passkey_records
 		.iter()
 		.zip(&last_step.body.passkey_records)
-		.filter(|(passkey, _)| passkey.credential_id != id)
+		.filter(|(record, _)| record.passkey().credential_id != id)
 		.map(|(_, hash)| hash.clone())
 		.collect();
 
@@ -396,12 +394,12 @@ async fn check_new_step<C: Crypto>(
 }
 
 fn check_passkey_list(step: &ParsedStep) -> Result<()> {
-	if step.passkeys.is_empty() {
+	if step.passkey_records.is_empty() {
 		return Err(Error::InvalidStep("no passkeys in step body"));
 	}
 
 	let mut seen = HashSet::new();
-	for p in &step.passkeys {
+	for p in step.passkeys() {
 		if !seen.insert(&p.credential_id) {
 			return Err(Error::InvalidStep("duplicate passkeys"));
 		}
@@ -427,33 +425,32 @@ fn new_passkey(
 	prev: &ParsedStep,
 	next: &ParsedStep,
 ) -> Result<Option<Passkey>> {
-	for passkey in &next.passkeys {
-		let same_id = prev
-			.passkeys
+	let mut new_passkeys = Vec::new();
+
+	for record in &next.passkey_records {
+		let id = &record.passkey().credential_id;
+		let kept = prev
+			.passkey_records
 			.iter()
-			.find(|p| p.credential_id == passkey.credential_id);
-		if same_id.is_some_and(|p| p != passkey) {
-			return Err(Error::InvalidStep("existing passkey changed"));
+			.find(|r| &r.passkey().credential_id == id);
+
+		match kept {
+			Some(prev_record) if !prev_record.is_same_record(record) => {
+				return Err(Error::InvalidStep("existing passkey changed"));
+			}
+			Some(_) => {}
+			None => new_passkeys.push(record.passkey()),
 		}
 	}
 
-	let new_passkeys = next
-		.passkeys
-		.iter()
-		.filter(|passkey| !prev.passkeys.contains(passkey))
-		.collect::<Vec<&Passkey>>();
-
 	// reject if morethan one new passkey
-	if new_passkeys.clone().len() > 1 {
+	if new_passkeys.len() > 1 {
 		return Err(Error::InvalidStep(
 			"only one new passkey may be added at a time",
 		));
 	}
 
-	let Some(new_passkey) = new_passkeys.get(0) else {
-		return Ok(None);
-	};
-	Ok(Some((*new_passkey).clone()))
+	Ok(new_passkeys.first().map(|p| (*p).clone()))
 }
 
 async fn check_new_passkey_signed<C: Crypto>(
@@ -493,7 +490,6 @@ async fn check_signed_by_last_step<C: Crypto>(
 	new_passkey: &Option<Passkey>,
 ) -> Result<()> {
 	// reject if only signed by unknown passkeys
-	let known_passkeys = prev.passkeys.clone();
 	let mut signed_by_last_step = 0;
 	for signature in &next.sign.signatures {
 		if let Some(new_passkey) = new_passkey {
@@ -502,8 +498,8 @@ async fn check_signed_by_last_step<C: Crypto>(
 			}
 		}
 
-		let Some(passkey) = known_passkeys
-			.iter()
+		let Some(passkey) = prev
+			.passkeys()
 			.find(|p| p.credential_id == signature.protected.header.key_id)
 		else {
 			return Err(Error::InvalidStep("unknown signer"));
@@ -548,7 +544,7 @@ async fn find_join_step<C: Crypto>(
 			Err(_) => continue,
 		};
 
-		let step_passkey = parsed.passkeys.iter().find(|p| p.credential_id == id);
+		let step_passkey = parsed.passkeys().find(|p| p.credential_id == id);
 
 		match step_passkey {
 			Some(_) => {
@@ -622,15 +618,14 @@ async fn check_first_step_signed<C: Crypto>(
 ) -> Result<()> {
 	for signature in &step.sign.signatures {
 		let listed = step
-			.passkeys
-			.iter()
+			.passkeys()
 			.any(|p| p.credential_id == signature.protected.header.key_id);
 		if !listed {
 			return Err(Error::InvalidStep("unknown signer"));
 		}
 	}
 
-	for passkey in &step.passkeys {
+	for passkey in step.passkeys() {
 		check_new_passkey_signed(crypto, step, passkey).await?;
 	}
 
@@ -662,7 +657,6 @@ async fn append_future_steps<C: Crypto>(
 fn check_passkey_still_trusted(chain: &Chain, current_id: &[u8]) -> Result<()> {
 	if !chain
 		.trusted_passkeys()?
-		.iter()
 		.any(|p| p.credential_id == current_id)
 	{
 		return Err(Error::PasskeyNotTrusted(

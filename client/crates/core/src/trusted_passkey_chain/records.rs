@@ -27,22 +27,13 @@ impl PasskeyRecords {
 		self.0.iter()
 	}
 
-	/// The passkeys a step lists, in order. A missing record makes the step
+	/// The records a step lists, in order. A missing record makes the step
 	/// invalid.
-	pub fn resolve(&self, hashes: &[Hash]) -> Result<Vec<Passkey>> {
-		let mut out = Vec::new();
-
-		for h in hashes {
-			out.push(
-				self
-					.find(h)
-					.ok_or(Error::InvalidStep("missing"))?
-					.passkey()
-					.clone(),
-			);
-		}
-
-		Ok(out)
+	pub fn resolve(&self, hashes: &[Hash]) -> Result<Vec<PasskeyRecord>> {
+		hashes
+			.iter()
+			.map(|h| self.find(h).cloned().ok_or(Error::InvalidStep("missing")))
+			.collect()
 	}
 }
 
@@ -101,6 +92,17 @@ impl PasskeyRecord {
 	/// The bytes as received or first encoded.
 	pub fn to_bytes(&self) -> Vec<u8> {
 		self.bytes.clone()
+	}
+
+	/// The bytes as received or first encoded, without copying.
+	pub fn as_bytes(&self) -> &[u8] {
+		&self.bytes
+	}
+
+	/// Whether both are the same record, byte for byte. This is the only way
+	/// to tell if a passkey's entry changed.
+	pub fn is_same_record(&self, other: &PasskeyRecord) -> bool {
+		self.bytes == other.bytes
 	}
 
 	pub fn passkey(&self) -> &Passkey {

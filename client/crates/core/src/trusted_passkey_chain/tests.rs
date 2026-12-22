@@ -344,7 +344,7 @@ mod parsed_step_parse {
 		let parsed = ParsedStep::parse(packed_sample(), &sample_records()).unwrap();
 		assert_eq!(parsed.body.prev, Some(sample_prev()));
 		assert_eq!(credential_ids(&parsed), vec![vec![1; 16], vec![2; 16]]);
-		assert_eq!(parsed.passkeys[1], passkey(2));
+		assert_eq!(parsed.passkeys().nth(1), Some(&passkey(2)));
 		assert_eq!(
 			parsed.body.passkey_records[1],
 			PasskeyRecord::new(passkey(2)).unwrap().hash().clone()
@@ -1774,7 +1774,6 @@ mod chain_trusted_passkeys {
 			let ids: Vec<Vec<u8>> = chain
 				.trusted_passkeys()
 				.unwrap()
-				.iter()
 				.map(|p| p.credential_id.clone())
 				.collect();
 
@@ -3130,6 +3129,60 @@ mod passkey_records {
 		});
 	}
 
+	/// A record that parses like the passkey's current one, but with other
+	/// bytes, is still a changed passkey: one trusted passkey can't swap
+	/// another's record, even in fields this version doesn't read.
+	#[test]
+	fn append_refuses_a_record_that_parses_alike_but_isnt_the_same() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (mut chain, a, b) = a_and_b(&crypto).await;
+			let changed_b = with_unknown_field(&b);
+
+			for signers in [
+				vec![a.chain_signer()],
+				vec![a.chain_signer(), b.chain_signer()],
+			] {
+				let step =
+					listing_b_as(&crypto, &chain, &a, &changed_b, &signers).await;
+
+				let result = chain
+					.append(&crypto, step, PasskeyRecords::from(vec![changed_b.clone()]))
+					.await;
+
+				assert_eq!(code(result), "invalid_step");
+				assert_eq!(chain.steps.len(), 2);
+			}
+		});
+	}
+
+	/// What counts is the record's bytes, not which hash names it: the same
+	/// record named by SHA-512 is the same passkey, unchanged.
+	#[test]
+	fn accepts_the_same_record_named_by_another_hash() {
+		pollster::block_on(async {
+			let crypto = crypto();
+			let (mut chain, a, b) = a_and_b(&crypto).await;
+			let body = StepBody {
+				prev: last_hash(&chain),
+				passkey_records: vec![
+					a.record().hash().clone(),
+					Hash::sha512(&b.record().to_bytes()),
+				],
+			};
+			let step = build_step(&crypto, &body, &[a.chain_signer()])
+				.await
+				.unwrap();
+
+			chain
+				.append(&crypto, step, PasskeyRecords::default())
+				.await
+				.unwrap();
+
+			assert_eq!(trusted_ids(&chain), vec![a.id(), b.id()]);
+		});
+	}
+
 	#[test]
 	fn unlock_skips_a_step_whose_record_is_missing() {
 		pollster::block_on(async {
@@ -3384,7 +3437,7 @@ async fn adding_step(
 /// A chain with passkeys 1 and 2, and passkey 1's keys.
 async fn two_passkey_chain(crypto: &TestCrypto) -> (Chain, SigningPair) {
 	let (mut chain, step, first_keys, _) = adding_step(crypto).await;
-	let records = records_for(&step.passkeys);
+	let records = PasskeyRecords::from(step.passkey_records.clone());
 	chain.append(crypto, step.packed, records).await.unwrap();
 	(chain, first_keys)
 }
@@ -3407,11 +3460,7 @@ async fn removing_step(
 }
 
 fn credential_ids(step: &ParsedStep) -> Vec<Vec<u8>> {
-	step
-		.passkeys
-		.iter()
-		.map(|p| p.credential_id.clone())
-		.collect()
+	step.passkeys().map(|p| p.credential_id.clone()).collect()
 }
 
 /// The kid of each signature, in order.
@@ -3829,4 +3878,28 @@ fn with_unknown_field(member: &Member) -> PasskeyRecord {
 	};
 	fields.push((Value::Text("added_later".into()), Value::from(1)));
 	PasskeyRecord::from_bytes(&pack(&Value::Map(fields))).unwrap()
+}
+
+/// A chain where A started, and B joined in the second step.
+async fn a_and_b(crypto: &TestCrypto) -> (Chain, Member, Member) {
+	let a = member(crypto, 1).await;
+	let b = member(crypto, 2).await;
+	let s1 = raw_step(crypto, None, &[&a], &[&a]).await;
+	let s2 = raw_step(crypto, Some(hash(&s1)), &[&a, &b], &[&a, &b]).await;
+	(chain_from(vec![s1, s2], records(&[&a, &b])), a, b)
+}
+
+/// A next step on `chain` listing A's record and `b_record` for B.
+async fn listing_b_as(
+	crypto: &TestCrypto,
+	chain: &Chain,
+	a: &Member,
+	b_record: &PasskeyRecord,
+	signers: &[ChainSigner],
+) -> PackedStep {
+	let body = StepBody {
+		prev: last_hash(chain),
+		passkey_records: vec![a.record().hash().clone(), b_record.hash().clone()],
+	};
+	build_step(crypto, &body, signers).await.unwrap()
 }

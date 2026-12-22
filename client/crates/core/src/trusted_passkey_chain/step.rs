@@ -13,7 +13,7 @@ use crate::{
 	hash::Hash,
 	trusted_passkey_chain::{
 		ChainSigner,
-		records::PasskeyRecords,
+		records::{PasskeyRecord, PasskeyRecords},
 		resources::{Error, Result},
 	},
 };
@@ -41,7 +41,7 @@ pub struct ParsedStep {
 	pub(super) packed: PackedStep,
 	pub(super) sign: CoseSign,
 	pub(super) body: StepBody,
-	pub(super) passkeys: Vec<Passkey>,
+	pub(super) passkey_records: Vec<PasskeyRecord>,
 	pub(super) hash: Hash,
 	hash_input: Vec<u8>,
 }
@@ -66,7 +66,7 @@ impl ParsedStep {
 		let hash_input = hash_input(&sign)?;
 		let hash = Hash::new(&hash_input);
 
-		let passkeys = records.resolve(&body.passkey_records)?;
+		let passkey_records = records.resolve(&body.passkey_records)?;
 
 		Ok(ParsedStep {
 			packed,
@@ -74,7 +74,7 @@ impl ParsedStep {
 			body,
 			hash,
 			hash_input,
-			passkeys,
+			passkey_records,
 		})
 	}
 
@@ -93,9 +93,9 @@ impl ParsedStep {
 			.collect()
 	}
 
-	/// Get the passkeys of this step
-	pub fn passkeys(&self) -> &[Passkey] {
-		&self.passkeys
+	/// The passkeys of this step, read from its records, in order
+	pub fn passkeys(&self) -> impl Iterator<Item = &Passkey> {
+		self.passkey_records.iter().map(PasskeyRecord::passkey)
 	}
 }
 

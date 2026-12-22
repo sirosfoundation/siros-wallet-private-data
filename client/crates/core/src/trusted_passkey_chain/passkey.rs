@@ -22,7 +22,10 @@ use crate::{
 	},
 };
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+/// Not comparable on purpose, whether a passkey changed is only ever decided by
+/// `PasskeyRecord::is_same_record`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct Passkey {
 	#[serde(with = "serde_bytes")]
 	pub(super) credential_id: Vec<u8>,
@@ -230,7 +233,7 @@ pub fn unverified_passkeys(
 			continue;
 		};
 
-		for p in &parsed.passkeys {
+		for p in parsed.passkeys() {
 			if !found.iter().any(|f| f.credential_id == p.credential_id) {
 				found.push(UnverifiedPasskey {
 					credential_id: p.credential_id.to_vec(),

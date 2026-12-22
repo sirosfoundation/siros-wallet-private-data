@@ -168,7 +168,6 @@ impl TrustedPasskeyChain {
 		let trusted_passkeys = self
 			.chain()?
 			.trusted_passkeys()?
-			.iter()
 			.map(|p| TrustedPasskey {
 				credential_id: p.credential_id().to_vec(),
 				prf_input: p.prf_input().to_vec(),

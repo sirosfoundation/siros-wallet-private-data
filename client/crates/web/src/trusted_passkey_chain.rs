@@ -191,7 +191,6 @@ impl TrustedPasskeyChain {
 			.inner
 			.trusted_passkeys()
 			.map_err(js_error)?
-			.iter()
 			.map(|p| TrustedPasskey {
 				credential_id: p.credential_id().to_vec(),
 				prf_input: p.prf_input().to_vec(),
