@@ -1464,7 +1464,7 @@ checksum = "38b58827f4464d87d377d175e90bf58eb00fd8716ff0a62f80356b5e61555d0d"
 
 [[package]]
 name = "siros-wallet-private-data"
-version = "0.0.0"
+version = "0.1.0-beta.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64",
@@ -1487,7 +1487,7 @@ dependencies = [
 
 [[package]]
 name = "siros-wallet-private-data-crypto"
-version = "0.0.0"
+version = "0.1.0-beta.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "hkdf 0.12.4",
@@ -1501,7 +1501,7 @@ dependencies = [
 
 [[package]]
 name = "siros-wallet-private-data-uniffi"
-version = "0.0.0"
+version = "0.1.0-beta.0"
 dependencies = [
  "coset",
  "pollster",
@@ -1513,7 +1513,7 @@ dependencies = [
 
 [[package]]
 name = "siros-wallet-private-data-web"
-version = "0.0.0"
+version = "0.1.0-beta.0"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",
