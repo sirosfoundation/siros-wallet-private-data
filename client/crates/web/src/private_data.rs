@@ -663,9 +663,11 @@ mod tests {
 		};
 		let core = keypair.into_core().unwrap();
 		assert_eq!(core.alg, "ES256");
+		// JSON object key order is not preserved through the document
+		// (its maps are hash maps) — the JWK round-trips by value.
 		assert_eq!(
-			any_to_json(core.public_key.clone()),
-			r#"{"crv":"P-256","kty":"EC"}"#
+			json_to_any(&any_to_json(core.public_key)).unwrap(),
+			json_to_any(r#"{"kty":"EC","crv":"P-256"}"#).unwrap()
 		);
 
 		let bad = PrivateDataKeypairInput {
