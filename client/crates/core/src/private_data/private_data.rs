@@ -24,12 +24,16 @@ use uuid::Uuid;
 use crate::{
 	deps::crypto::{Crypto, CryptoError},
 	private_data::{
-		document::{Document, DocumentError},
+		document::Document,
 		schemas::{
 			self, credentials, extensions, keypairs, presentations, settings,
 		},
 	},
 };
+
+// The document error is part of this module's public error surface: the
+// wrappers see it through `PrivateDataError::Document` and its code.
+pub use crate::private_data::document::DocumentError;
 
 pub struct PrivateData {
 	document: Document,
@@ -232,10 +236,10 @@ impl PrivateData {
 	pub fn update_settings(&mut self, setting: Setting) -> Result<Vec<u8>> {
 		self.check_can_write()?;
 
-		if let Setting::Other(name, _) = &setting {
-			if settings::v1::KNOWN_SETTINGS.contains(&name.as_str()) {
-				return Err(PrivateDataError::KnownSetting(name.clone()));
-			}
+		if let Setting::Other(name, _) = &setting
+			&& settings::v1::KNOWN_SETTINGS.contains(&name.as_str())
+		{
+			return Err(PrivateDataError::KnownSetting(name.clone()));
 		}
 
 		let update = self.document.update::<settings::v1::Settings>(
@@ -456,6 +460,27 @@ pub enum Setting {
 
 type Result<T> = std::result::Result<T, PrivateDataError>;
 
+// ─── The JSON-text bridge ─────────────────────────────────────────────
+
+/// Converts a document value (a JWK, a metadata value, a setting's value)
+/// to JSON text — the representation the FFI wrappers (uniffi and wasm)
+/// hand to their hosts. `Any::to_json` serializes every variant — string,
+/// number, buffer (base64), nested maps and arrays — through one path.
+/// JSON object key order is not preserved (the document's maps are hash
+/// maps): values round-trip by value, not by spelling.
+pub fn any_to_json(value: yrs::Any) -> String {
+	let mut buf = String::new();
+	value.to_json(&mut buf);
+	buf
+}
+
+/// The reverse of [any_to_json]: a host's JSON text as a document value.
+/// A malformed value is `InvalidInput` — the wrappers' parse of host text.
+pub fn json_to_any(json: &str) -> Result<yrs::Any> {
+	yrs::Any::from_json(json)
+		.map_err(|_| PrivateDataError::InvalidInput("the value is not JSON"))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PrivateDataError {
 	/// the document can't be read or written
@@ -476,4 +501,15 @@ pub enum PrivateDataError {
 	/// `Setting::Other` named a setting that has its own variant
 	#[error("{0} has its own setting")]
 	KnownSetting(String),
+	/// a host-supplied value doesn't have the type the document needs —
+	/// the FFI wrappers' parse of host text (a UUID, a JSON value, a
+	/// number) failed. Core itself never returns this: a Rust host
+	/// passes typed values. It exists for the `CoreError` contract the
+	/// wrappers rely on to make their errors.
+	#[error("invalid input: {0}")]
+	InvalidInput(&'static str),
+	/// a failure with no document meaning. Core itself never returns
+	/// this; it is the `CoreError` contract's constructor.
+	#[error("internal: {0}")]
+	Internal(String),
 }

@@ -11,7 +11,7 @@ pub enum UniffiError {
 }
 
 impl UniffiError {
-	fn from_core(error: impl CoreError) -> Self {
+	pub(crate) fn from_core(error: impl CoreError) -> Self {
 		Self::Failed {
 			code: error.code().into(),
 			message: error.to_string(),

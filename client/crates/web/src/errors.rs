@@ -59,13 +59,33 @@ export type SessionKeysErrorCode =
 const SESSION_KEYS_ERROR_CODES: &str = SESSION_KEYS_ERROR_CODES_TS;
 
 #[allow(dead_code)]
+const PRIVATE_DATA_ERROR_CODES_TS: &str = r#"
+/**
+ * The `code` on errors thrown by the private data store.
+ */
+export type PrivateDataErrorCode =
+	| "document"
+	| "crypto"
+	| "already_exists"
+	| "update_required"
+	| "not_found"
+	| "known_setting"
+	| "invalid_input"
+	| "internal";
+"#;
+
+#[wasm_bindgen(typescript_custom_section)]
+const PRIVATE_DATA_ERROR_CODES: &str = PRIVATE_DATA_ERROR_CODES_TS;
+
+#[allow(dead_code)]
 const ALL_ERROR_CODES_TS: &str = r#"
 /**
  * Every `code` an error from this library can have.
  */
 export type WalletPrivateDataErrorCode =
 	| TrustedPasskeyChainErrorCode
-	| SessionKeysErrorCode;
+	| SessionKeysErrorCode
+	| PrivateDataErrorCode;
 "#;
 
 #[wasm_bindgen(typescript_custom_section)]
@@ -73,6 +93,10 @@ const ALL_ERROR_CODES: &str = ALL_ERROR_CODES_TS;
 
 #[cfg(test)]
 mod tests {
+	use siros_wallet_private_data::deps::crypto::CryptoError;
+	use siros_wallet_private_data::private_data::private_data::{
+		DocumentError, PrivateDataError,
+	};
 	use siros_wallet_private_data::session_keys::Error as SessionKeysError;
 	use siros_wallet_private_data::trusted_passkey_chain::Error as ChainError;
 
@@ -116,6 +140,44 @@ mod tests {
 	fn the_combined_type_includes_both_types() {
 		assert!(ALL_ERROR_CODES_TS.contains("| TrustedPasskeyChainErrorCode"));
 		assert!(ALL_ERROR_CODES_TS.contains("| SessionKeysErrorCode"));
+		assert!(ALL_ERROR_CODES_TS.contains("| PrivateDataErrorCode"));
+	}
+
+	#[test]
+	fn the_private_data_type_lists_every_private_data_error_code() {
+		let errors = one_of_each_private_data_error();
+
+		for error in &errors {
+			assert_lists(PRIVATE_DATA_ERROR_CODES_TS, error.code());
+		}
+		assert_eq!(literal_count(PRIVATE_DATA_ERROR_CODES_TS), errors.len());
+	}
+
+	fn one_of_each_private_data_error() -> Vec<PrivateDataError> {
+		let errors = vec![
+			PrivateDataError::Document(DocumentError::Malformed(String::new())),
+			PrivateDataError::Crypto(CryptoError::Failed(String::new())),
+			PrivateDataError::AlreadyExists,
+			PrivateDataError::UpdateRequired,
+			PrivateDataError::NotFound,
+			PrivateDataError::KnownSetting(String::new()),
+			PrivateDataError::InvalidInput(""),
+			PrivateDataError::Internal(String::new()),
+		];
+		for error in &errors {
+			// No `_` arm: a new variant won't compile until it's added above.
+			match error {
+				PrivateDataError::Document(_)
+				| PrivateDataError::Crypto(_)
+				| PrivateDataError::AlreadyExists
+				| PrivateDataError::UpdateRequired
+				| PrivateDataError::NotFound
+				| PrivateDataError::KnownSetting(_)
+				| PrivateDataError::InvalidInput(_)
+				| PrivateDataError::Internal(_) => {}
+			}
+		}
+		errors
 	}
 
 	fn assert_lists(typescript: &str, code: &str) {
