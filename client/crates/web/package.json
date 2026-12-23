@@ -2,6 +2,11 @@
 	"name": "@sirosfoundation/wallet-private-data",
 	"version": "0.0.0",
 	"license": "BSD-2-Clause",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/sirosfoundation/siros-wallet-private-data.git",
+		"directory": "client/crates/web"
+	},
 	"private": false,
 	"type": "module",
 	"main": "./dist/siros_wallet_private_data_web.js",

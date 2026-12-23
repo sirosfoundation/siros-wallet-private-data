@@ -1,4 +1,4 @@
-package server
+package privatedata
 
 import (
 	"encoding/json"

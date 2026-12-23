@@ -7,6 +7,10 @@ members = [
     "crates/web",
 ]
 
+[workspace.package]
+license = "BSD-2-Clause"
+repository = "https://github.com/sirosfoundation/siros-wallet-private-data"
+
 [profile.release]
 lto = true
 codegen-units = 1
