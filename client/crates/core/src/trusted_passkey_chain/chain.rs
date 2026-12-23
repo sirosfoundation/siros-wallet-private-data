@@ -80,7 +80,7 @@ impl Chain {
 	pub fn is_trusted_signer(&self, signer: &ChainSigner) -> bool {
 		self
 			.trusted_passkeys()
-			.map_or(false, |mut p| p.any(|pk| pk.credential_id == signer.id))
+			.is_ok_and(|mut p| p.any(|pk| pk.credential_id == signer.id))
 	}
 
 	/// The hash of the last step
@@ -133,11 +133,7 @@ impl Chain {
 	}
 
 	pub fn rejected_reason(&self) -> Option<String> {
-		if let Some(r) = &self.rejected_err {
-			Some(r.to_string())
-		} else {
-			None
-		}
+		self.rejected_err.as_ref().map(|r| r.to_string())
 	}
 }
 
@@ -152,7 +148,7 @@ pub async fn create_chain<C: Crypto>(
 
 	let step_body = StepBody {
 		prev: None,
-		passkey_records: vec![record.hash().clone()],
+		passkey_records: vec![*record.hash()],
 	};
 
 	let step = build_step(crypto, &step_body, &[signer]).await?;
@@ -204,7 +200,7 @@ pub async fn unlock_passkey<C: Crypto>(
 		}
 	}
 
-	return Err(Error::UnlockFailed("no passkey found"));
+	Err(Error::UnlockFailed("no passkey found"))
 }
 
 /// Walks `steps` from the step my passkey signed when joining, and stops at the
@@ -301,7 +297,7 @@ pub async fn create_next_step_adding_passkey<C: Crypto>(
 	let record = PasskeyRecord::new(passkey)?;
 
 	let mut hashes = last_step.body.passkey_records.clone();
-	hashes.push(record.hash().clone());
+	hashes.push(*record.hash());
 
 	let step_body = StepBody {
 		prev: Some(last_hash),
@@ -347,7 +343,7 @@ pub async fn create_next_step_removing_passkey<C: Crypto>(
 		.iter()
 		.zip(&last_step.body.passkey_records)
 		.filter(|(record, _)| record.passkey().credential_id != id)
-		.map(|(_, hash)| hash.clone())
+		.map(|(_, hash)| *hash)
 		.collect();
 
 	if hashes.len() == last_step.body.passkey_records.len() {
@@ -492,10 +488,10 @@ async fn check_signed_by_last_step<C: Crypto>(
 	// reject if only signed by unknown passkeys
 	let mut signed_by_last_step = 0;
 	for signature in &next.sign.signatures {
-		if let Some(new_passkey) = new_passkey {
-			if new_passkey.credential_id == signature.protected.header.key_id {
-				continue;
-			}
+		if let Some(new_passkey) = new_passkey
+			&& new_passkey.credential_id == signature.protected.header.key_id
+		{
+			continue;
 		}
 
 		let Some(passkey) = prev
@@ -649,8 +645,6 @@ async fn append_future_steps<C: Crypto>(
 			break;
 		}
 	}
-
-	()
 }
 
 /// Check if the current passkey is still trusted in the chain.

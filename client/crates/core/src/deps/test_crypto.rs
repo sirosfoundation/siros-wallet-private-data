@@ -1,3 +1,4 @@
+use aes_gcm::aead::generic_array::typenum::U12;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use flate2::Compression;
@@ -217,16 +218,20 @@ fn aes_gcm_encrypt(
 		.map_err(|_| failed("key must be 32 bytes"))?;
 	let mut nonce = [0u8; NONCE_LEN];
 	OsRng.fill_bytes(&mut nonce);
+	// `GenericArray::from_slice` is deprecated by generic-array 0.14.9;
+	// the `From` impl it wraps is the supported path.
+	let nonce = &nonce[..];
+	let nonce: &Nonce<U12> = nonce.into();
 	let ciphertext = cipher
 		.encrypt(
-			Nonce::from_slice(&nonce),
+			nonce,
 			Payload {
 				msg: plaintext,
 				aad,
 			},
 		)
 		.map_err(|_| failed("encryption failed"))?;
-	Ok([nonce.as_slice(), &ciphertext].concat())
+	Ok([&nonce[..], &ciphertext].concat())
 }
 
 fn aes_gcm_decrypt(key: &[u8], sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
@@ -236,9 +241,11 @@ fn aes_gcm_decrypt(key: &[u8], sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
 		return Err(failed("ciphertext too short"));
 	}
 	let (nonce, ciphertext) = sealed.split_at(NONCE_LEN);
+	// The `From<&[T]>` impl (what the deprecated `from_slice` wraps).
+	let nonce: &Nonce<U12> = nonce.into();
 	cipher
 		.decrypt(
-			Nonce::from_slice(nonce),
+			nonce,
 			Payload {
 				msg: ciphertext,
 				aad,

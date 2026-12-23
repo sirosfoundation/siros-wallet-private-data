@@ -265,13 +265,14 @@ pub fn encrypt_for_account_recipients(
 		.filter_map(|bytes| Permit::from_bytes(bytes).ok())
 		.collect();
 
+	// The chain lock is taken before the async block and held by this
+	// binding, never across an await point inside it.
+	let chain_guard = chain.chain()?;
 	pollster::block_on(async {
-		let chain = chain.chain()?;
-
 		let res = recipients::encrypt_for_account_recipients(
 			&crypto,
 			&clock,
-			&chain,
+			&chain_guard,
 			permits.as_slice(),
 			plaintext.as_slice(),
 			external_aad.as_slice(),
@@ -944,7 +945,7 @@ mod tests {
 		steps.push(adding_carol.step);
 		let loaded = TrustedPasskeyChain::load(
 			steps,
-			vec![
+			[
 				chain.passkey_records().unwrap(),
 				vec![adding_bob.passkey_record, adding_carol.passkey_record],
 			]

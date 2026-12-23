@@ -33,7 +33,6 @@ use crate::resources::CoreError;
 /// we keep all tests in this single file rather than keeping them
 /// in the implementation files.
 /// =======================================================================
-
 mod create_chain {
 	use super::*;
 
@@ -189,7 +188,7 @@ mod create_chain {
 			let body: StepBody =
 				ciborium::from_reader(sign.payload.as_deref().unwrap()).unwrap();
 
-			assert_eq!(body.passkey_records, vec![record.hash().clone()]);
+			assert_eq!(body.passkey_records, vec![*record.hash()]);
 			assert!(body.passkey_records[0].matches(&record.to_bytes()));
 		});
 	}
@@ -2997,7 +2996,7 @@ mod passkey_records {
 				.await
 				.unwrap();
 
-			let a_hash = a.record().hash().clone();
+			let a_hash = *a.record().hash();
 			for step in &chain.steps {
 				assert_eq!(step.body.passkey_records[0], a_hash);
 			}
@@ -3092,7 +3091,7 @@ mod passkey_records {
 			let newer = with_unknown_field(&a);
 			let body = StepBody {
 				prev: None,
-				passkey_records: vec![newer.hash().clone()],
+				passkey_records: vec![*newer.hash()],
 			};
 			let s1 = build_step(&crypto, &body, &[a.chain_signer()])
 				.await
@@ -3166,7 +3165,7 @@ mod passkey_records {
 			let body = StepBody {
 				prev: last_hash(&chain),
 				passkey_records: vec![
-					a.record().hash().clone(),
+					*a.record().hash(),
 					Hash::sha512(&b.record().to_bytes()),
 				],
 			};
@@ -3261,10 +3260,7 @@ fn field_int(map: &Value, label: i64) -> Option<i64> {
 fn step_body() -> StepBody {
 	StepBody {
 		prev: Some(sample_prev()),
-		passkey_records: sample_records()
-			.iter()
-			.map(|r| r.hash().clone())
-			.collect(),
+		passkey_records: sample_records().iter().map(|r| *r.hash()).collect(),
 	}
 }
 
@@ -3569,7 +3565,7 @@ async fn raw_step(
 
 /// The hashes of each member's record, as a step body lists them.
 fn hashes(listed: &[&Member]) -> Vec<Hash> {
-	listed.iter().map(|m| m.record().hash().clone()).collect()
+	listed.iter().map(|m| *m.record().hash()).collect()
 }
 
 /// Each member's record, as the backend would hand them out.
@@ -3899,7 +3895,7 @@ async fn listing_b_as(
 ) -> PackedStep {
 	let body = StepBody {
 		prev: last_hash(chain),
-		passkey_records: vec![a.record().hash().clone(), b_record.hash().clone()],
+		passkey_records: vec![*a.record().hash(), *b_record.hash()],
 	};
 	build_step(crypto, &body, signers).await.unwrap()
 }

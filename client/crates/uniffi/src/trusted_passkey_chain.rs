@@ -217,15 +217,18 @@ impl TrustedPasskeyChain {
 		prf_input: Vec<u8>,
 		prf_output: Vec<u8>,
 	) -> Result<NewStep, UniffiError> {
+		// The chain lock is taken before the async block and held by the
+		// caller's binding, never across an await point inside it.
+		let chain_guard = self.chain()?;
+		let existing_signer = self.chain_signer()?.clone();
 		pollster::block_on(async {
-			let existing_signer = self.chain_signer()?.clone();
 			let (passkey, unlocked) =
 				Passkey::new(&self.crypto, credential_id, prf_input, &prf_output)
 					.await?;
 
 			let (step, passkey_record) = create_next_step_adding_passkey(
 				&self.crypto,
-				&*self.chain()?,
+				&chain_guard,
 				passkey,
 				existing_signer,
 				unlocked.signer().clone(),

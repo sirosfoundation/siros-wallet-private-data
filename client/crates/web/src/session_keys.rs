@@ -209,7 +209,7 @@ impl SessionPermit {
 		self
 			.inner
 			.hash()
-			.map_err(|e| js_error(Error::from(e)))?
+			.map_err(js_error)?
 			.to_bytes()
 			.map_err(|e| js_error(Error::from(e)))
 	}
