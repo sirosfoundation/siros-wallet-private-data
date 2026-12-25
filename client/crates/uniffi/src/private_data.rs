@@ -616,6 +616,26 @@ mod tests {
 	}
 
 	#[test]
+	fn a_credential_whose_usage_log_exceeds_the_cap_is_invalid_input() {
+		// PR #3's review round 3: the web's numeric guard made the value
+		// type-valid, but a type-valid u32::MAX is still an allocation
+		// bomb on core's side (the log materializes one bool per
+		// recorded presentation) — core caps it, the typed refusal.
+		let mut over = credential();
+		over.usage = u32::MAX;
+
+		assert_eq!(
+			error_code(
+				PrivateDataStore::new()
+					.unwrap()
+					.add_credential(over)
+					.map(|_| ())
+			),
+			"invalid_input"
+		);
+	}
+
+	#[test]
 	fn a_credential_with_a_malformed_batch_id_is_invalid_input() {
 		let mut bad = credential();
 		bad.batch_id = "not-a-uuid".to_string();

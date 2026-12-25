@@ -864,6 +864,47 @@ fn array_valued_settings_replace_across_consecutive_updates() {
 }
 
 #[test]
+fn a_usage_log_over_the_cap_is_refused_before_the_allocation() {
+	use super::private_data::{
+		Credential, MAX_RECORDED_PRESENTATIONS, PrivateData,
+	};
+	use crate::deps::test_crypto::TestCrypto;
+	use crate::resources::CoreError;
+
+	// PR #3's review round 3: a type-valid u32::MAX is still an
+	// allocation bomb (the log materializes one bool per recorded
+	// presentation), so the cap is enforced BEFORE the document write —
+	// the typed refusal, never the four-gigabyte vec.
+	let credential = |usage: u32| Credential {
+		credential: b"credential".to_vec(),
+		metadata: Vec::new(),
+		issuer_identifier: "https://issuer.example".into(),
+		credential_configuration_id: "pid".into(),
+		batch_id: id(100),
+		format: "dc+sd-jwt".into(),
+		kid: "kid-1".into(),
+		usage,
+	};
+	let mut pd = PrivateData::new();
+	let crypto = TestCrypto::new(&[1; 32]);
+
+	let error =
+		pollster::block_on(pd.add_credential(&crypto, credential(u32::MAX)))
+			.unwrap_err();
+	assert_eq!(error.code(), "invalid_input");
+	let error = pollster::block_on(
+		pd.add_credential(&crypto, credential(MAX_RECORDED_PRESENTATIONS + 1)),
+	)
+	.unwrap_err();
+	assert_eq!(error.code(), "invalid_input");
+
+	// The boundary itself is accepted — the refusal is strictly the
+	// over-cap side (`>` in the guard, never `>=`). Materializing a full
+	// million-entry log through the document's JSON round-trip is minutes
+	// in a debug build, so the at-cap store is not exercised here.
+}
+
+#[test]
 fn the_refresh_token_max_age_parses_json_not_bare_digits() {
 	use super::private_data::Setting;
 

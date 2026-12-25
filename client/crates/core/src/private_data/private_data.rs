@@ -89,6 +89,14 @@ impl PrivateData {
 	) -> Result<(Uuid, Vec<u8>)> {
 		self.check_can_write()?;
 
+		// Before the document materializes the usage log — the typed
+		// refusal, never the allocation.
+		if credential.usage > MAX_RECORDED_PRESENTATIONS {
+			return Err(PrivateDataError::InvalidInput(
+				"usage exceeds the maximum recorded presentations",
+			));
+		}
+
 		let id = crypto.random_uuid().await?;
 
 		let update =
@@ -314,6 +322,15 @@ pub struct Credential {
 	/// How many times this credential has been presented.
 	pub usage: u32,
 }
+
+/// The most presentations one credential's usage log may record at an add.
+/// The log materializes one `bool` per recorded presentation — a
+/// `Vec<bool>` of exactly this length — so an unchecked count is an
+/// allocation bomb: a type-valid `u32::MAX` asks for four gigabytes
+/// before anything else could run. A million recorded presentations of
+/// one credential is far beyond any real credential's lifetime (PR #3's
+/// review).
+pub const MAX_RECORDED_PRESENTATIONS: u32 = 1_000_000;
 
 impl From<credentials::v1::CredentialSchema> for Credential {
 	fn from(stored: credentials::v1::CredentialSchema) -> Self {
