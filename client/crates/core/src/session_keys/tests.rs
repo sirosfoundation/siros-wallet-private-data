@@ -9,6 +9,11 @@ use coset::{
 };
 use serde::{Deserialize, Serialize};
 
+/// A named mutation case: (description, closure over the structure).
+type ClaimsSetCase = (&'static str, Box<dyn Fn(&mut ClaimsSet)>);
+/// Like [ClaimsSetCase], for closures borrowing the test's fixtures.
+type RawKeysCase<'a> = (&'static str, Box<dyn Fn(&mut RawKeys) + 'a>);
+
 use super::Error;
 use super::keys::Keys;
 use super::permit::Permit;
@@ -327,7 +332,7 @@ mod session_keys_from_bytes {
 			let other = Keys::generate(&crypto).await.unwrap();
 			let other = raw_keys(&other);
 
-			let cases: Vec<(&str, Box<dyn Fn(&mut RawKeys) + '_>)> = vec![
+			let cases: Vec<RawKeysCase> = vec![
 				(
 					"signing private key from another pair",
 					Box::new(|k| {
@@ -412,7 +417,7 @@ mod session_keys_from_bytes {
 				|bytes: Vec<u8>| PublicKey::Ec2(SignAlg::CURRENT.curve(), bytes);
 			let recipient = |bytes: Vec<u8>| PublicKey::Ec2(Curve::CURRENT, bytes);
 
-			let cases: Vec<(&str, Box<dyn Fn(&mut RawKeys) + '_>)> = vec![
+			let cases: Vec<RawKeysCase> = vec![
 				(
 					"signing private key is garbage",
 					Box::new(|k| k.signing_private_key = b"garbage".to_vec()),
@@ -2845,7 +2850,7 @@ mod permit_claims {
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let keys = Keys::generate(&crypto).await.unwrap();
-			let cases: Vec<(&str, Box<dyn Fn(&mut ClaimsSet)>)> = vec![
+			let cases: Vec<ClaimsSetCase> = vec![
 				("sub", Box::new(|c| c.subject = Some("x".into()))),
 				("aud", Box::new(|c| c.audience = Some("x".into()))),
 				(
@@ -2892,7 +2897,7 @@ mod permit_claims {
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let keys = Keys::generate(&crypto).await.unwrap();
-			let cases: Vec<(&str, Box<dyn Fn(&mut ClaimsSet)>)> = vec![
+			let cases: Vec<ClaimsSetCase> = vec![
 				("iss", Box::new(|c| c.issuer = None)),
 				("exp", Box::new(|c| c.expiration_time = None)),
 				("cnf", Box::new(|c| c.rest.retain(|(n, _)| *n != cnf()))),
@@ -2926,7 +2931,7 @@ mod permit_claims {
 			let a = member(&crypto, 1).await;
 			let chain = chain_started_by(&crypto, &a).await;
 			let keys = Keys::generate(&crypto).await.unwrap();
-			let cases: Vec<(&str, Box<dyn Fn(&mut ClaimsSet)>)> = vec![
+			let cases: Vec<ClaimsSetCase> = vec![
 				(
 					"iss isn't base64url",
 					Box::new(|c| c.issuer = Some("not base64url!".into())),

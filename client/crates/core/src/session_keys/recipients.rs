@@ -89,10 +89,9 @@ async fn filter_verified_permits<C: Crypto, K: Clock>(
 		}
 		if let Ok(data) =
 			permit.verify_self(crypto, chain, &chain.head_hash()?).await
+			&& data.expires_at() >= clock.now()
 		{
-			if data.expires_at() >= clock.now() {
-				verified.push((hash, data));
-			}
+			verified.push((hash, data));
 		}
 	}
 	Ok(verified)

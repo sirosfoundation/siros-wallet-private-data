@@ -1,3 +1,6 @@
+/// A named mutation case: (description, closure over the structure).
+type CoseEncryptCase = (&'static str, Box<dyn Fn(&mut CoseEncrypt)>);
+
 use coset::{
 	Algorithm, AsCborValue, CborSerializable, CoseEncrypt, CoseEncrypt0,
 	CoseEncrypt0Builder, CoseKey, CoseKeyBuilder, CoseRecipient, CoseSign,
@@ -2323,7 +2326,7 @@ mod encrypt {
 				header.key_id = b"a".to_vec();
 				e.recipients[1].protected = unencoded(header);
 			};
-			let cases: Vec<(&str, Box<dyn Fn(&mut CoseEncrypt)>)> = vec![
+			let cases: Vec<CoseEncryptCase> = vec![
 				(
 					"a's entry copied, ahead of it",
 					Box::new(|e: &mut CoseEncrypt| {
@@ -2418,7 +2421,7 @@ mod encrypt {
 			let other = ecdh_key(&crypto).await;
 			let bytes = seal_for(&crypto, &[(b"a", &a)], b"secret", b"").await;
 			let other_point = Value::Bytes(other.public.clone());
-			let cases: Vec<(&str, Box<dyn Fn(&mut CoseEncrypt)>)> = vec![
+			let cases: Vec<CoseEncryptCase> = vec![
 				(
 					"ciphertext",
 					Box::new(|e: &mut CoseEncrypt| {

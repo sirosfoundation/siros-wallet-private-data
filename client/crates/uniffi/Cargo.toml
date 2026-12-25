@@ -16,6 +16,8 @@ siros-wallet-private-data-crypto = { path = "../crypto" }
 thiserror = "2"
 pollster = "0.4"
 uniffi = "0.29.5"
+uuid = { version = "1.29.3", default-features = false }
+yrs = "0.28.2"
 
 [dev-dependencies]
 coset = "0.4.2"

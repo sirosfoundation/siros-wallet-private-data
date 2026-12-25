@@ -1509,6 +1509,8 @@ dependencies = [
  "siros-wallet-private-data-crypto",
  "thiserror",
  "uniffi",
+ "uuid",
+ "yrs",
 ]
 
 [[package]]
@@ -1519,6 +1521,7 @@ dependencies = [
  "js-sys",
  "p384 0.13.1",
  "siros-wallet-private-data",
+ "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",
 ]

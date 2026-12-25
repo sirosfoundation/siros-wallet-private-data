@@ -59,7 +59,7 @@ impl Keys {
 
 		Ok(Self {
 			sign_alg: alg,
-			curve: curve,
+			curve,
 			recipient_alg,
 			signing_public_key: signing.public.public().clone(),
 			signing_private_key: signing.private,
@@ -165,7 +165,7 @@ impl Keys {
 		let signing_result = crypto
 			.verify(
 				self.sign_alg,
-				&self.signing_public_key.bytes(),
+				self.signing_public_key.bytes(),
 				&signing_input,
 				&signature,
 			)
@@ -189,7 +189,7 @@ impl Keys {
 			.ecdh(
 				self.curve,
 				&throwaway_keypair.private,
-				&self.recipient_public_key.bytes(),
+				self.recipient_public_key.bytes(),
 			)
 			.await
 			.map_err(|_| Error::InvalidKeys("can't use ECDH public key"))?;

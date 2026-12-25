@@ -10,7 +10,11 @@ permissions:
 
 env:
   # Gzipped size budget for the web wasm, in KB.
-  BUDGET_KB: 300
+  # 300 was set before any private-data export existed on the wasm side;
+  # the private-data store carries the document engine (Yrs' document,
+  # update and JSON machinery, the uuid ids), which costs ~55 KB
+  # optimized. 350 covers it without letting the rest drift.
+  BUDGET_KB: 350
 
 jobs:
   size:

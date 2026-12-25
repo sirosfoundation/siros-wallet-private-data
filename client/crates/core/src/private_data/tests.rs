@@ -807,3 +807,143 @@ fn require(document: &Document, schemas: &[&str]) -> Vec<u8> {
 		}
 	})
 }
+
+#[test]
+fn array_valued_settings_replace_not_merge() {
+	use super::private_data::{PrivateData, Setting};
+
+	// The reviewer's repro (PR #3): setting `prefs` to `["a"]` and then
+	// `["b"]` read back `["a"]` — the write path treated every array as
+	// the append-only usage log. Only the usage log merges; a setting's
+	// array replaces, and the empty array clears it.
+	let mut pd = PrivateData::new();
+	pd.update_settings(Setting::Other(
+		"prefs".into(),
+		Any::from_json(r#"["a"]"#).unwrap(),
+	))
+	.unwrap();
+	pd.update_settings(Setting::Other(
+		"prefs".into(),
+		Any::from_json(r#"["b"]"#).unwrap(),
+	))
+	.unwrap();
+	assert_eq!(
+		pd.settings().unwrap().other.get("prefs"),
+		Some(&Any::from_json(r#"["b"]"#).unwrap())
+	);
+
+	pd.update_settings(Setting::Other(
+		"prefs".into(),
+		Any::from_json("[]").unwrap(),
+	))
+	.unwrap();
+	assert_eq!(
+		pd.settings().unwrap().other.get("prefs"),
+		Some(&Any::from_json("[]").unwrap())
+	);
+}
+
+#[test]
+fn array_valued_settings_replace_across_consecutive_updates() {
+	use super::private_data::{PrivateData, Setting};
+
+	// The same, twice over: ["a"] -> ["b"] -> ["a","c"] — each write
+	// replaces, none appends past what the value says.
+	let mut pd = PrivateData::new();
+	for value in [r#"["a"]"#, r#"["b"]"#, r#"["a","c"]"#] {
+		pd.update_settings(Setting::Other(
+			"prefs".into(),
+			Any::from_json(value).unwrap(),
+		))
+		.unwrap();
+	}
+	assert_eq!(
+		pd.settings().unwrap().other.get("prefs"),
+		Some(&Any::from_json(r#"["a","c"]"#).unwrap())
+	);
+}
+
+#[test]
+fn a_usage_log_over_the_cap_is_refused_before_the_allocation() {
+	use super::private_data::{
+		Credential, MAX_RECORDED_PRESENTATIONS, PrivateData,
+	};
+	use crate::deps::test_crypto::TestCrypto;
+	use crate::resources::CoreError;
+
+	// PR #3's review round 3: a type-valid u32::MAX is still an
+	// allocation bomb (the log materializes one bool per recorded
+	// presentation), so the cap is enforced BEFORE the document write —
+	// the typed refusal, never the four-gigabyte vec.
+	let credential = |usage: u32| Credential {
+		credential: b"credential".to_vec(),
+		metadata: Vec::new(),
+		issuer_identifier: "https://issuer.example".into(),
+		credential_configuration_id: "pid".into(),
+		batch_id: id(100),
+		format: "dc+sd-jwt".into(),
+		kid: "kid-1".into(),
+		usage,
+	};
+	let mut pd = PrivateData::new();
+	let crypto = TestCrypto::new(&[1; 32]);
+
+	let error =
+		pollster::block_on(pd.add_credential(&crypto, credential(u32::MAX)))
+			.unwrap_err();
+	assert_eq!(error.code(), "invalid_input");
+	let error = pollster::block_on(
+		pd.add_credential(&crypto, credential(MAX_RECORDED_PRESENTATIONS + 1)),
+	)
+	.unwrap_err();
+	assert_eq!(error.code(), "invalid_input");
+
+	// The boundary itself is accepted — the refusal is strictly the
+	// over-cap side (`>` in the guard, never `>=`). Materializing a full
+	// million-entry log through the document's JSON round-trip is minutes
+	// in a debug build, so the at-cap store is not exercised here.
+}
+
+#[test]
+fn the_refresh_token_max_age_parses_json_not_bare_digits() {
+	use super::private_data::Setting;
+
+	// Whitespace around the token is JSON; a leading `+` is not.
+	let max_age = |json: &str| {
+		Setting::from_parts("openid_refresh_token_max_age_seconds".into(), json)
+	};
+	assert!(matches!(
+		max_age("3600").unwrap(),
+		Setting::OpenidRefreshTokenMaxAgeSeconds(Some(3600))
+	));
+	assert!(matches!(
+		max_age(" 3600 ").unwrap(),
+		Setting::OpenidRefreshTokenMaxAgeSeconds(Some(3600))
+	));
+	assert!(matches!(
+		max_age("null").unwrap(),
+		Setting::OpenidRefreshTokenMaxAgeSeconds(None)
+	));
+	assert!(matches!(
+		max_age(" null ").unwrap(),
+		Setting::OpenidRefreshTokenMaxAgeSeconds(None)
+	));
+	assert!(max_age("+3600").is_err(), "a leading + is not JSON");
+	assert!(
+		max_age("\"3600\"").is_err(),
+		"a JSON string is not a number"
+	);
+	assert!(
+		max_age("3600.5").is_err(),
+		"a fraction is not a whole number"
+	);
+	assert!(max_age("an hour").is_err(), "not JSON at all");
+
+	let other = Setting::from_parts("engine.mode".into(), r#""local""#).unwrap();
+	assert!(matches!(
+		&other,
+		Setting::Other(name, value)
+			if name == "engine.mode" && *value == Any::from_json(r#""local""#).unwrap()
+	));
+	assert!(Setting::from_parts("engine.mode".into(), "not json").is_err());
+}

@@ -9,6 +9,10 @@ pub struct Credentials;
 
 impl Section for Credentials {
 	const NAME: &'static str = "credentials.v1";
+	// The usage log: one `true` per presentation, unioned across
+	// sessions by the append-only merge — never truncated by a writer
+	// that has seen fewer uses.
+	const APPEND_ONLY: &[&str] = &["usage"];
 	const KIND: Kind = Kind::Collection;
 	type Value = BTreeMap<Uuid, CredentialSchema>;
 }

@@ -1,6 +1,5 @@
 use js_sys::Promise;
 use js_sys::Uint8Array;
-use siros_wallet_private_data::algorithms::Alg;
 use siros_wallet_private_data::algorithms::Curve;
 use siros_wallet_private_data::algorithms::EncryptAlg;
 use siros_wallet_private_data::algorithms::HkdfHash;
