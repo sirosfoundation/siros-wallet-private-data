@@ -8,7 +8,7 @@ use siros_wallet_private_data::resources::CoreError;
 
 use crate::crypto::WebCrypto;
 use crate::errors::js_error;
-use crate::utils::web_crypto;
+use crate::utils::{web_crypto, whole_millis, whole_u32};
 
 use wasm_bindgen::prelude::*;
 
@@ -150,6 +150,25 @@ impl PrivateDataStore {
 		self.inner.add_keypair(&kid, keypair).map_err(js_error)
 	}
 
+	/// Adds a presentation; the document assigns its id. Returns the id
+	/// and the update to send to the host's other sessions.
+	#[wasm_bindgen(js_name = "addPresentation")]
+	pub async fn add_presentation(
+		&mut self,
+		presentation: PrivateDataPresentationInput,
+	) -> Result<PrivateDataPresentationAddition, JsValue> {
+		let presentation = presentation.into_core().map_err(js_error)?;
+		let (id, update) = self
+			.inner
+			.add_presentation(&self.crypto, presentation)
+			.await
+			.map_err(js_error)?;
+		Ok(PrivateDataPresentationAddition {
+			id: id.to_string(),
+			update,
+		})
+	}
+
 	/// Deletes a keypair by kid. Returns the update to send.
 	#[wasm_bindgen(js_name = "deleteKeypair")]
 	pub fn delete_keypair(&mut self, kid: String) -> Result<Vec<u8>, JsValue> {
@@ -261,6 +280,12 @@ impl PrivateDataMetadataInput {
 /// bytes, its metadata entries, and the placement members. The document
 /// assigns the id. An opaque handle, like
 /// [PrivateDataMetadataInput].
+///
+/// `usage` crosses as a JS number: wasm-bindgen's `u32` parameter would
+/// silently wrap a negative (−1 → 4294967295) or truncate a fraction,
+/// and the document materializes a `Vec<bool>` of that length — so the
+/// constructor takes the raw `f64` and validates finiteness, integrality
+/// and the unsigned range itself, as the typed `invalid_input` refusal.
 #[wasm_bindgen]
 pub struct PrivateDataCredentialInput {
 	credential: Vec<u8>,
@@ -289,9 +314,14 @@ impl PrivateDataCredentialInput {
 		#[wasm_bindgen(js_name = "batchId")] batch_id: String,
 		format: String,
 		kid: String,
-		usage: u32,
-	) -> Self {
-		Self {
+		#[wasm_bindgen(js_name = "usage")] usage: f64,
+	) -> Result<Self, JsValue> {
+		let usage = whole_u32::<PrivateDataError>(
+			usage,
+			"usage must be a whole, non-negative 32-bit number",
+		)
+		.map_err(js_error)?;
+		Ok(Self {
 			credential,
 			metadata,
 			issuer_identifier,
@@ -300,7 +330,7 @@ impl PrivateDataCredentialInput {
 			format,
 			kid,
 			usage,
-		}
+		})
 	}
 
 	/// The document's form of this host-supplied credential. Every value
@@ -341,7 +371,6 @@ pub struct PrivateDataKeypairInput {
 	/// The private JWK, as JSON text.
 	private_key: String,
 }
-
 #[wasm_bindgen]
 impl PrivateDataKeypairInput {
 	#[wasm_bindgen(constructor)]
@@ -367,6 +396,66 @@ impl PrivateDataKeypairInput {
 			did: self.did,
 			public_key: json_to_any(&self.public_key)?,
 			private_key: json_to_any(&self.private_key)?,
+		})
+	}
+}
+
+/// A presentation as the host hands it to `addPresentation`: the
+/// transaction's id, the timestamp (epoch milliseconds, a whole JS number
+/// within the safe-integer range — validated, never silently coerced),
+/// the presentation bytes, the audience, and the ids of the credentials
+/// it used. The document assigns the presentation's own id. An opaque
+/// handle, like [PrivateDataMetadataInput].
+#[wasm_bindgen]
+pub struct PrivateDataPresentationInput {
+	transaction_id: String,
+	timestamp: i64,
+	data: Vec<u8>,
+	audience: String,
+	used_credential_ids: Vec<String>,
+}
+
+#[wasm_bindgen]
+impl PrivateDataPresentationInput {
+	#[wasm_bindgen(constructor)]
+	pub fn new(
+		#[wasm_bindgen(js_name = "transactionId")] transaction_id: String,
+		#[wasm_bindgen(js_name = "timestamp")] timestamp: f64,
+		data: Vec<u8>,
+		audience: String,
+		#[wasm_bindgen(js_name = "usedCredentialIds")] used_credential_ids: Vec<
+			String,
+		>,
+	) -> Result<Self, JsValue> {
+		let timestamp = whole_millis::<PrivateDataError>(
+			timestamp,
+			"the timestamp must be whole milliseconds within the safe-integer range",
+		)
+		.map_err(js_error)?;
+		Ok(Self {
+			transaction_id,
+			timestamp,
+			data,
+			audience,
+			used_credential_ids,
+		})
+	}
+
+	/// The document's form of this host-supplied presentation. Every value
+	/// that has a document type (the transaction id, the used-credential
+	/// ids) is validated here: a malformed value is the typed
+	/// `invalid_input` refusal, never a JS exception without a code.
+	fn into_core(self) -> Result<CorePresentation, PrivateDataError> {
+		Ok(CorePresentation {
+			transaction_id: parse_uuid(&self.transaction_id)?,
+			timestamp: self.timestamp,
+			data: self.data,
+			audience: self.audience,
+			used_credential_ids: self
+				.used_credential_ids
+				.iter()
+				.map(|id| parse_uuid(id))
+				.collect::<Result<Vec<_>, PrivateDataError>>()?,
 		})
 	}
 }
@@ -436,6 +525,16 @@ pub struct PrivateDataMetadata {
 /// send to the host's other sessions.
 #[wasm_bindgen(getter_with_clone)]
 pub struct PrivateDataCredentialAddition {
+	#[wasm_bindgen(readonly, js_name = "id")]
+	pub id: String,
+	#[wasm_bindgen(readonly)]
+	pub update: Vec<u8>,
+}
+
+/// The result of adding a presentation: the assigned id and the update to
+/// send to the host's other sessions.
+#[wasm_bindgen(getter_with_clone)]
+pub struct PrivateDataPresentationAddition {
 	#[wasm_bindgen(readonly, js_name = "id")]
 	pub id: String,
 	#[wasm_bindgen(readonly)]
@@ -680,6 +779,50 @@ mod tests {
 			}
 		};
 		assert_eq!(code(bad.into_core().unwrap_err()), "invalid_input");
+	}
+
+	#[test]
+	fn a_presentation_converts_to_the_document_form() {
+		let used = uuid::Uuid::nil().to_string();
+		let presentation = PrivateDataPresentationInput {
+			transaction_id: uuid::Uuid::nil().to_string(),
+			timestamp: 1_700_000_000_000,
+			data: b"the presentation bytes".to_vec(),
+			audience: "did:web:verifier.example".to_string(),
+			used_credential_ids: vec![used],
+		};
+
+		let core = presentation.into_core().unwrap();
+		assert_eq!(core.transaction_id, uuid::Uuid::nil());
+		assert_eq!(core.timestamp, 1_700_000_000_000);
+		assert_eq!(core.data, b"the presentation bytes".to_vec());
+		assert_eq!(core.used_credential_ids, vec![uuid::Uuid::nil()]);
+	}
+
+	#[test]
+	fn a_presentation_with_a_malformed_id_is_invalid_input() {
+		let base = || PrivateDataPresentationInput {
+			transaction_id: uuid::Uuid::nil().to_string(),
+			timestamp: 0,
+			data: Vec::new(),
+			audience: String::new(),
+			used_credential_ids: vec![],
+		};
+
+		let bad_transaction = PrivateDataPresentationInput {
+			transaction_id: "not-a-uuid".to_string(),
+			..base()
+		};
+		assert_eq!(
+			code(bad_transaction.into_core().unwrap_err()),
+			"invalid_input"
+		);
+
+		let bad_used = PrivateDataPresentationInput {
+			used_credential_ids: vec!["not-a-uuid".to_string()],
+			..base()
+		};
+		assert_eq!(code(bad_used.into_core().unwrap_err()), "invalid_input");
 	}
 
 	#[test]

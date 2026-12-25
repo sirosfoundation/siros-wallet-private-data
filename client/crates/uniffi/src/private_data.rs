@@ -193,6 +193,24 @@ impl PrivateDataStore {
 		Ok(self.inner.lock()?.delete_presentation(id)?)
 	}
 
+	/// Adds a presentation; the document assigns its id. Returns the id
+	/// and the update to send to the host's other sessions.
+	pub fn add_presentation(
+		&self,
+		presentation: PrivateDataPresentation,
+	) -> Result<PrivateDataPresentationAddition, UniffiError> {
+		// Lock outside the async block, as add_credential does: the guard
+		// borrows into the future that block_on completes on this thread.
+		let presentation = presentation.into_core()?;
+		let mut guard = self.inner.lock()?;
+		let (id, update) =
+			pollster::block_on(guard.add_presentation(&RustCrypto, presentation))?;
+		Ok(PrivateDataPresentationAddition {
+			id: id.to_string(),
+			update,
+		})
+	}
+
 	// ─── Settings ───────────────────────────────────────────────────────
 
 	pub fn settings(&self) -> Result<PrivateDataSettings, UniffiError> {
@@ -310,6 +328,14 @@ pub struct PrivateDataCredentialAddition {
 	pub update: Vec<u8>,
 }
 
+/// The result of adding a presentation: the assigned id and the update to
+/// send to the host's other sessions.
+#[derive(uniffi::Record)]
+pub struct PrivateDataPresentationAddition {
+	pub id: String,
+	pub update: Vec<u8>,
+}
+
 #[derive(uniffi::Record)]
 pub struct PrivateDataMetadata {
 	pub kind: String,
@@ -352,6 +378,11 @@ impl PrivateDataKeypair {
 	}
 }
 
+/// A presentation as it crosses the boundary: the transaction's id, the
+/// timestamp (epoch milliseconds), the presentation bytes, the audience,
+/// and the ids of the credentials it used. `id` is the document's UUID
+/// for it — empty when the host hands the record to `addPresentation`
+/// (the document assigns a new one; the field is ignored on input).
 #[derive(uniffi::Record)]
 pub struct PrivateDataPresentation {
 	pub id: String,
@@ -377,6 +408,24 @@ impl PrivateDataPresentation {
 				.map(|id| id.to_string())
 				.collect(),
 		}
+	}
+
+	/// The document's form of this host-supplied presentation. Every value
+	/// that has a document type (the transaction id, the used-credential
+	/// ids) is validated here: a malformed value is the typed
+	/// `invalid_input` refusal, never a panic across the boundary.
+	fn into_core(self) -> Result<CorePresentation, UniffiError> {
+		Ok(CorePresentation {
+			transaction_id: parse_uuid(&self.transaction_id)?,
+			timestamp: self.timestamp,
+			data: self.data,
+			audience: self.audience,
+			used_credential_ids: self
+				.used_credential_ids
+				.iter()
+				.map(|id| parse_uuid(id))
+				.collect::<Result<Vec<_>, UniffiError>>()?,
+		})
 	}
 }
 
@@ -732,6 +781,73 @@ mod tests {
 		assert_eq!(
 			error_code(store.apply(b"not an update".to_vec())),
 			"document"
+		);
+	}
+
+	#[test]
+	fn presentations_are_added_listed_and_deleted() {
+		let store = PrivateDataStore::new().unwrap();
+		let used = uuid::Uuid::nil().to_string();
+		let addition = store
+			.add_presentation(PrivateDataPresentation {
+				id: String::new(),
+				transaction_id: uuid::Uuid::nil().to_string(),
+				timestamp: 1_700_000_000_000,
+				data: b"the presentation bytes".to_vec(),
+				audience: "did:web:verifier.example".to_string(),
+				used_credential_ids: vec![used.clone()],
+			})
+			.unwrap();
+
+		let listed = store.presentations().unwrap();
+		assert_eq!(listed.len(), 1);
+		assert_eq!(listed[0].id, addition.id);
+		assert_eq!(listed[0].transaction_id, uuid::Uuid::nil().to_string());
+		assert_eq!(listed[0].timestamp, 1_700_000_000_000);
+		assert_eq!(listed[0].data, b"the presentation bytes".to_vec());
+		assert_eq!(listed[0].audience, "did:web:verifier.example");
+		assert_eq!(listed[0].used_credential_ids, vec![used]);
+
+		// A second session applies the addition and sees the same history.
+		let bob = PrivateDataStore::new().unwrap();
+		let sections = bob.apply(addition.update).unwrap();
+		assert_eq!(sections, vec!["presentations.v1".to_string()]);
+		assert_eq!(bob.presentations().unwrap()[0].id, addition.id);
+
+		store.delete_presentation(addition.id).unwrap();
+		assert!(store.presentations().unwrap().is_empty());
+	}
+
+	#[test]
+	fn a_presentation_with_a_malformed_id_is_invalid_input() {
+		let bad_transaction = PrivateDataPresentation {
+			id: String::new(),
+			transaction_id: "not-a-uuid".to_string(),
+			timestamp: 0,
+			data: Vec::new(),
+			audience: String::new(),
+			used_credential_ids: vec![],
+		};
+		assert_eq!(
+			error_code(
+				PrivateDataStore::new()
+					.unwrap()
+					.add_presentation(bad_transaction)
+			),
+			"invalid_input"
+		);
+
+		let bad_used = PrivateDataPresentation {
+			id: String::new(),
+			transaction_id: uuid::Uuid::nil().to_string(),
+			timestamp: 0,
+			data: Vec::new(),
+			audience: String::new(),
+			used_credential_ids: vec!["not-a-uuid".to_string()],
+		};
+		assert_eq!(
+			error_code(PrivateDataStore::new().unwrap().add_presentation(bad_used)),
+			"invalid_input"
 		);
 	}
 
