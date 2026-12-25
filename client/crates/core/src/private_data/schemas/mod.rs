@@ -13,6 +13,12 @@ pub mod settings;
 pub trait Section {
 	const NAME: &'static str;
 	const KIND: Kind;
+	/// The fields whose stored list merges append-only instead of being
+	/// replaced on write: the credential-usage log, whose union across
+	/// sessions IS the record — a session that recorded two uses must not
+	/// truncate another's three. Every other field replaces, including
+	/// every array-valued setting.
+	const APPEND_ONLY: &[&str] = &[];
 	type Value: Serialize + DeserializeOwned;
 }
 

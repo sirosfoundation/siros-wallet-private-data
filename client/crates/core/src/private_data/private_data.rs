@@ -458,6 +458,35 @@ pub enum Setting {
 	Other(String, yrs::Any),
 }
 
+impl Setting {
+	/// One setting update from its host-supplied parts — the parse both
+	/// FFI wrappers share, so their behavior is identical by construction:
+	/// the setting's name, and its value as JSON text. The known setting
+	/// parses its own shape (JSON `null` — whitespace around the token is
+	/// JSON — or a JSON number that is a whole `u32`); any other name is
+	/// stored as the parsed document value.
+	pub fn from_parts(name: String, json_text: &str) -> Result<Self> {
+		if name == settings::v1::OPENID_REFRESH_TOKEN_MAX_AGE_SECONDS {
+			return match json_to_any(json_text)? {
+				yrs::Any::Null => Ok(Self::OpenidRefreshTokenMaxAgeSeconds(None)),
+				yrs::Any::Number(number) => {
+					let seconds = number
+						.as_i64()
+						.filter(|seconds| (0..=u32::MAX as i64).contains(seconds))
+						.ok_or(PrivateDataError::InvalidInput(
+							"the max age must be a whole number that fits a u32",
+						))?;
+					Ok(Self::OpenidRefreshTokenMaxAgeSeconds(Some(seconds as u32)))
+				}
+				_ => Err(PrivateDataError::InvalidInput(
+					"the max age must be JSON null or a number",
+				)),
+			};
+		}
+		Ok(Self::Other(name, json_to_any(json_text)?))
+	}
+}
+
 type Result<T> = std::result::Result<T, PrivateDataError>;
 
 // ─── The JSON-text bridge ─────────────────────────────────────────────

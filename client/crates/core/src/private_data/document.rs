@@ -95,12 +95,18 @@ impl Document {
 		};
 
 		match S::KIND {
-			Kind::Collection => {
-				remove_gone_entries_and_write_changes(&current_map, &mut txn, &changed)
-			}
-			Kind::Singleton => {
-				write_fields_that_changed(&current_map, &mut txn, &changed)
-			}
+			Kind::Collection => remove_gone_entries_and_write_changes(
+				&current_map,
+				&mut txn,
+				&changed,
+				S::APPEND_ONLY,
+			),
+			Kind::Singleton => write_fields_that_changed(
+				&current_map,
+				&mut txn,
+				&changed,
+				S::APPEND_ONLY,
+			),
 		}
 
 		Ok(txn.encode_update_v1())
@@ -132,6 +138,7 @@ fn remove_gone_entries_and_write_changes(
 	section: &MapRef,
 	txn: &mut TransactionMut,
 	entries: &HashMap<String, Any>,
+	append_only: &[&str],
 ) {
 	let gone: Vec<String> = section
 		.keys(txn)
@@ -148,7 +155,7 @@ fn remove_gone_entries_and_write_changes(
 			Some(Out::YMap(map)) => map,
 			_ => section.insert(txn, id.as_str(), MapPrelim::default()),
 		};
-		write_fields_that_changed(&map, txn, fields);
+		write_fields_that_changed(&map, txn, fields, append_only);
 	}
 }
 
@@ -156,26 +163,47 @@ fn write_fields_that_changed(
 	map: &MapRef,
 	txn: &mut TransactionMut,
 	fields: &HashMap<String, Any>,
+	append_only: &[&str],
 ) {
 	for (key, value) in fields {
 		let stored = map.get(txn, key);
 
 		if let Any::Array(items) = value {
-			match &stored {
-				Some(Out::YArray(list)) => {
-					let already = list.len(txn) as usize;
-					for item in items.iter().skip(already) {
-						list.push_back(txn, item.clone());
+			// The append-only fields — the credential-usage log — merge:
+			// a writer that has seen fewer uses extends what is stored,
+			// never truncates it (the union across sessions IS the record).
+			if append_only.contains(&key.as_str()) {
+				match &stored {
+					Some(Out::YArray(list)) => {
+						let already = list.len(txn) as usize;
+						for item in items.iter().skip(already) {
+							list.push_back(txn, item.clone());
+						}
+					}
+					_ => {
+						map.insert(
+							txn,
+							key.as_str(),
+							ArrayPrelim::from(items.iter().cloned()),
+						);
 					}
 				}
-				_ => {
-					map.insert(
-						txn,
-						key.as_str(),
-						ArrayPrelim::from(items.iter().cloned()),
-					);
+				continue;
+			}
+
+			// Every other array REPLACES: an unchanged one is left alone,
+			// and a changed one replaces the stored list wholesale —
+			// setting `["a"]` and then `["b"]` reads back `["b"]`.
+			if let Some(Out::YArray(list)) = &stored {
+				let unchanged = list.len(txn) as usize == items.len()
+					&& items.iter().enumerate().all(|(i, item)| {
+						list.get(txn, i as u32) == Some(Out::Any(item.clone()))
+					});
+				if unchanged {
+					continue;
 				}
 			}
+			map.insert(txn, key.as_str(), ArrayPrelim::from(items.iter().cloned()));
 			continue;
 		}
 

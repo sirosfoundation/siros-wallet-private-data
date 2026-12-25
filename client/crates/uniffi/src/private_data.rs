@@ -471,25 +471,13 @@ pub struct PrivateDataSetting {
 }
 
 impl PrivateDataSetting {
-	/// The document's form of this host-supplied setting. A malformed value
-	/// (a non-number for the refresh-token max age, non-JSON for anything
-	/// else) is a typed `invalid_input` refusal, never a panic.
+	/// The document's form of this host-supplied setting, through core's
+	/// shared parse (both wrappers behave identically by construction):
+	/// the value must be JSON text, and the known setting parses its own
+	/// shape. A malformed value is a typed `invalid_input` refusal, never
+	/// a panic across the boundary.
 	fn into_core(self) -> Result<CoreSetting, UniffiError> {
-		if self.name == "openid_refresh_token_max_age_seconds" {
-			let parsed: Option<u32> = if self.value == "null" {
-				None
-			} else {
-				Some(self.value.parse().map_err(|_| UniffiError::Failed {
-					code: "invalid_input".to_string(),
-					message: format!(
-						"'{}' is not a refresh-token max age (a u32)",
-						self.value
-					),
-				})?)
-			};
-			return Ok(CoreSetting::OpenidRefreshTokenMaxAgeSeconds(parsed));
-		}
-		Ok(CoreSetting::Other(self.name, json_to_any(&self.value)?))
+		Ok(CoreSetting::from_parts(self.name, &self.value)?)
 	}
 }
 

@@ -665,17 +665,8 @@ fn setting_from_parts(
 	name: String,
 	value: String,
 ) -> Result<CoreSetting, PrivateDataError> {
-	if name == "openid_refresh_token_max_age_seconds" {
-		let parsed: Option<u32> = if value == "null" {
-			None
-		} else {
-			Some(value.parse().map_err(|_| {
-				PrivateDataError::invalid_input("the max age is not a number")
-			})?)
-		};
-		return Ok(CoreSetting::OpenidRefreshTokenMaxAgeSeconds(parsed));
-	}
-	Ok(CoreSetting::Other(name, json_to_any(&value)?))
+	// Core's shared parse: both wrappers behave identically by construction.
+	CoreSetting::from_parts(name, &value)
 }
 
 #[cfg(test)]

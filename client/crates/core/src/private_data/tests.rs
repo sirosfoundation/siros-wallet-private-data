@@ -807,3 +807,102 @@ fn require(document: &Document, schemas: &[&str]) -> Vec<u8> {
 		}
 	})
 }
+
+#[test]
+fn array_valued_settings_replace_not_merge() {
+	use super::private_data::{PrivateData, Setting};
+
+	// The reviewer's repro (PR #3): setting `prefs` to `["a"]` and then
+	// `["b"]` read back `["a"]` — the write path treated every array as
+	// the append-only usage log. Only the usage log merges; a setting's
+	// array replaces, and the empty array clears it.
+	let mut pd = PrivateData::new();
+	pd.update_settings(Setting::Other(
+		"prefs".into(),
+		Any::from_json(r#"["a"]"#).unwrap(),
+	))
+	.unwrap();
+	pd.update_settings(Setting::Other(
+		"prefs".into(),
+		Any::from_json(r#"["b"]"#).unwrap(),
+	))
+	.unwrap();
+	assert_eq!(
+		pd.settings().unwrap().other.get("prefs"),
+		Some(&Any::from_json(r#"["b"]"#).unwrap())
+	);
+
+	pd.update_settings(Setting::Other(
+		"prefs".into(),
+		Any::from_json("[]").unwrap(),
+	))
+	.unwrap();
+	assert_eq!(
+		pd.settings().unwrap().other.get("prefs"),
+		Some(&Any::from_json("[]").unwrap())
+	);
+}
+
+#[test]
+fn array_valued_settings_replace_across_consecutive_updates() {
+	use super::private_data::{PrivateData, Setting};
+
+	// The same, twice over: ["a"] -> ["b"] -> ["a","c"] — each write
+	// replaces, none appends past what the value says.
+	let mut pd = PrivateData::new();
+	for value in [r#"["a"]"#, r#"["b"]"#, r#"["a","c"]"#] {
+		pd.update_settings(Setting::Other(
+			"prefs".into(),
+			Any::from_json(value).unwrap(),
+		))
+		.unwrap();
+	}
+	assert_eq!(
+		pd.settings().unwrap().other.get("prefs"),
+		Some(&Any::from_json(r#"["a","c"]"#).unwrap())
+	);
+}
+
+#[test]
+fn the_refresh_token_max_age_parses_json_not_bare_digits() {
+	use super::private_data::Setting;
+
+	// Whitespace around the token is JSON; a leading `+` is not.
+	let max_age = |json: &str| {
+		Setting::from_parts("openid_refresh_token_max_age_seconds".into(), json)
+	};
+	assert!(matches!(
+		max_age("3600").unwrap(),
+		Setting::OpenidRefreshTokenMaxAgeSeconds(Some(3600))
+	));
+	assert!(matches!(
+		max_age(" 3600 ").unwrap(),
+		Setting::OpenidRefreshTokenMaxAgeSeconds(Some(3600))
+	));
+	assert!(matches!(
+		max_age("null").unwrap(),
+		Setting::OpenidRefreshTokenMaxAgeSeconds(None)
+	));
+	assert!(matches!(
+		max_age(" null ").unwrap(),
+		Setting::OpenidRefreshTokenMaxAgeSeconds(None)
+	));
+	assert!(max_age("+3600").is_err(), "a leading + is not JSON");
+	assert!(
+		max_age("\"3600\"").is_err(),
+		"a JSON string is not a number"
+	);
+	assert!(
+		max_age("3600.5").is_err(),
+		"a fraction is not a whole number"
+	);
+	assert!(max_age("an hour").is_err(), "not JSON at all");
+
+	let other = Setting::from_parts("engine.mode".into(), r#""local""#).unwrap();
+	assert!(matches!(
+		&other,
+		Setting::Other(name, value)
+			if name == "engine.mode" && *value == Any::from_json(r#""local""#).unwrap()
+	));
+	assert!(Setting::from_parts("engine.mode".into(), "not json").is_err());
+}
